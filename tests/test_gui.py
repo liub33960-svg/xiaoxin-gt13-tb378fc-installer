@@ -11,12 +11,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 V2 = HERE.parent
 sys.path.insert(0, str(V2 / "src" / "installer"))
 
 from foxshuo import gui  # noqa: E402
+from foxshuo import transport  # noqa: E402
 
 GUI_PY = V2 / "src" / "installer" / "foxshuo" / "gui.py"
 STATIC = V2 / "src" / "installer" / "foxshuo" / "gui_static"
@@ -326,21 +328,26 @@ class RealPathErrorTests(GuiServerBase):
 
     demo_only = False
 
+    # These tests target later branches (missing image / mode A refusal). On CI runners (e.g. the
+    # GitHub ubuntu-24.04 image with ModemManager and no udev rule) a real preflight_for_port()
+    # would fail first with the serial-permission message, so stub it to "all clear" here.
+    def _run_with_preflight_ok(self, body, label):
+        with mock.patch.object(transport, "preflight_for_port", return_value=[]):
+            status, data, _ = self.json_call("POST", "/api/run", body)
+            self.assertEqual(status, 200, data)
+            return self.wait_job(lambda j: j["status"] == "error", label=label)
+
     def test_missing_boot_image_is_friendly(self):
         body = {"mode": "C", "options": {"readonly_check": False, "verify_first": False,
                                          "boot_image": "/nonexistent/boot.img"}, "ack_write": True}
-        status, data, _ = self.json_call("POST", "/api/run", body)
-        self.assertEqual(status, 200, data)
-        job = self.wait_job(lambda j: j["status"] == "error", label="missing boot image")
+        job = self._run_with_preflight_ok(body, "missing boot image")
         self.assertEqual(job["error"]["title"], "找不到你选择的引导镜像文件")
         self.assertTrue(job["error"]["hint"])
 
     def test_real_mode_a_write_is_refused_with_explanation(self):
         body = {"mode": "A", "options": {"readonly_check": False, "verify_first": False,
                                          "macos_gib": 128}, "ack_write": True}
-        status, data, _ = self.json_call("POST", "/api/run", body)
-        self.assertEqual(status, 200, data)
-        job = self.wait_job(lambda j: j["status"] == "error", label="real A refused")
+        job = self._run_with_preflight_ok(body, "real A refused")
         self.assertIn("模式 C", job["error"]["title"])
         self.assertIn("演示", job["error"]["hint"])
 

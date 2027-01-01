@@ -357,11 +357,17 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertNotIn("upload-artifact", text.split("devkit-extract:")[1].split("swift-apps:")[0])
         # ubuntu-24.04 only by default: all macOS jobs are gated on the manual run_macos_jobs input
         wf = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
-        for job, next_job in (("swift-apps", "host-tools"), ("devkit-extract", "devkit-extract-linux"),
-                              ("host-tools-macos", "build-prebuilt")):
+        for job, next_job, gate in (
+                ("swift-apps", "host-tools",
+                 "if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true"),
+                ("devkit-extract", "devkit-extract-linux",
+                 "if: needs.devkit-check.outputs.need_any == 'true' && "
+                 "github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true"),
+                ("host-tools-macos", "build-prebuilt",
+                 "if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true")):
             block = wf.split(f"\n  {job}:\n")[1].split(f"\n  {next_job}:\n")[0]
-            self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true",
-                          block, job)
+            self.assertIn(gate, block, job)
+            self.assertIn("inputs.run_macos_jobs == true", block, job)
         linux_extract = wf.split("\n  devkit-extract-linux:\n")[1].split("\n  swift-apps:\n")[0]
         self.assertIn("runs-on: ubuntu-24.04", linux_extract)
         self.assertIn("DEVKIT_ARCHIVE_URL: ${{ secrets.DEVKIT_ARCHIVE_URL }}", linux_extract)
