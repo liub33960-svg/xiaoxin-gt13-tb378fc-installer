@@ -365,9 +365,9 @@ def cmd_host_run(args):
     from pathlib import Path
     from .boot_parts import assemble_boot_a, load_parts, verify_boot_a
     from .session import HostSession, SessionError
-    from .transport import SerialError, open_channel, preflight
+    from .transport import SerialError, open_channel, preflight_for_port
     from .wire import ConnectionClosed, RemoteError, WireError
-    problems = preflight()
+    problems = preflight_for_port(args.port)
     if problems:
         for problem in problems:
             print(problem, file=sys.stderr)

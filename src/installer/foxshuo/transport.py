@@ -118,6 +118,26 @@ def require_preflight(**kwargs) -> None:
         raise PermissionError("\n".join(problems))
 
 
+def is_virtual_tty(port: str | None) -> bool:
+    """True for kernel/emulator pseudo-terminals (Linux /dev/pts/N, macOS /dev/ttysN, /dev/ptmx).
+
+    Virtual ptys are owned by the invoking user and never probed by ModemManager / udev, so the
+    Linux USB-serial preflight (udev rule, dialout group, ModemManager AT-probe guard) does not
+    apply to them (e.g. CI tests driving agent-serve over a pty).
+    """
+    if not port:
+        return False
+    p = str(port)
+    return p == "/dev/ptmx" or p.startswith("/dev/pts/") or bool(re.match(r"^/dev/ttys\d+$", p))
+
+
+def preflight_for_port(port: str | None = None, **kwargs) -> list[str]:
+    """preflight() for a concrete port: virtual ptys are exempt, real USB/ACM devices are not."""
+    if is_virtual_tty(port):
+        return []
+    return preflight(**kwargs)
+
+
 def windows_ports() -> list[str]:
     """COM ports Windows knows about (HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM); empty off Windows."""
     try:

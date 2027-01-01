@@ -114,6 +114,25 @@ class PreflightTests(unittest.TestCase):
                 transport.require_preflight(platform_name="Linux", euid=0, rule_dirs=[rules],
                                             proc_root=self._fake_proc("ModemManager"))
 
+    def test_virtual_tty_detection(self):
+        for port in ("/dev/pts/0", "/dev/pts/12", "/dev/ptmx", "/dev/ttys003"):
+            self.assertTrue(transport.is_virtual_tty(port), port)
+        for port in ("/dev/ttyACM0", "/dev/cu.usbmodem1101", "/dev/ttyGS0", "COM3", "", None,
+                     "/dev/ptsfoo/1", "/dev/ttyS0"):
+            self.assertFalse(transport.is_virtual_tty(port), str(port))
+
+    def test_preflight_for_port_exempts_virtual_pty_but_not_usb_acm(self):
+        # Reproduces GitHub ubuntu-24.04 runners: ModemManager is running and no udev rule exists.
+        proc = self._fake_proc("ModemManager")
+        with tempfile.TemporaryDirectory() as rules:
+            kw = dict(platform_name="Linux", euid=1000, rule_dirs=[rules], proc_root=proc, has_dialout=True)
+            self.assertEqual(transport.preflight_for_port("/dev/pts/3", **kw), [])
+            self.assertEqual(transport.preflight_for_port("/dev/ttys004", **kw), [])
+            # no port (= auto-detect, which only picks real USB/ACM nodes) still enforces the checks
+            self.assertTrue(any("ModemManager" in p for p in transport.preflight_for_port(None, **kw)))
+            real = transport.preflight_for_port("/dev/ttyACM0", **kw)
+            self.assertTrue(any("ModemManager" in p for p in real))
+
 
 class PortSelectionTests(unittest.TestCase):
     def test_wait_for_port_missing_port_fails_fast(self):
