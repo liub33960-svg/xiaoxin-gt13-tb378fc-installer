@@ -1038,7 +1038,7 @@ struct Controller {
     }
     if (!dmaTblDesc) {
       dmaTblDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-          kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+          kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
           4096u, 0xffffffffffffULL);
     }
     if (!dmaBufDesc || !dmaTblDesc) {
