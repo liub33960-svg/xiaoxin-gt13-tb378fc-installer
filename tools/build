@@ -729,6 +729,7 @@ def build_kernel_fresh(output, inputs, *, replace=False):
     kdk_key = kernel_kdk_version()
     kdk_items = [('kdk', sources / 'out/x12377/kdk')]
     kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None
+    # v2 overlay: reuse pre-extracted KDK headers from INPUTS/kdk/ (no KDK dmg download)
     if not kdk_hit and (inputs / 'kdk').is_dir() and any((inputs / 'kdk').rglob('*.h')):
         shutil.copytree(inputs / 'kdk', sources / 'out/x12377/kdk', dirs_exist_ok=True)
         kdk_hit = True

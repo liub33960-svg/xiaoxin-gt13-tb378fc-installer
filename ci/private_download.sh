@@ -3,6 +3,7 @@
 # Private-asset aware download helper, sourced by:
 #   ci/fetch-installer-inputs.sh
 #   ci/devkit/extract-devkit.sh
+#   prebuilt.yml build-prebuilt (MAC_BUNDLE_URL and BUILD_EXTRAS_URL recovery steps)
 #
 # Why: Apple SDK/KDK, stock boot images and kernels may be hosted as assets on a PRIVATE GitHub
 # Release.  A plain `curl` against a private Release download URL returns 404 without credentials,

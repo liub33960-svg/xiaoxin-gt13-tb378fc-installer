@@ -132,25 +132,43 @@ def make_tar_zst(src_dir: Path, archive: Path, *, mtime: int = DEFAULT_EPOCH) ->
 
 
 def discover_kexts(stage_kexts: Path) -> dict:
-    """Count kexts from the build products (json descriptor + matching binary), never hardcoded."""
-    nk = Path(stage_kexts) / "native-kexts"
+    """Count kexts from the build products (json descriptor + matching object), never hardcoded.
+
+    Accepts both layouts:
+      * flat file modules  native-kexts/<Name> | <Name>.o | <Name>.kext beside <Name>.json
+      * upstream voiddel   native-kexts/<Name>/*.o beside native-kexts/<Name>.json, plus
+                           persistent-kexts/NativeUfs/*.o beside persistent-kexts/NativeUfs.json
+                           (written by tools/build _driver_artifacts(..., persistent=True))
+    """
+    stage_kexts = Path(stage_kexts)
+    roots: list[Path] = []
+    nk = stage_kexts / "native-kexts"
     if nk.is_dir():
-        root = nk
-    elif Path(stage_kexts).is_dir() and any(Path(stage_kexts).glob("*.json")):
-        root = Path(stage_kexts)
+        roots.append(nk)
+    elif stage_kexts.is_dir() and any(stage_kexts.glob("*.json")):
+        roots.append(stage_kexts)
     else:
         raise PackageError(f"kexts stage has no native-kexts directory: {stage_kexts}")
-    pairs: list[str] = []
-    unlinked: list[str] = []
-    for js in sorted(root.glob("*.json")):
-        stem = js.stem
-        if any((root / cand).is_file() for cand in (stem, stem + ".o", stem + ".kext")):
-            pairs.append(stem)
-        else:
-            unlinked.append(stem)
+    pers = stage_kexts / "persistent-kexts"
+    if pers.is_dir():
+        roots.append(pers)
+    pairs: set[str] = set()
+    unlinked: set[str] = set()
+    for root in roots:
+        for js in sorted(root.glob("*.json")):
+            stem = js.stem
+            module_dir = root / stem
+            has_object = any((root / cand).is_file() for cand in (stem, stem + ".o", stem + ".kext")) or (
+                module_dir.is_dir() and any(module_dir.rglob("*.o")))
+            if has_object:
+                pairs.add(stem)
+            else:
+                unlinked.add(stem)
+    unlinked -= pairs
     if not pairs:
-        raise PackageError(f"no kext objects found under {root}")
-    return dict(count=len(pairs), names=pairs, descriptors=len(pairs) + len(unlinked),
+        raise PackageError(f"no kext objects found under {roots[0]}")
+    names = sorted(pairs)
+    return dict(count=len(names), names=names, descriptors=len(names) + len(unlinked),
                 unlinked_json=sorted(unlinked))
 
 

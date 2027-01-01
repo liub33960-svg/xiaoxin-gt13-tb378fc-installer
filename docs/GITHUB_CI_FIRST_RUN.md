@@ -19,7 +19,7 @@
 | `drivers/`（含 `drivers/board/zhiyu/`、`drivers/soc/`、`drivers/common/`、`drivers/board/zhiyu/gpu/StockFirmware.h`） | 驱动对象 + 板级配置 | v2 的 `ci/build-prebuilt.sh` 依赖其中 `socinfo.ko` 等 |
 | `image/` | `system_disk.py`、`build_volumes.py`、`apfs_mac.py` 等 | 参考实现 |
 | `userland/`（含 `userland/firmware-loader/org.unixnu.adreno-firmware.plist`） | 用户态链接输入 | |
-| `kernel/config/desktop-kc-keep.txt` | 内核集合保留符号表 | |
+| `kernel/config/desktop-kc-keep.txt`、`kernel/patches/`（`xnu-12377.121.6/series`、`platform/armdt-options.patch`、`droidvm/*` 等） | 内核保留符号表 + XNU 26C91 补丁系列 | 缺 `kernel/patches/` 会导致 XNU 不打补丁、没有 `gunyah-linux.mk`（该文件由 droidvm `0002` 补丁创建）。`assemble-publish-repo.sh` 会整目录拷贝并校验三个必需文件；上游 `tools/installer-build` 予以保留（`tools/build prebuilt` 用它封 `PREBUILT-SHA256SUMS`），与根目录 `installer-build/` 不冲突 |
 | `pins/` **除** v2 已有文件外的其余锁文件（`kernel-build.lock.toml`、`apple.lock.toml`、`installer.lock.toml`、`image-tools.lock.toml`、`vendor-firmware.lock.toml`、`sensors.lock.toml`、`firmware.lock.toml` 等） | 构建/输入钉死 | 与 v2 的 `pins/devkit.lock.toml`、`pins/python-embed.lock.toml` 并存（不冲突） |
 | `firmware/vendor/zhiyu/README.md` | 仅占位说明 | **只拷 README.md**；不要拷 `Adreno830/ Sm8750Video/ WCN7860/` 等原厂二进制 |
 | `boards/`、`LICENSE`、`LICENSES/`、`NOTICE`、`VERSION` | 许可证/合规/版本 | `VERSION` 建议改为 v2 版本号（如 `2.0.0`）；`ci/build-prebuilt.sh` 读它 |
@@ -31,15 +31,19 @@
 | `.github/workflows/prebuilt.yml`、`installer.yml` | 覆盖上游 workflow；新增 `stage-release` 作业与私有输入步骤 |
 | `src/installer/foxshuo/` | 纯标准库核心（`agent/session/wire/boot_pack/boot_parts/transport/fsresize/firmware_extract/device_probe/lp/...`）＋本地图形面板 `gui.py` + `gui_static/`（`python3 -m foxshuo gui [--demo]`，说明见 `docs/GUI.md`） |
 | `src/scripts/install.sh`、`install.cmd`、`foxshuo_serial.ps1` | 三端入口 + PS 诊断客户端 |
-| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`build-mac-bundle.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
+| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`build-mac-bundle.sh`、`pack-build-extras.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
 | `installer-build/`（`build_installer.py`、`boot_v4.py`、`init`） | installer.img 构建器（ramdisk + boot v4 + AVB）；`init` 在把 `/dev/ttyGS0` 交给代理前执行 `stty raw -echo`，`agent-serve` 自身也对 tty stdio 设 raw 并在退出时恢复 |
 | `resources/`（`boards/tb378fc.toml`、`firmware/tb378fc.toml`、`keys/avb_testkey_rsa4096.pem` + `NOTICE.txt`、`udev/70-foxshuo-tb378fc.rules`） | 板级/固件白名单/签名测试密钥/udev |
 | `pins/devkit.lock.toml`、`pins/python-embed.lock.toml`、`pins/host-tools.lock.toml` | devkit 缓存键 + python-embed 钉死 + 主机侧开源工具（apfsprogs/lzfse/lz4）钉死 |
-| `tests/`、`docs/` | 单测（240 项）与文档（本清单、PHASE2–7、GUI.md） |
+| `tests/`、`docs/` | 单测（252 项）与文档（本清单、PHASE2–7、GUI.md） |
 
 ### 1.3 首次推送前的 4 件仓库缺口及现状
 
-1. **`boot/bento/menu_macos.rgb565` / `menu_android.rgb565`**：上游仓库里不存在（在本地 `stage4/stage0_boot/`）。`assemble-publish-repo.sh` 会自动从 `<source>/../stage0_boot/` 拷入 `boot/bento/`（也可用 `--bento-dir` 指定）；都找不到则列入 `MISSING` 并退出 3。
+1. **`boot/bento/` 的 5 个文件**：上游仓库里不存在。`assemble-publish-repo.sh` 按顺序在 `--bento-dir`、`<source>/../stage0_boot/`、`<source>/../kext_work/zhiyu-macos/out/`、`<source>/../repos/zhiyu-macos/out/` 查找并拷入：
+   - `menu_macos.rgb565` / `menu_android.rgb565`（自制选单帧）；
+   - `stage0_bento_zhiyu.c`（**源码**，CI 用 `clang --target=aarch64-none-elf` 编译并只提取 `.text` 段生成 `stage0_bento_zhiyu.bin`；`tools/build stage0` 只产出上游自己的 `stage0.bin`，不产出这个文件）；
+   - `zhiyu-xnu-shim.bin` / `zhiyu.hw.dtb`（我们自己的裸机件，**不是**上游产物；上游 boot 包是 `erhai-esp.fd`/`UniXNU.efi`/`Ext4Dxe.efi`/`boot-inputs/{esp-shim.bin,erhai-hw.dtb}`）。
+   任何一项找不到都会列入 `MISSING` 并退出 3。
 2. **`apps/` Swift 应用源码**：`ci/build-swift-apps.sh` 认的是 `apps/foxshuoControl/`（含 `build_foxshuo_control.sh`）、`apps/foxshuoCamera/`（含 `build.sh`）、`apps/ErhaiTouchKeyboard/`（含 `build_local.sh`）。组装脚本自动从 `<source>/../{foxshuoControl,foxshuoCamera,osk_v110}` 拷入（`osk_v110` 重命名为 `apps/ErhaiTouchKeyboard`，并排除 `build/`、`*.app`、`*.app.zip`、`*.tar.gz`、`__pycache__`），同时把 `EldenIcon.swift` 放到 `apps/EldenIcon.swift`（`foxshuoControl/build_foxshuo_control.sh` 读 `../EldenIcon.swift`）。也可用 `--apps-dir`。
    - **实查会阻断首次 CI**：本地 `osk_v110/build_local.sh` 第 4 行写死 `BASE="/Users/<name>/.../stage4/osk_v110"`，在 GitHub runner 上必挂；组装脚本会把它列为 `BLOCKERS`（退出 3），推之前需改成 `BASE="$(cd "$(dirname "$0")" && pwd)"`（其余脚本也要避免硬编码 `/Users/`、`/home/`）。
 3. **`host-tools` 作业**（已补齐）：`prebuilt.yml` 新增 `host-tools` 矩阵作业，调用 `ci/build-host-tools.sh --platform <id>`，按 `pins/host-tools.lock.toml` 钉死版本构建开源主机工具：
@@ -59,6 +63,7 @@
 | --- | --- | --- | --- |
 | `DEVKIT_ARCHIVE_URL` | **必需**（默认 ubuntu 路径，首次缓存 miss 时用） | 私有预打包归档（`.tar.zst`/`.tar`，内含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/` 只含头文件） | `devkit-extract-linux`（ubuntu-24.04）直接解包并按 `pins/devkit.lock.toml` 校验后写入私有 Actions cache；不需要 Xcode/macOS runner。跑完即删临时文件，**绝不**作为 artifact 上传 |
 | `MAC_BUNDLE_URL` | **必需**（当不勾选 `run_macos_jobs` 时） | 本地 Mac 用 `ci/build-mac-bundle.sh` 编好的私有归档直链（`out/mac-bundle/foxshuo-mac-bundle.tar.zst`） | 内含 `swift-apps/`、`host-tools/darwin-arm64/`、`host-tools/darwin-x86_64/`、`BUNDLE.json`、`SHA256SUMS`；`build-prebuilt` 在 ubuntu 上校验 `SHA256SUMS` 后展开使用 |
+| `BUILD_EXTRAS_URL` | **必需**（`build-prebuilt` 调 `tools/build prebuilt` 时） | 本地 Mac 用 `ci/pack-build-extras.sh` 打好的私有归档直链（`out/build-extras.tar.zst`） | 内含 `apple/<build>/<member>`（钉死的 Apple `desktop_collection` 成员，当前 `apple/26C91/kernelcache.release.mac17j`）、`vendor-fw/`（板级原厂固件，对应 `firmware/vendor/zhiyu/`）、`EXTRAS.json`、`SHA256SUMS`。`build-prebuilt` 校验后合并到 `inputs/apple/` 与 `firmware/vendor/zhiyu/`（**仅编译期**），`if: always()` 清理步骤删除二者只保留 `firmware/vendor/zhiyu/README.md`；**绝不提交、绝不上传 artifact、绝不进 `dist/`**（`ci/compliance_check.py` 兜底） |
 | `KDK_URL` | 可选（仅 macOS `run_macos_jobs=true` 路径） | KDK 26.5.2 dmg 的私有直链 | 仅 `devkit-extract`（macos-15）从 Xcode 取 SDK 时使用；默认 ubuntu 路径不需要 |
 | `STOCK_BOOT_A_URL` | hybrid 路线必需 | 原厂 `.278` `boot_a` 镜像（96 MiB）的私有直链（http(s)） | 仅 hybrid：`installer-build --stock-boot-a` 取其中的内核字节；**永不公开** |
 | `INSTALLER_KERNEL_URL` | mainline 路线必需（与上项二选一） | arm64 Linux `Image`（plain 或 `.gz`） | `INSTALLER_KERNEL=mainline` 时使用 |
@@ -72,11 +77,12 @@
 > | --- | --- |
 > | `DEVKIT_ARCHIVE_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/devkit-sdk-kdk.tar.zst` |
 > | `MAC_BUNDLE_URL` | `https://github.com/<owner>/<private-repo>/releases/download/mac-bundle-2027-01/foxshuo-mac-bundle.tar.zst` |
+> | `BUILD_EXTRAS_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/build-extras.tar.zst` |
 > | `STOCK_BOOT_A_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/boot_a_278.img` |
 > | `KDK_URL`（仅 `run_macos_jobs=true`） | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg` |
 > | `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` | 同上格式 |
 >
-> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`）、`ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）以及 `build-prebuilt` 的 Mac bundle 恢复步骤（`MAC_BUNDLE_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
+> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`）、`ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）以及 `build-prebuilt` 的 Mac bundle / build extras 恢复步骤（`MAC_BUNDLE_URL`、`BUILD_EXTRAS_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
 >
 > 1. URL 匹配 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` → `GH_TOKEN="$PRIVATE_ASSET_TOKEN" gh release download "$tag" -R "$owner/$repo" -p "$asset" -O "<dest>.part" --clobber`（`curl` 直连私有 Release 链接会 404）；
 > 2. URL 为 `https://api.github.com/...` → `curl -H "Authorization: Bearer $PRIVATE_ASSET_TOKEN" -H "Accept: application/octet-stream"`；
@@ -122,6 +128,26 @@ bash ci/build-mac-bundle.sh
 3. `DEVKIT_ARCHIVE_URL` 需是包含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/`（只含头文件）的 `.tar.zst`/`.tar` 私有归档；ubuntu runner 用 `extract-devkit.sh` 直接解包、按 `pins/devkit.lock.toml` 校验后保存缓存，不需要 `KDK_URL`。
 4. 触发 `prebuilt.yml`（push 或 `workflow_dispatch`），`run_macos_jobs` 保持 `false`。若 `build-prebuilt` 报 `macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set`，按上面 1–2 步补齐即可。
 
+**本机打包额外编译输入**（`tools/build prebuilt` 在 SDK/KDK 之外还需要的最小闭源输入，由私有归档提供，不拆散上游整链）：
+
+```bash
+bash ci/pack-build-extras.sh
+# 产物：
+#   out/build-extras.tar.zst
+#   out/build-extras.tar.zst.sha256
+# 可选参数：--source <voiddel_26c91> --apple-dir <inputs_26c91/apple> --vendor-fw <firmware/vendor/zhiyu> --out DIR
+```
+
+脚本行为：按 `pins/kernel-build.lock.toml` 的 `[desktop_collection]` + `pins/apple.lock.toml` 校验并打包 `apple/<build>/<member>`（当前 `apple/26C91/kernelcache.release.mac17j`，32,747,338 B / sha256 `321f5be0…`，即 `tools/build` 的 `ensure_display_abi()` 读取的 `inputs/apple/` 路径）；按 `pins/vendor-firmware.lock.toml` 逐个 sha256 校验 `firmware/vendor/zhiyu/` 的 14 个钉死文件并打进 `vendor-fw/`（`boards/zhiyu/modules.toml` 的 `firmware = "../../firmware/vendor/zhiyu"`，`firmware()`/`wifi.py`/`drivers.py`/上游 `tools/installer-build` 都读它）。本机 `stage4/voiddel_26c91/firmware/vendor/zhiyu` 是指向 `vendor-fw-zhiyu/` 的符号链接且缺 `SecParti.cfg`：脚本按 pin 自动从同机 `repos/onepluspad-2pro-macos/firmware/vendor/erhai/SecParti.cfg` 校验取用并打印 `note:`（可用 `VENDOR_FW_EXTRA_DIR` 追加回退目录）；仍缺则直接报错。归档内符号链接一律解引用为普通文件、mtime 归一，`SHA256SUMS` 覆盖全部成员，`EXTRAS.json` 记录元数据。
+
+上传与配置：
+1. 把 `build-extras.tar.zst` 上传到私有 GitHub Release 附件：
+   ```bash
+   gh release upload private-inputs-2027-01 out/build-extras.tar.zst --repo <owner>/<private-repo> --clobber
+   ```
+2. 仓库 Settings → Secrets 新增 `BUILD_EXTRAS_URL` = 该私有 Release 附件的下载链接（`PRIVATE_ASSET_TOKEN` 同前，需私有仓库 `Contents: read`）。若未配置，`build-prebuilt` 会直接报 `secrets.BUILD_EXTRAS_URL is not set`。
+3. `build-prebuilt` 在恢复 Mac bundle 之后、调 `tools/build prebuilt` 之前，经 `ci/private_download.sh` 拉取该归档 → `sha256sum -c SHA256SUMS` → `apple/` 合并到 `inputs/apple/`、`vendor-fw/` 合并到 `firmware/vendor/zhiyu/` → `ci/build-prebuilt.sh` 再用 `pins/kernel-build.lock.toml` 预检这两类输入是否到位；作业最后的 `if: always()` 清理步骤执行 `rm -rf inputs out/build-extras` 并清空 `firmware/vendor/zhiyu/`（只保留 `README.md`，并断言无残留）。最终 `out/dist` 仍由 `ci/compliance_check.py` 强制 0 固件/0 Apple 文件泄露。
+
 ---
 
 ## 三、触发顺序（首次试跑）
@@ -138,7 +164,7 @@ bash ci/build-mac-bundle.sh
    - `devkit-extract-linux`（ubuntu-24.04，默认）：解包 `secrets.DEVKIT_ARCHIVE_URL`（需含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/` 头文件），按 `pins/devkit.lock.toml` 校验 → `actions/cache/save` → 清临时文件。不依赖 Xcode/macOS。
    - （可选）勾选 `run_macos_jobs=true` 时才出现的 Mac 作业：`devkit-extract`（macos-15，从 runner Xcode 取 SDK + `KDK_URL`）、`swift-apps`（macos-15）、`host-tools-macos`（macos-15，`darwin-arm64`/`darwin-x86_64`）。
    - `host-tools`（ubuntu-24.04，必需）：只编 `linux-x86_64`（`mkapfs`/`apfsck`/`lzfse`/`lz4`）→ `manifest.json` 自检 → artifact `host-tools-linux-x86_64`。
-   - `build-prebuilt`（ubuntu-24.04）：恢复私有缓存 → 下载必需 `host-tools-linux-x86_64` 到 `out/host-tools`（`verify-one linux-x86_64`）→ 若 Mac 作业被跳过则从 `secrets.MAC_BUNDLE_URL` 下载并校验 `SHA256SUMS`，把 `swift-apps/` 与 `host-tools/darwin-*` 展开到 `out/`（darwin 目录有则 `verify-one`，无则标注 optional）→ 确认 `out/swift-apps` 非空 → `tools/build` 交叉编译 → 4 个确定性 `tar.zst` + `prebuilt-manifest.json`（kext 数自动统计）+ `PREBUILT-SHA256SUMS` → 合规门禁 → artifact `prebuilt-dist`。
+   - `build-prebuilt`（ubuntu-24.04）：恢复私有缓存 → 下载必需 `host-tools-linux-x86_64` 到 `out/host-tools`（`verify-one linux-x86_64`）→ 若 Mac 作业被跳过则从 `secrets.MAC_BUNDLE_URL` 下载并校验 `SHA256SUMS`，把 `swift-apps/` 与 `host-tools/darwin-*` 展开到 `out/`（darwin 目录有则 `verify-one`，无则标注 optional）→ 确认 `out/swift-apps` 非空 → 从 `secrets.BUILD_EXTRAS_URL` 下载 build extras、校验 `SHA256SUMS`，把 `apple/` 合并到 `inputs/apple/`、`vendor-fw/` 合并到 `firmware/vendor/zhiyu/`（仅编译期）→ `tools/build prebuilt` 交叉编译 → 4 个确定性 `tar.zst` + `prebuilt-manifest.json`（kext 数自动统计）+ `PREBUILT-SHA256SUMS` → 合规门禁 → artifact `prebuilt-dist` → `if: always()` 清理 `inputs/`、`out/build-extras` 与 `firmware/vendor/zhiyu/*`（保留 `README.md`）。
    - `build-installer`（ubuntu-24.04）：下载 `prebuilt-dist` → 校验/合规 → **拉取私有输入**（`fetch-installer-inputs.sh`）→ 跑 `ci/build-installer.sh`（内部：准备/复用 arm64 sysroot → `installer-build/build_installer.py` → 生成 `installer.img` 96 MiB + `installer-build.json` → 校验嵌入 SUMS → 追加 `installer.img` 到 SUMS → 合规 + selfcheck）→ artifact `release-dist`。
    - `stage-release`（ubuntu-24.04）：下载 `release-dist` → `ci/stage-release.sh` 组装发布包（`install.sh`、`install.cmd`、`installer/foxshuo/`、`python-embed/`、`udev/`）→ 合规 → artifact `release-bundle`。
 4. **检查产物**（Actions 页面下载 artifact，或本地对照）：
@@ -161,8 +187,11 @@ bash ci/build-mac-bundle.sh
 2. **私有输入与 Mac 包**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；若日志出现 `private GitHub Release assets need PRIVATE_ASSET_TOKEN`，说明 URL 指向私有 Release 但 token 未配或权限不足（需要私有资产仓库的 `Contents: read`）。默认路径下：
    - `DEVKIT_ARCHIVE_URL` 未配/归档缺少 SDK 或 `kdk/` 目录 → `devkit-extract-linux` 报 `DEVKIT_ARCHIVE_URL` 相关错误（不会自动跑去开 Mac runner）；归档内 `SDKSettings.json` 与 `pins/devkit.lock.toml` 不一致会直接 pin mismatch。
    - 未勾 `run_macos_jobs` 且未配 `MAC_BUNDLE_URL` → `build-prebuilt` 明确报 `macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set`；`MAC_BUNDLE_URL` 的 `SHA256SUMS` 校验失败/缺 `host-tools/darwin-*` 也会在 `out/mac-bundle` 步骤直接失败。
-   - `PRIVATE_ASSET_TOKEN`/`MAC_BUNDLE_URL`/`DEVKIT_ARCHIVE_URL` 的 owner/repo/tag/asset 拼写错误同样会体现在下载失败日志中。`*_SHA256` 不匹配会立刻失败并删除文件。
-3. **`build-prebuilt` 的上游产物路径假设**：`$BUILD/builder/out/k27/kernel.macho`、`$BUILD/native-kexts`、`$BUILD/{graphics,utilities,wifi,rotate,torch,dsp}`、`$SWIFT_APPS_DIR`、`$HOST_TOOLS_DIR`（`host-tools` 作业已补，`build-prebuilt.sh` 断言 `out/host-tools/linux-x86_64` 存在）。第一次跑大概率还需要在 `build-prebuilt.sh` 或 `prebuilt.yml` 里对齐真实产物路径。
+   - 未配 `BUILD_EXTRAS_URL` → `build-prebuilt` 明确报 `secrets.BUILD_EXTRAS_URL is not set`；归档缺 `apple/26C91/kernelcache.release.mac17j` / `vendor-fw/` / `SecParti.cfg` 或 `SHA256SUMS` 校验失败会在 `Build Kernel` 之前的 extras 步骤直接失败；若绕过步骤，`ci/build-prebuilt.sh` 也会在调 `tools/build prebuilt` 前按 `pins/kernel-build.lock.toml` 预检并给出同样可操作的报错。
+   - `PRIVATE_ASSET_TOKEN`/`MAC_BUNDLE_URL`/`BUILD_EXTRAS_URL`/`DEVKIT_ARCHIVE_URL` 的 owner/repo/tag/asset 拼写错误同样会体现在下载失败日志中。`*_SHA256` 不匹配会立刻失败并删除文件。
+3. **`build-prebuilt` 与上游接口（已对齐）**：`ci/build-prebuilt.sh` 只调用真实存在的子命令 `python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"`（`--output`/`--dist` 在仓库外，默认 `${RUNNER_TEMP:-/tmp}/foxshuo-build/...`），不再调用不存在的 `drivers`，也不调用会触发 `collection()`（需要 Apple 13 GiB desktop kernelcache）的 `boot`/`wifi`/`rotate`。staging 路径逐字对应 `tools/build-support/prebuilt.py pack()`：`$BUILD/builder/out/k27/kernel.macho`、`$BUILD/{native-kexts,persistent-kexts}`、`$BUILD/graphics/{TurnipMetal.bundle,adreno-firmware,erhai-metal-probe}`、`$BUILD/{utilities,wifi,rotate,krunkit}/install`。
+   **额外编译输入（已由 `secrets.BUILD_EXTRAS_URL` 私有归档提供）**：`tools/build prebuilt` 的 `_ensure_source_products()` 需要 ① Apple `desktop_collection` 成员（`inputs/apple/26C91/kernelcache.release.mac17j`，`ensure_display_abi()` 用）与 ② `firmware/vendor/zhiyu/` 板级原厂固件（`firmware()` 的 `SecParti.cfg`、touch novatek、WCN7860、Adreno830、Sm8750Video、audio、sensors）。公开仓库按合规只带 `firmware/vendor/zhiyu/README.md`，所以这两类由 `ci/pack-build-extras.sh` 在本机打包、经 `secrets.BUILD_EXTRAS_URL` 在 `build-prebuilt` 中临时展开，`if: always()` 清理步骤删回只剩 `README.md`，保证不提交、不进 artifact、不进 `dist/`。
+   **仍存在的数据依赖**：`tools/build prebuilt` 末尾还会调用上游 `tools/installer-build --inputs inputs ...` 打包 `installer.img`（它需要钉死的 Ubuntu 内核/包等输入，且其 `SOURCES` 也含 `firmware/vendor/zhiyu`），这一步的输入不在 `build-extras` 里；需要为 `inputs/` 提供对应上游安装器输入（或预热的 `inputs/products` 产品缓存）。另外 `tools/build` 的 v2 overlay 已在组装脚本中注入 3 行 `INPUTS/kdk` 复用逻辑（`build_kernel_fresh` 直接用 `inputs/kdk` 头文件，不再下载 KDK dmg），且 `tools/installer-build` 必须保留。
 4. **Windows：`install.cmd --self-test` 与 `host-run --dry-run`** 仍未在真实 Windows 上跑过（本机是 macOS）；`python-embed` 解包与 `._pth` 已在本机验证过字节与路径，但 COM 口实收（`WindowsSerialPort`）需真机验证。
 5. **`installer.img` 真机启动**：hybrid 路线（原厂 `.278` kernel + 我们的 initramfs）是否被 ABL 以 `rdinit=/init` 拉起、configfs gadget 是否出现 `/dev/ttyGS0`、`resize.f2fs`/`e2fsck` 是否在 ramdisk 中可执行——全部只能在真机 `fastboot boot`（免刷）验证，CI 无法覆盖。
 6. **合规门禁**：`installer-build.json` 已删除构建机绝对路径（只写文件名），但因新增了文件若触发 `BUILD-PATH`/`FORBIDDEN-TEXT`，优先看 `compliance_check.py --json <dist>` 的 `violations` 里具体文件与匹配片段。
@@ -173,12 +202,12 @@ bash ci/build-mac-bundle.sh
 
 ```bash
 cd stage4/foxshuoInstaller_v2
-python3 -m unittest discover -s tests -p "test_*.py"       # 240 tests：本机 238 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
+python3 -m unittest discover -s tests -p "test_*.py"       # 252 tests：本机 250 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
 python3 ci/compliance_check.py src resources ci pins installer-build
 bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/stage-release.sh \
         ci/fetch-python-embed.sh ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh \
         ci/private_download.sh ci/devkit/extract-devkit.sh
-bash -n ci/build-host-tools.sh ci/build-mac-bundle.sh ci/assemble-publish-repo.sh
+bash -n ci/build-host-tools.sh ci/build-mac-bundle.sh ci/pack-build-extras.sh ci/assemble-publish-repo.sh
 bash -n ci/devkit/extract-devkit.sh ci/devkit/verify-cache.sh
 python3 tests/check_install_cmd.py src/scripts/install.cmd
 python3 -m unittest tests.test_ci_tools -v                  # 含 mac bundle / devkit 归档 / 平台选择校验
@@ -200,8 +229,8 @@ bash ci/assemble-publish-repo.sh --out /path/to/new-repo
 ```
 
 - 只读源目录与 overlay；`--out` 必须是新目录或空目录（非空直接拒绝，退出 2）。
-- 上游按 §1.1 白名单拷贝（`tools/` 不含旧 `tools/installer-build`、`boot/`、`drivers/`、`image/`、`userland/`、`boards/`、`pins/`、`LICENSES/`、`LICENSE`、`NOTICE`、`kernel/config/desktop-kc-keep.txt`）；`firmware/` 只拷 `vendor/zhiyu/README.md`（工作树里被删时从 `git HEAD` 只读恢复），原厂固件二进制绝不复制（拷贝后断言 `firmware/` 下无其它文件、`boot/` 无 `.mbn/.mdt/.elf`）。
+- 上游按 §1.1 白名单拷贝（`tools/`（含上游 `tools/installer-build`）、`boot/`、`drivers/`、`image/`、`userland/`、`boards/`、`pins/`、`LICENSES/`、`LICENSE`、`NOTICE`、`kernel/config/desktop-kc-keep.txt`、`kernel/patches/` 整目录）；拷贝后对 `$OUT/tools/build` 注入 3 行 `INPUTS/kdk` 复用逻辑（只改输出目录，不动源树）；`firmware/` 只拷 `vendor/zhiyu/README.md`（工作树里被删时从 `git HEAD` 只读恢复），原厂固件二进制绝不复制（拷贝后断言 `firmware/` 下无其它文件、`boot/` 无 `.mbn/.mdt/.elf`）。
 - overlay v2：`.github/workflows/`、`src/`、`ci/`、`installer-build/`、`resources/`、`pins/`（与上游 pins 合并）、`tests/`、`docs/`；清理 `__pycache__`/`*.pyc`/`.DS_Store`。
-- 写 `VERSION`（v2 版本）；自动处理 §1.3 的 `boot/bento/menu_*.rgb565`、`apps/*`（含 `osk_v110` → `ErhaiTouchKeyboard`、`EldenIcon.swift`）。
+- 写 `VERSION`（v2 版本）；自动处理 §1.3 的 `boot/bento/`（`menu_*.rgb565`、`stage0_bento_zhiyu.c`、`zhiyu-xnu-shim.bin`、`zhiyu.hw.dtb`）与 `apps/*`（含 `osk_v110` → `ErhaiTouchKeyboard`、`EldenIcon.swift`）。
 - 结束前跑 overlay 目录合规门禁 + 全部 `bash -n` + 拷贝树本机路径扫描（对 `apps tools boot drivers image userland boards kernel pins resources ci installer-build src` 跑 `grep -rInE '/(Users|home)/[A-Za-z0-9_.-]{2,}/'`，`tests/`、`docs/` 因含测试夹具串不扫），打印 `notes` / `MISSING` / `BLOCKERS`：缺失项或本机路径残留时退出 3 并给出 `NOT READY`，全部就绪退出 0（`READY`）。
 - 本机路径残留（已修复）：上游工作树未跟踪文件 `voiddel_26c91/image/apfs_mac.py:10` 原写死 `DEFAULT_APFSPROGS = Path("/Users/<name>/.../stage4/build_26c91/apfsprogs")`，已改为 `Path(os.environ.get("APFS_PREBUILT_DIR") or Path(__file__).resolve().parent / "apfsprogs")`；`apps/`、v2 源码与文档均无本机路径。

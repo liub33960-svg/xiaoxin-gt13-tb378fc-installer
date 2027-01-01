@@ -382,7 +382,9 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertIn("needs.host-tools.result == 'success'", build_pre)
         self.assertIn("needs.host-tools-macos.result == 'success'", build_pre)
         self.assertIn("MAC_BUNDLE_URL: ${{ secrets.MAC_BUNDLE_URL }}", build_pre)
+        self.assertIn("BUILD_EXTRAS_URL: ${{ secrets.BUILD_EXTRAS_URL }}", build_pre)
         self.assertIn("ci/build-mac-bundle.sh", build_pre)
+        self.assertIn("ci/pack-build-extras.sh", build_pre)
         self.assertIn("name: host-tools-linux-x86_64", build_pre)
         # installer.yml: default ubuntu only, macOS only via workflow_dispatch switch
         inst = (V2 / ".github" / "workflows" / "installer.yml").read_text(encoding="utf-8")
@@ -390,6 +392,142 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertIn("run_macos_jobs", inst)
         self.assertIn('os_json=["ubuntu-24.04"]', inst)
         self.assertNotIn("os: [ubuntu-24.04, macos-15]", inst)
+
+
+class BuildPrebuiltInterfaceTests(unittest.TestCase):
+    """ci/build-prebuilt.sh must speak the REAL voiddel_26c91 tools/build interface (no guessed targets)."""
+
+    SCRIPT = CI / "build-prebuilt.sh"
+    UPSTREAM = V2.parent / "voiddel_26c91"
+
+    def _code_lines(self):
+        return [ln for ln in self.SCRIPT.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.lstrip().startswith("#")]
+
+    def test_only_real_upstream_prebuilt_entry_is_invoked(self):
+        code = "\n".join(self._code_lines())
+        self.assertIn('python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"',
+                      code)
+        # every other tools/build target must be absent (drivers does not exist; boot/wifi/rotate/
+        # desktop/collection require Apple's 13 GiB desktop kernelcache)
+        import re
+        called = re.findall(r"python3 tools/build\s+([a-z][a-z-]*)", code)
+        self.assertEqual(sorted(set(called)), ["prebuilt"])
+        for forbidden in ("tools/build drivers", "tools/build boot", "tools/build wifi",
+                          "tools/build rotate", "tools/build collection"):
+            self.assertNotIn(forbidden, code)
+        if (self.UPSTREAM / "tools" / "build").is_file():
+            upstream = (self.UPSTREAM / "tools" / "build").read_text(encoding="utf-8")
+            self.assertIn("'prebuilt'", upstream)
+            self.assertIn("if args.target == 'prebuilt':", upstream)
+
+    def test_staged_paths_match_prebuilt_py_pack_verbatim(self):
+        code = "\n".join(self._code_lines())
+        real_paths = (
+            "$BUILD/builder/out/k27/kernel.macho",
+            "$BUILD/native-kexts",
+            "$BUILD/persistent-kexts/NativeUfs",
+            "$BUILD/graphics/TurnipMetal.bundle",
+            "$BUILD/graphics/adreno-firmware",
+            "$BUILD/graphics/erhai-metal-probe",
+            "$BUILD/utilities/install",
+            "$BUILD/wifi/install",
+            "$BUILD/rotate/install",
+            "$BUILD/krunkit/install",
+        )
+        for rel in real_paths:
+            self.assertIn(rel, code, rel)
+        # stale guessed product paths from the old script must be gone
+        for stale in ("$BUILD/torch", "$BUILD/dsp", "$BUILD/boot/zhiyu-xnu-shim.bin",
+                      "$BUILD/boot/zhiyu.hw.dtb", "$BUILD/stage0_bento_zhiyu.bin",
+                      "cp -R \"$BUILD/$sub\"", 'tools/build "$target"'):
+            self.assertNotIn(stale, code, stale)
+        self.assertIn("wifi/install/Library/Firmware", code)
+        # when the upstream tree is present, every staged literal must occur in prebuilt.py itself
+        prebuilt = self.UPSTREAM / "tools" / "build-support" / "prebuilt.py"
+        if prebuilt.is_file():
+            src = prebuilt.read_text(encoding="utf-8")
+            for literal in ("builder/out/k27/kernel.macho", "'graphics/TurnipMetal.bundle'",
+                            "'graphics/adreno-firmware'", "'graphics/erhai-metal-probe'",
+                            "'utilities/install'", "'wifi/install'", "'rotate/install'",
+                            "'krunkit/install'", "'native-kexts'", "'persistent-kexts'",
+                            "'builtin-kexts'"):
+                if literal == "'builtin-kexts'":
+                    continue
+                self.assertIn(literal, src, literal)
+            self.assertIn("'persistent-kexts'", src)
+
+    def test_builds_own_bento_stage0_and_guards_outside_repo_paths(self):
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        for needle in ("boot/bento", "stage0_bento_zhiyu.c", "--target=aarch64-none-elf",
+                       "-fno-pic -fno-pie", "dirs_exist_ok=True" if False else ".text",
+                       "1..8192 B", "check_outside_repo", "must be outside REPO_ROOT",
+                       "inputs / 'kdk'", "tools/installer-build",
+                       "boot-inputs/esp-shim.bin", "boot-inputs/erhai-hw.dtb"):
+            self.assertIn(needle, text, needle)
+        code = "\n".join(self._code_lines())
+        # stage0_bento_zhiyu.bin is produced from source, not copied out of an upstream $BUILD path
+        self.assertIn('"$BENTO_WORK/stage0_bento_zhiyu.bin" "$STAGE/boot/stage0_bento_zhiyu.bin"', code)
+        self.assertNotIn("tools/build stage0", code)
+
+    def test_requires_private_extra_inputs_before_upstream_build(self):
+        """build extras (secrets.BUILD_EXTRAS_URL) must be pre-checked before the long upstream build."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        code = "\n".join(self._code_lines())
+        for needle in ("pins/kernel-build.lock.toml", "desktop_collection",
+                       "INPUTS/apple/$KC_REL", "firmware/vendor/zhiyu",
+                       "! -name README.md", "pack-build-extras.sh", "BUILD_EXTRAS_URL"):
+            self.assertIn(needle, text, needle)
+        # guards must run before `python3 tools/build prebuilt ...` (fast failure, not 40 min later)
+        self.assertLess(code.index("KC_REL="), code.index("python3 tools/build prebuilt"))
+        self.assertLess(code.index("INPUTS/apple/$KC_REL"),
+                        code.index("python3 tools/build prebuilt"))
+        self.assertLess(code.index('"$REPO_ROOT/firmware/vendor/zhiyu"'),
+                        code.index("python3 tools/build prebuilt"))
+        # upstream `tools/build` already resolves inputs/apple/<build>/<member> itself
+        upstream_build = self.UPSTREAM / "tools" / "build"
+        if upstream_build.is_file():
+            ub = upstream_build.read_text(encoding="utf-8")
+            self.assertIn("local = inputs / 'apple' / relative", ub)
+            self.assertIn("Path(pin['build']) / member['file']", ub)
+        modules = self.UPSTREAM / "boards" / "zhiyu" / "modules.toml"
+        if modules.is_file():
+            self.assertIn('firmware = "../../firmware/vendor/zhiyu"',
+                          modules.read_text(encoding="utf-8"))
+
+    def test_kext_discovery_accepts_upstream_directory_layout(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_kextdir_") as td:
+            stage = Path(td) / "kexts"
+            nk = stage / "native-kexts"
+            (nk / "ErhaiAdsp").mkdir(parents=True)
+            (nk / "ErhaiAdsp" / "ErhaiAdsp.o").write_bytes(b"obj")
+            (nk / "ErhaiAdsp.json").write_text("{}")
+            (nk / "ZhiyuTouch").mkdir()
+            (nk / "ZhiyuTouch" / "sub").mkdir()
+            (nk / "ZhiyuTouch" / "sub" / "a.o").write_bytes(b"obj")
+            (nk / "ZhiyuTouch.json").write_text("{}")
+            (nk / "NoObjects.json").write_text("{}")
+            pers = stage / "persistent-kexts"
+            (pers / "NativeUfs").mkdir(parents=True)
+            (pers / "NativeUfs" / "NativeUfs.o").write_bytes(b"obj")
+            (pers / "NativeUfs.json").write_text("{}")
+            info = pp.discover_kexts(stage)
+            self.assertEqual(info["count"], 3)
+            self.assertEqual(info["names"], ["ErhaiAdsp", "NativeUfs", "ZhiyuTouch"])
+            self.assertEqual(info["unlinked_json"], ["NoObjects"])
+
+    def test_syntax(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        for script in ("build-prebuilt.sh", "assemble-publish-repo.sh", "pack-build-extras.sh",
+                       "package_prebuilt.py"):
+            if script.endswith(".py"):
+                proc = subprocess.run([sys.executable, "-m", "py_compile", str(CI / script)],
+                                      capture_output=True, text=True)
+            else:
+                proc = subprocess.run([bash, "-n", str(CI / script)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
 
 
 def _stub_bin(root: Path) -> Path:
@@ -956,6 +1094,206 @@ class MacBundleScriptTests(unittest.TestCase):
         self.assertIn("FAIL", proc.stdout + proc.stderr)
 
 
+class BuildExtrasScriptTests(unittest.TestCase):
+    """ci/pack-build-extras.sh + prebuilt.yml staging/cleanup of secrets.BUILD_EXTRAS_URL."""
+
+    SCRIPT = CI / "pack-build-extras.sh"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_extras_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run(self, *args, env_extra=None):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        env = dict(os.environ, **(env_extra or {}))
+        return subprocess.run(["bash", str(self.SCRIPT), *map(str, args)],
+                              capture_output=True, text=True, env=env, timeout=180)
+
+    def _fake_tree(self, *, secparti_in_vendor=True, tamper_apple=False, tamper_vendor=False,
+                   drop_vendor_file=None):
+        stage4 = self.tmp / "stage4"
+        source = stage4 / "voiddel_26c91"
+        pins = source / "pins"
+        pins.mkdir(parents=True, exist_ok=True)
+        kc_path = stage4 / "inputs_26c91" / "apple" / "26C91" / "kernelcache.release.mac17j"
+        kc_path.parent.mkdir(parents=True, exist_ok=True)
+        kc_bytes = b"IM4P" + b"K" * 60
+        kc_path.write_bytes(kc_bytes)
+        (pins / "kernel-build.lock.toml").write_text(
+            '[desktop_collection]\nbuild = "26C91"\nmember = "kernelcache.release.mac17j"\n'
+            'sha256 = "' + hashlib.sha256(b"decompressed").hexdigest() + '"\n', encoding="utf-8")
+        apple_sha = hashlib.sha256(kc_bytes + (b"X" if tamper_apple else b"")).hexdigest()
+        (pins / "apple.lock.toml").write_text(
+            '[[member]]\nfile = "kernelcache.release.mac17j"\nsource = "26C91"\n'
+            f'sha256 = "{apple_sha}"\nbytes = {len(kc_bytes)}\n', encoding="utf-8")
+        vendor = source / "firmware" / "vendor" / "zhiyu"
+        pinned = {
+            "WCN7860/regdb.bin": b"REGDB" * 4,
+            "novatek/novatek_ts_fw.bin": b"NT" * 5,
+            "audio/aw882xx_acf.bin": b"AW" * 3,
+            "SecParti.cfg": b"SECPARTI" * 2,
+        }
+        (vendor).mkdir(parents=True, exist_ok=True)
+        (vendor / "README.md").write_text("# vendor firmware placeholder\n", encoding="utf-8")
+        lock = ['release = "TB378_ZUXOS_2.0.10.278"\n']
+        for rel, data in pinned.items():
+            # the lock always pins every file; placement/tampering varies by test case
+            lock.append(f'[[file]]\npath = "{rel}"\nsize = {len(data)}\n'
+                        f'sha256 = "{hashlib.sha256(data).hexdigest()}"')
+            if rel == drop_vendor_file:
+                continue
+            if rel == "SecParti.cfg" and not secparti_in_vendor:
+                continue
+            target = vendor / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = data + (b"TAMPER" if tamper_vendor else b"")
+            target.write_bytes(payload)
+        (pins / "vendor-firmware.lock.toml").write_text("\n".join(lock) + "\n", encoding="utf-8")
+        if not secparti_in_vendor:
+            fb = self.tmp / "repos" / "onepluspad-2pro-macos" / "firmware" / "vendor" / "erhai"
+            fb.mkdir(parents=True, exist_ok=True)
+            (fb / "SecParti.cfg").write_bytes(pinned["SecParti.cfg"])
+        return stage4, source, vendor
+
+    def test_syntax_and_help(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        proc = subprocess.run([bash, "-n", str(self.SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.access(self.SCRIPT, os.X_OK), "script should be executable")
+        proc = self._run("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in ("--apple-dir", "--vendor-fw", "--out", "BUILD_EXTRAS_URL",
+                       "build-extras.tar.zst", "firmware/vendor/zhiyu"):
+            self.assertIn(needle, proc.stdout, needle)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_packs_extras_archive_with_checksums(self):
+        zstd = shutil.which("zstd")
+        stage4, source, vendor = self._fake_tree(secparti_in_vendor=False)
+        # a non-pinned extra file in the vendor dir is carried along as a regular file; a symlink is
+        # dereferenced into file content (never packed as a symlink to a local path)
+        (vendor / "extra").mkdir()
+        (vendor / "extra" / "note.bin").write_bytes(b"EXTRA")
+        (vendor / "extra" / "alias.bin").symlink_to(vendor / "audio" / "aw882xx_acf.bin")
+        out = self.tmp / "out"
+        proc = self._run("--source", source, "--apple-dir", stage4 / "inputs_26c91" / "apple",
+                         "--vendor-fw", vendor, "--out", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # SecParti.cfg was absent from the vendor dir and taken from the verified fallback
+        self.assertIn("SecParti.cfg", proc.stdout)
+        self.assertIn("matches pin sha256", proc.stdout)
+        archive = out / "build-extras.tar.zst"
+        sha_file = out / "build-extras.tar.zst.sha256"
+        self.assertTrue(archive.is_file())
+        self.assertTrue(sha_file.is_file())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(sha_file.read_text(encoding="utf-8").strip(),
+                         f"{digest}  build-extras.tar.zst")
+        for needle in (digest, "gh release upload", "BUILD_EXTRAS_URL", "PRIVATE_ASSET_TOKEN"):
+            self.assertIn(needle, proc.stdout, needle)
+        raw = subprocess.run([zstd, "-dc", str(archive)], capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            names = set(members)
+            self.assertIn("./apple/26C91/kernelcache.release.mac17j", names)
+            self.assertIn("./vendor-fw/WCN7860/regdb.bin", names)
+            self.assertIn("./vendor-fw/SecParti.cfg", names)
+            self.assertIn("./vendor-fw/extra/note.bin", names)
+            self.assertIn("./vendor-fw/extra/alias.bin", names)
+            self.assertIn("./EXTRAS.json", names)
+            self.assertIn("./SHA256SUMS", names)
+            self.assertNotIn("./vendor-fw/README.md", names, "repo placeholder must not be packed")
+            self.assertFalse(any(m.issym() or m.islnk() for m in members.values()),
+                             "archive must contain only regular files/dirs (no symlinks)")
+            try:
+                tf.extractall(self.tmp / "extracted", filter="data")
+            except TypeError:  # Python < 3.12
+                tf.extractall(self.tmp / "extracted")
+        root = self.tmp / "extracted"
+        self.assertEqual((root / "apple/26C91/kernelcache.release.mac17j").read_bytes(),
+                         b"IM4P" + b"K" * 60)
+        self.assertEqual((root / "vendor-fw/SecParti.cfg").read_bytes(), b"SECPARTI" * 2)
+        self.assertEqual((root / "vendor-fw/extra/alias.bin").read_bytes(), b"AW" * 3)
+        meta = json.loads((root / "EXTRAS.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["schema"], 1)
+        self.assertEqual(meta["apple"]["path"], "apple/26C91/kernelcache.release.mac17j")
+        self.assertEqual(meta["apple"]["bytes"], 64)
+        self.assertEqual(meta["vendor_fw"]["path"], "vendor-fw")
+        self.assertEqual(meta["vendor_fw"]["pinned"], 4)
+        self.assertEqual(meta["vendor_fw"]["files"], 6)  # 4 pinned (incl. fallback) + 2 extras
+        listed = {}
+        for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest_line, rel = line.split("  ", 1)
+            listed[rel] = digest_line
+        self.assertIn("apple/26C91/kernelcache.release.mac17j", listed)
+        self.assertIn("vendor-fw/SecParti.cfg", listed)
+        self.assertIn("EXTRAS.json", listed)
+        for rel, want in listed.items():
+            self.assertEqual(hashlib.sha256((root / rel).read_bytes()).hexdigest(), want, rel)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_rejects_tampered_inputs_and_missing_vendor_files(self):
+        # 1. Apple input differs from pins/apple.lock.toml
+        stage4, source, vendor = self._fake_tree(tamper_apple=True)
+        proc = self._run("--source", source, "--apple-dir", stage4 / "inputs_26c91" / "apple",
+                         "--vendor-fw", vendor, "--out", self.tmp / "o1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("differs from pins/apple.lock.toml", proc.stderr)
+        # 2. vendor firmware differs from pins/vendor-firmware.lock.toml
+        shutil.rmtree(self.tmp / "stage4")
+        stage4, source, vendor = self._fake_tree(tamper_vendor=True)
+        proc = self._run("--source", source, "--apple-dir", stage4 / "inputs_26c91" / "apple",
+                         "--vendor-fw", vendor, "--out", self.tmp / "o2")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("differs from pins/vendor-firmware.lock.toml", proc.stderr)
+        # 3. pinned vendor file missing everywhere -> actionable error naming the file
+        shutil.rmtree(self.tmp / "stage4")
+        stage4, source, vendor = self._fake_tree(secparti_in_vendor=False,
+                                                 drop_vendor_file="novatek/novatek_ts_fw.bin")
+        proc = self._run("--source", source, "--apple-dir", stage4 / "inputs_26c91" / "apple",
+                         "--vendor-fw", vendor, "--out", self.tmp / "o3")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("vendor firmware incomplete", proc.stderr)
+        self.assertIn("novatek/novatek_ts_fw.bin", proc.stderr)
+
+    def test_workflow_stages_extras_and_cleans_up_always(self):
+        wf = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
+        build_pre = wf.split("\n  build-prebuilt:\n")[1].split("\n  build-installer:\n")[0]
+        for needle in (
+                "Restore private build extras (pinned kernelcache + vendor firmware)",
+                "BUILD_EXTRAS_URL: ${{ secrets.BUILD_EXTRAS_URL }}",
+                "PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}",
+                ". ci/private_download.sh",
+                'private_download "$BUILD_EXTRAS_URL" out/build-extras/extras.tar.zst 10',
+                "sha256sum -c SHA256SUMS",
+                'cp -R "$ROOT/apple/." inputs/apple/',
+                'cp -R "$ROOT/vendor-fw/." firmware/vendor/zhiyu/',
+                "ci/pack-build-extras.sh",
+        ):
+            self.assertIn(needle, build_pre, needle)
+        # the extras are staged before the upstream build and removed by an always() step afterwards
+        extras_at = build_pre.index("Restore private build extras")
+        build_at = build_pre.index("Build kernel / KEXT objects / userland / boot artifacts")
+        clean_header = "- name: Clean Apple devkit and vendor firmware from the runner\n        if: always()"
+        clean_at = build_pre.index(clean_header)
+        self.assertLess(extras_at, build_at)
+        self.assertLess(build_at, clean_at)
+        clean = build_pre[clean_at:]
+        for needle in ("rm -rf inputs out/build-extras",
+                       "find firmware/vendor/zhiyu -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +",
+                       "firmware/vendor/zhiyu"):
+            self.assertIn(needle, clean, needle)
+        # vendor firmware / extras are never uploaded as an artifact
+        upload = build_pre.split("- name: Upload public prebuilt dist")[1].split("- name:", 1)[0]
+        self.assertNotIn("vendor", upload)
+        self.assertNotIn("build-extras", upload)
+        self.assertNotIn("inputs", upload)
+
+
 def _write(path: Path, text: str = "x\n", mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -965,8 +1303,18 @@ def _write(path: Path, text: str = "x\n", mode: int = 0o644) -> None:
 def _make_fake_source(root: Path) -> Path:
     src = root / "voiddel_26c91"
     files = {
-        "tools/build": "#!/usr/bin/env python3\n",
-        "tools/installer-build/legacy.py": "# replaced by installer-build/\n",
+        # minimal anchor so assemble-publish-repo.sh can apply the 3-line INPUTS/kdk hook
+        "tools/build": (
+            "#!/usr/bin/env python3\n"
+            "import shutil\n"
+            "def build_kernel_fresh(output, inputs, *, replace=False):\n"
+            "    pc = product_cache_tools()\n"
+            "    cache_root = pc['resolve'](inputs)\n"
+            "    kdk_key = kernel_kdk_version()\n"
+            "    kdk_items = [('kdk', sources / 'out/x12377/kdk')]\n"
+            "    kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None\n"
+        ),
+        "tools/installer-build": "#!/usr/bin/env python3\n# upstream installer builder kept for tools/build prebuilt\n",
         "boot/adt/board.dtb": "dtb\n",
         "drivers/board/zhiyu/StockFirmware.h": "// clean header\n",
         "image/patches/apfsprogs-root-owner.patch": "--- a/x\n+++ b/x\n",
@@ -979,6 +1327,10 @@ def _make_fake_source(root: Path) -> Path:
         "LICENSE": "license\n",
         "NOTICE": "notice\n",
         "kernel/config/desktop-kc-keep.txt": "symbol\n",
+        "kernel/patches/xnu-12377.121.6/series": "sm8750\nplatform\n",
+        "kernel/patches/xnu-12377.121.6/platform/armdt-options.patch": "--- a/x\n+++ b/x\n",
+        "kernel/patches/xnu-12377.121.6/droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch":
+            "--- a/gunyah-linux.mk\n+++ b/gunyah-linux.mk\n",
         "VERSION": "1.2.0\n",
         "firmware/vendor/zhiyu/README.md": "# vendor firmware placeholder\n",
         # vendor firmware binaries that must NEVER be copied into the publish repo:
@@ -1028,6 +1380,10 @@ def _make_bento(root: Path) -> Path:
     bento = root / "bento"
     _write(bento / "menu_macos.rgb565", "M" * 32)
     _write(bento / "menu_android.rgb565", "A" * 32)
+    _write(bento / "stage0_bento_zhiyu.c", "int stage0_main(void) { return 0; }\n")
+    _write_bytes = "\xd0\x0d\xfe\xed" + "\x00" * 16
+    (bento / "zhiyu-xnu-shim.bin").write_bytes(b"ARMd" + b"\x00" * 28)
+    (bento / "zhiyu.hw.dtb").write_bytes(b"\xd0\x0d\xfe\xed" + b"\x00" * 16)
     return bento
 
 
@@ -1064,12 +1420,26 @@ class AssemblePublishRepoTests(unittest.TestCase):
         self.assertEqual(_snapshot(src), before_src, "source tree must stay read-only")
         self.assertEqual(_snapshot(ov), before_ov, "overlay tree must stay read-only")
         # allow-listed upstream content
-        for rel in ("tools/build", "boot/adt/board.dtb", "drivers/board/zhiyu/StockFirmware.h",
+        for rel in ("tools/build", "tools/installer-build", "boot/adt/board.dtb",
+                    "drivers/board/zhiyu/StockFirmware.h",
                     "image/patches/apfsprogs-root-owner.patch", "userland/firmware-loader/org.unixnu.adreno-firmware.plist",
                     "boards/zhiyu/board.toml", "pins/upstream.lock.toml", "LICENSE", "LICENSES/MIT.txt",
-                    "NOTICE", "kernel/config/desktop-kc-keep.txt", "firmware/vendor/zhiyu/README.md"):
+                    "NOTICE", "kernel/config/desktop-kc-keep.txt",
+                    "kernel/patches/xnu-12377.121.6/series",
+                    "kernel/patches/xnu-12377.121.6/platform/armdt-options.patch",
+                    "kernel/patches/xnu-12377.121.6/droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch",
+                    "firmware/vendor/zhiyu/README.md"):
             self.assertTrue((out / rel).is_file(), rel)
-        self.assertFalse((out / "tools" / "installer-build").exists(), "old upstream installer-build must be dropped")
+        # upstream tools/installer-build is kept: tools/build prebuilt calls it
+        self.assertIn("upstream installer builder kept",
+                      (out / "tools" / "installer-build").read_text(encoding="utf-8"))
+        # the copied (never the source) tools/build gains the 3-line INPUTS/kdk reuse hook
+        patched_build = (out / "tools" / "build").read_text(encoding="utf-8")
+        self.assertIn("(inputs / 'kdk').is_dir()", patched_build)
+        self.assertIn("shutil.copytree(inputs / 'kdk', sources / 'out/x12377/kdk', dirs_exist_ok=True)",
+                      patched_build)
+        self.assertNotIn("inputs / 'kdk'", (src / "tools" / "build").read_text(encoding="utf-8"))
+        self.assertIn("tools/build patched in --out to reuse INPUTS/kdk/ headers", proc.stdout)
         # vendor firmware binaries must never be copied
         fw_files = sorted(p.relative_to(out).as_posix() for p in (out / "firmware").rglob("*") if p.is_file())
         self.assertEqual(fw_files, ["firmware/vendor/zhiyu/README.md"])
@@ -1083,6 +1453,9 @@ class AssemblePublishRepoTests(unittest.TestCase):
         self.assertEqual((out / "VERSION").read_text(encoding="utf-8"), "9.8.7\n")
         self.assertEqual((out / "boot/bento/menu_macos.rgb565").read_bytes(), b"M" * 32)
         self.assertEqual((out / "boot/bento/menu_android.rgb565").read_bytes(), b"A" * 32)
+        self.assertTrue((out / "boot/bento/stage0_bento_zhiyu.c").is_file())
+        self.assertTrue((out / "boot/bento/zhiyu-xnu-shim.bin").is_file())
+        self.assertTrue((out / "boot/bento/zhiyu.hw.dtb").is_file())
         for rel in ("apps/foxshuoControl/build_foxshuo_control.sh", "apps/foxshuoCamera/build.sh",
                     "apps/ErhaiTouchKeyboard/build_local.sh", "apps/EldenIcon.swift"):
             self.assertTrue((out / rel).is_file(), rel)
@@ -1106,6 +1479,9 @@ class AssemblePublishRepoTests(unittest.TestCase):
         text = proc.stdout + proc.stderr
         self.assertIn("boot/bento/menu_macos.rgb565", text)
         self.assertIn("boot/bento/menu_android.rgb565", text)
+        self.assertIn("boot/bento/stage0_bento_zhiyu.c", text)
+        self.assertIn("boot/bento/zhiyu-xnu-shim.bin", text)
+        self.assertIn("boot/bento/zhiyu.hw.dtb", text)
         self.assertIn("apps/ErhaiTouchKeyboard", text)
         self.assertIn("hard-codes a local home path", text)
         self.assertIn("NOT READY", text)

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleExecutable</key>
+  <string>foxshuoCamera</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.foxshuo.camera</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>foxshuoCamera</string>
+  <key>CFBundleDisplayName</key>
+  <string>foxshuoCamera</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.2.3</string>
+  <key>CFBundleVersion</key>
+  <string>123</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSCameraUsageDescription</key>
+  <string>foxshuoCamera 需要访问前后摄像头以进行拍照和录像。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>foxshuoCamera 需要访问麦克风以在录像时收录声音。</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>

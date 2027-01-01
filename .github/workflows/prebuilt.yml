@@ -18,6 +18,9 @@
 #        │  secrets.MAC_BUNDLE_URL, fetched with secrets.PRIVATE_ASSET_TOKEN)
 #        ▼
 #   build-prebuilt (ubuntu)    restore caches + linux host-tools (+ mac bundle or mac artifacts)
+#        │                     + private build extras (secrets.BUILD_EXTRAS_URL: pinned Apple
+#        │                       kernelcache -> inputs/apple/, vendor firmware -> firmware/vendor/
+#        │                       zhiyu/ for the compile only; always() cleanup keeps README.md)
 #        │                     -> cross-compile kernel, KEXT objects, userland, boot
 #        │                     -> zhiyu-prebuilt-{kernel,kexts,userland,boot}.tar.zst + manifest + SUMS
 #        │                     -> compliance gate (no Apple files, no stock firmware, no private paths)
@@ -296,7 +299,9 @@ jobs:
           key: ${{ needs.devkit-check.outputs.kdk_key }}
           fail-on-cache-miss: true
       - name: Install packaging tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
+        # tools/build prebuilt needs zstd + the APFS helper VM deps; clang compiles our bento stage0
+        # (aarch64-none-elf, pure .text) from boot/bento/stage0_bento_zhiyu.c.
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd clang dpkg-dev cpio file qemu-system-x86 mtools busybox-static liblzfse1 >/dev/null
       - name: Download Linux host tools (required)
         uses: actions/download-artifact@v4
         with:
@@ -361,6 +366,38 @@ jobs:
             echo "ERROR: swift app payload missing (set secrets.MAC_BUNDLE_URL or run workflow_dispatch with run_macos_jobs=true)" >&2
             exit 1
           }
+      - name: Restore private build extras (pinned kernelcache + vendor firmware)
+        # Minimal extra compile inputs for the unmodified upstream `tools/build prebuilt` chain,
+        # packed locally by ci/pack-build-extras.sh into out/build-extras.tar.zst:
+        #   apple/      -> inputs/apple/            (pinned desktop_collection kernelcache.release.mac17j)
+        #   vendor-fw/  -> firmware/vendor/zhiyu/   (board vendor firmware, compile-time only)
+        # Closed-source payloads: never committed, never uploaded as an artifact, removed again by the
+        # `if: always()` cleanup step below (firmware/vendor/zhiyu/ keeps only README.md); the
+        # compliance gate still scans out/dist for any firmware/kernelcache leak.
+        env:
+          BUILD_EXTRAS_URL: ${{ secrets.BUILD_EXTRAS_URL }}
+          PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BUILD_EXTRAS_URL:-}" ]; then
+            echo "ERROR: secrets.BUILD_EXTRAS_URL is not set." >&2
+            echo "On a Mac run 'bash ci/pack-build-extras.sh' (packs the pinned inputs/apple/26C91/kernelcache.release.mac17j and firmware/vendor/zhiyu/), upload out/build-extras.tar.zst to a private GitHub Release and set secrets.BUILD_EXTRAS_URL (plus secrets.PRIVATE_ASSET_TOKEN with Contents: read on that private repo)." >&2
+            exit 1
+          fi
+          . ci/private_download.sh
+          rm -rf out/build-extras && mkdir -p out/build-extras/root
+          private_download "$BUILD_EXTRAS_URL" out/build-extras/extras.tar.zst 10
+          zstd -dc out/build-extras/extras.tar.zst | tar -C out/build-extras/root -xf -
+          ROOT=out/build-extras/root
+          ( cd "$ROOT" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "ERROR: build extras SHA256SUMS verification failed" >&2; exit 1; }
+          [ -f "$ROOT/apple/26C91/kernelcache.release.mac17j" ] || { echo "ERROR: build extras archive lacks apple/26C91/kernelcache.release.mac17j" >&2; exit 1; }
+          [ -d "$ROOT/vendor-fw" ] && [ -n "$(find "$ROOT/vendor-fw" -type f -print -quit)" ] || { echo "ERROR: build extras archive lacks vendor-fw/ (vendor firmware)" >&2; exit 1; }
+          mkdir -p inputs/apple firmware/vendor/zhiyu
+          cp -R "$ROOT/apple/." inputs/apple/
+          cp -R "$ROOT/vendor-fw/." firmware/vendor/zhiyu/
+          [ -f inputs/apple/26C91/kernelcache.release.mac17j ] || { echo "ERROR: inputs/apple/26C91/kernelcache.release.mac17j missing after merge" >&2; exit 1; }
+          [ -f firmware/vendor/zhiyu/SecParti.cfg ] || { echo "ERROR: vendor firmware incomplete after merge: firmware/vendor/zhiyu/SecParti.cfg missing" >&2; exit 1; }
+          rm -rf out/build-extras
       - name: Build kernel / KEXT objects / userland / boot artifacts
         env:
           VERSION: ${{ github.ref_name }}
@@ -382,9 +419,20 @@ jobs:
             out/dist/PREBUILT-SHA256SUMS
           if-no-files-found: error
           retention-days: 14
-      - name: Clean Apple devkit from the runner
+      - name: Clean Apple devkit and vendor firmware from the runner
         if: always()
-        run: rm -rf inputs
+        run: |
+          rm -rf inputs out/build-extras
+          if [ -d firmware/vendor/zhiyu ]; then
+            # vendor firmware is compile-time only: drop everything staged there, keep README.md
+            find firmware/vendor/zhiyu -mindepth 1 -maxdepth 1 ! -name README.md -exec rm -rf {} +
+          fi
+          leftover="$(find firmware/vendor/zhiyu -mindepth 1 ! -name README.md -print -quit 2>/dev/null || true)"
+          if [ -n "$leftover" ]; then
+            echo "ERROR: vendor firmware left on the runner after cleanup: $leftover" >&2
+            exit 1
+          fi
+          echo "runner clean: inputs/ and out/build-extras removed; firmware/vendor/zhiyu keeps only README.md"
 
   build-installer:
     name: Build installer.img (<= 96 MiB) + final compliance

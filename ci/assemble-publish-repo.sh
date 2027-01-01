@@ -14,6 +14,11 @@
 #   * --out must be a new (or empty) directory
 #   * vendor firmware binaries (firmware/vendor/zhiyu/*) are NEVER copied: only README.md is taken
 #     (from the working tree, or from git HEAD if it was deleted locally)
+#   * kernel/patches/ (XNU 26C91 series + gunyah-linux.mk) and kernel/config/ are copied
+#   * the copied tools/build is patched in --out (never in --source) with the 3-line v2 overlay
+#     that reuses pre-extracted KDK headers from INPUTS/kdk/ instead of downloading the Apple KDK dmg
+#   * boot/bento/ gets the two menu frames, stage0_bento_zhiyu.c (source, compiled in CI) and the
+#     our-own prebuilt zhiyu-xnu-shim.bin / zhiyu.hw.dtb that upstream tools/build does not produce
 #   * VERSION is written from the v2 package version (src/installer/foxshuo/__init__.py)
 #   * exits 3 when required inputs are still missing or known CI blockers remain (prints them),
 #     0 when the assembled tree is ready to push, 2 on usage/fatal errors.
@@ -88,7 +93,9 @@ copy_tree() { # copy_tree <relative path>
   cp -R "$SOURCE/$rel" "$OUT/$rel"
 }
 copy_tree tools
-rm -rf "$OUT/tools/installer-build"      # superseded by the v2 installer-build/ overlay
+# NOTE: upstream tools/installer-build is KEPT: `tools/build prebuilt` invokes it to seal the
+# upstream installer.img it lists in PREBUILT-SHA256SUMS. It lives at tools/installer-build and does
+# not conflict with our root-level installer-build/ directory used by ci/build-installer.sh.
 copy_tree boot
 copy_tree drivers
 copy_tree image
@@ -101,10 +108,47 @@ for rel in LICENSE NOTICE; do
   cp "$SOURCE/$rel" "$OUT/$rel"
 done
 
-# kernel keep-symbol table (only this file, not the whole kernel/ tree)
+# kernel keep-symbol table + the XNU 26C91 patch series (series, platform/armdt-options.patch,
+# local/gunyah-linux.mk, ...). Without kernel/patches the kernel builds unpatched and
+# tools/build-support/kernel.py cannot find gunyah-linux.mk.
 [ -f "$SOURCE/kernel/config/desktop-kc-keep.txt" ] || fail "upstream source missing: kernel/config/desktop-kc-keep.txt"
-mkdir -p "$OUT/kernel/config"
+[ -f "$SOURCE/kernel/patches/xnu-12377.121.6/series" ] || fail "upstream source missing: kernel/patches/xnu-12377.121.6/series"
+mkdir -p "$OUT/kernel/config" "$OUT/kernel/patches"
 cp "$SOURCE/kernel/config/desktop-kc-keep.txt" "$OUT/kernel/config/desktop-kc-keep.txt"
+cp -R "$SOURCE/kernel/patches"/. "$OUT/kernel/patches/"
+for need in "xnu-12377.121.6/series" "xnu-12377.121.6/platform/armdt-options.patch" \
+            "xnu-12377.121.6/droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch"; do
+  [ -f "$OUT/kernel/patches/$need" ] || fail "kernel/patches incomplete after copy: $need"
+done
+add_note "kernel/patches copied (XNU 26C91 series, platform/armdt-options.patch and the droidvm series that creates gunyah-linux.mk)"
+
+# Patch the COPIED tools/build (never $SOURCE) so build_kernel_fresh() reuses the headers already
+# extracted from the KDK into INPUTS/kdk/ (private devkit cache) instead of downloading/staging the
+# 1+ GiB KDK dmg. tools/build-support/kernel.py already skips kdk-headers.py when X/kdk has *.h.
+python3 - "$OUT/tools/build" <<'PY_PATCH_KDK'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+marker = "# v2 overlay: reuse pre-extracted KDK headers"
+if marker in text:
+    print("tools/build already patched")
+    raise SystemExit(0)
+anchor = "    kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None\n"
+if text.count(anchor) != 1:
+    raise SystemExit(f"ERROR: tools/build KDK anchor found {text.count(anchor)} times (expected 1); refusing to guess")
+inject = (
+    "    # v2 overlay: reuse pre-extracted KDK headers from INPUTS/kdk/ (no KDK dmg download)\n"
+    "    if not kdk_hit and (inputs / 'kdk').is_dir() and any((inputs / 'kdk').rglob('*.h')):\n"
+    "        shutil.copytree(inputs / 'kdk', sources / 'out/x12377/kdk', dirs_exist_ok=True)\n"
+    "        kdk_hit = True\n"
+)
+text = text.replace(anchor, anchor + inject)
+path.write_text(text, encoding="utf-8")
+print("patched tools/build for INPUTS/kdk reuse")
+PY_PATCH_KDK
+add_note "tools/build patched in --out to reuse INPUTS/kdk/ headers (3-line build_kernel_fresh hook)"
 
 # firmware/vendor/zhiyu: README.md ONLY — vendor firmware binaries must never enter the repo
 mkdir -p "$OUT/firmware/vendor/zhiyu"
@@ -158,18 +202,33 @@ add_note "VERSION written as $VERSION (v2; upstream working tree had $upstream_v
 # ---------------------------------------------------------------------------------------------
 SOURCE_PARENT="$(cd "$SOURCE/.." && pwd)"
 mkdir -p "$OUT/boot/bento"
-for frame in menu_macos.rgb565 menu_android.rgb565; do
-  if [ -f "$OUT/boot/bento/$frame" ]; then
+# The publish repo stores our bento stage0 SOURCE (compiled by ci/build-prebuilt.sh) plus the two
+# menu frames. zhiyu-xnu-shim.bin / zhiyu.hw.dtb are our own bare-metal artifacts: upstream
+# tools/build produces different ESP boot parts (boot-inputs/esp-shim.bin, erhai-hw.dtb), so these
+# two are staged as prebuilt files from our local build tree (kext_work/zhiyu-macos/out).
+find_bento_file() { # find_bento_file <name>; echoes first matching path
+  local name="$1" d
+  for d in "$BENTO_DIR" "$SOURCE_PARENT/stage0_boot" "$SOURCE_PARENT/kext_work/zhiyu-macos/out" "$SOURCE_PARENT/repos/zhiyu-macos/out"; do
+    [ -n "$d" ] && [ -f "$d/$name" ] && { printf '%s\n' "$d/$name"; return 0; }
+  done
+  return 1
+}
+for f in menu_macos.rgb565 menu_android.rgb565 stage0_bento_zhiyu.c zhiyu-xnu-shim.bin zhiyu.hw.dtb; do
+  if [ -f "$OUT/boot/bento/$f" ]; then
     continue
   fi
-  if [ -z "$BENTO_DIR" ] && [ -f "$SOURCE_PARENT/stage0_boot/$frame" ]; then
-    BENTO_DIR="$SOURCE_PARENT/stage0_boot"
-  fi
-  if [ -n "$BENTO_DIR" ] && [ -f "$BENTO_DIR/$frame" ]; then
-    cp "$BENTO_DIR/$frame" "$OUT/boot/bento/$frame"
-    add_note "boot/bento/$frame copied from $BENTO_DIR"
+  if src="$(find_bento_file "$f")"; then
+    cp "$src" "$OUT/boot/bento/$f"
+    add_note "boot/bento/$f copied from $(dirname "$src")"
   else
-    add_missing "boot/bento/$frame (copy the self-rendered frame from the local stage4/stage0_boot or pass --bento-dir)"
+    case "$f" in
+      menu_macos.rgb565|menu_android.rgb565)
+        add_missing "boot/bento/$f (copy the self-rendered frame from the local stage4/stage0_boot or pass --bento-dir)" ;;
+      stage0_bento_zhiyu.c)
+        add_missing "boot/bento/stage0_bento_zhiyu.c (the source compiled by CI; copy from the local stage4/stage0_boot or pass --bento-dir)" ;;
+      *)
+        add_missing "boot/bento/$f (our own prebuilt bare-metal artifact, not produced by upstream tools/build; copy from stage4/kext_work/zhiyu-macos/out or pass --bento-dir)" ;;
+    esac
   fi
 done
 
@@ -266,8 +325,10 @@ python3 "$OUT/ci/compliance_check.py" "$OUT/resources" "$OUT/ci" "$OUT/pins" "$O
 # local home paths copied from the working tree / apps would leak the developer's machine into the
 # public repo (tests/ and docs/ are excluded: tests legitimately contain fixture path strings)
 log "scan copied trees for local home paths"
+# kernel/patches is excluded as a directory: upstream XNU patches legitimately quote the
+# upstream author's build paths in their diff context (they are data, never executed).
 home_hits="$(cd "$OUT" && grep -rInE '/(Users|home)/[A-Za-z0-9_.-]{2,}/' \
-    apps tools boot drivers image userland boards kernel pins resources ci installer-build src \
+    apps tools boot drivers image userland boards kernel/config pins resources ci installer-build src \
     2>/dev/null | head -n 20 || true)"
 if [ -n "$home_hits" ]; then
   while IFS= read -r hit; do

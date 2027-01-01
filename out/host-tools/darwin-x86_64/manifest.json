@@ -1,0 +1,38 @@
+{
+  "files": {
+    "liblzfse.a": {
+      "bytes": 36752,
+      "kind": "ar-archive",
+      "sha256": "950d0e0dd2f0a09769863ee96cd3d9896105cd8ef1671a0a647ce6192cc477b6"
+    },
+    "lz4": {
+      "bytes": 278064,
+      "kind": "macho-x86_64",
+      "sha256": "af2564adf23f08aae771a7711910ed74c978f406c6bc572da3e74b04473ae5f3"
+    },
+    "lzfse": {
+      "bytes": 40288,
+      "kind": "macho-x86_64",
+      "sha256": "4e447f725e48bbb9c4814034206590cb318a3602ac9c2e9303d38ec1ad81c5f9"
+    },
+    "lzfse.h": {
+      "bytes": 5679,
+      "kind": "lzfse-header",
+      "sha256": "a71a29096c022ac4b42af79a8b014538b93cc00bd30295f51ad8b49f3f65a304"
+    }
+  },
+  "pins": {
+    "lz4": {
+      "commit": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+      "git": "https://github.com/lz4/lz4",
+      "tag": "v1.10.0"
+    },
+    "lzfse": {
+      "commit": "88e2d2788b4021d0b2eb9fe2d97352ae9190f128",
+      "git": "https://github.com/lzfse/lzfse",
+      "tag": "lzfse-1.0"
+    }
+  },
+  "platform": "darwin-x86_64",
+  "schema": 1
+}
