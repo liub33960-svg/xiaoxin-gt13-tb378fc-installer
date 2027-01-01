@@ -49,6 +49,10 @@ on:
         description: "Run the optional macOS jobs (Xcode devkit extract, Swift apps, darwin host tools). Leave off unless needed."
         type: boolean
         default: false
+      reuse_prebuilt_run_id:
+        description: "Optional: reuse prebuilt-dist artifact from an existing run ID (skips 1h cross-compile)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -271,6 +275,7 @@ jobs:
     needs: [devkit-check, devkit-extract, devkit-extract-linux, swift-apps, host-tools, host-tools-macos]
     if: |
       always() && !cancelled() &&
+      !(github.event_name == 'workflow_dispatch' && inputs.reuse_prebuilt_run_id != '') &&
       needs.host-tools.result == 'success' &&
       (needs.devkit-extract.result == 'success' || needs.devkit-extract.result == 'skipped') &&
       (needs.devkit-extract-linux.result == 'success' || needs.devkit-extract-linux.result == 'skipped') &&
@@ -437,16 +442,33 @@ jobs:
   build-installer:
     name: Build installer.img (<= 96 MiB) + final compliance
     needs: build-prebuilt
+    if: |
+      always() && !cancelled() &&
+      (needs.build-prebuilt.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.reuse_prebuilt_run_id != ''))
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
-      - uses: actions/download-artifact@v4
+      - name: Download prebuilt-dist (from current run)
+        if: needs.build-prebuilt.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: prebuilt-dist
           path: out/dist
+      - name: Download prebuilt-dist (reused from run ID)
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_prebuilt_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-dist
+          path: out/dist
+          run-id: ${{ inputs.reuse_prebuilt_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify prebuilt dist before embedding
         run: |
           python3 ci/package_prebuilt.py selfcheck --dist out/dist
@@ -464,6 +486,7 @@ jobs:
       - name: "Build installer.img (installer-build/: hybrid stock .278 kernel or mainline)"
         env:
           INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'hybrid' }}
+          INSTALLER_ALLOW_NO_DTB: ${{ vars.INSTALLER_ALLOW_NO_DTB || '' }}
         run: bash ci/build-installer.sh
       - name: Compliance gate (final dist)
         run: python3 ci/compliance_check.py out/dist
@@ -488,6 +511,7 @@ jobs:
   stage-release:
     name: Assemble user release bundle (entries + shared core + python-embed)
     needs: build-installer
+    if: always() && !cancelled() && needs.build-installer.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -509,7 +533,7 @@ jobs:
 
   release:
     name: Publish GitHub Release (tags only)
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && !cancelled() && needs.stage-release.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     needs: stage-release
     runs-on: ubuntu-24.04
     permissions:
