@@ -25,52 +25,69 @@ if [ -f "$SYSROOT/.sysroot-ok" ]; then
 fi
 
 PACKAGES=(
-  busybox-static:arm64
-  python3.12-minimal:arm64
-  libpython3.12-minimal:arm64
-  libpython3.12-stdlib:arm64
-  e2fsprogs:arm64
-  f2fs-tools:arm64
-  libssl3t64:arm64
-  libc6:arm64
+  busybox-static
+  python3.12-minimal
+  libpython3.12-minimal
+  libpython3.12-stdlib
+  e2fsprogs
+  f2fs-tools
+  libssl3t64
+  libc6
 )
 
 command -v apt-get >/dev/null || fail "apt-get required (run on the ubuntu-24.04 CI runner or pre-populate INSTALLER_SYSROOT)"
-SUDO=""
-[ "$(id -u)" -ne 0 ] && SUDO="sudo"
-
-log "enable arm64 architecture + ports mirror"
-$SUDO dpkg --add-architecture arm64
-$SUDO tee /etc/apt/sources.list.d/ubuntu-ports.sources >/dev/null <<'EOF'
-Types: deb
-URIs: http://ports.ubuntu.com/ubuntu-ports
-Suites: noble noble-updates noble-security
-Components: main universe
-Architectures: arm64
-EOF
-$SUDO apt-get update -qq
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/foxshuo_sysroot.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 
+log "configure isolated arm64 ubuntu-ports apt index (no host /etc/apt mutation)"
+mkdir -p "$WORK/lists/partial" "$WORK/archives/partial"
+: > "$WORK/status"
+cat > "$WORK/ports.list" <<'EOF'
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble main universe
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble-security main universe
+EOF
+
+APT_OPTS=(
+  -o "APT::Architecture=arm64"
+  -o "APT::Architectures::=arm64"
+  -o "Dir::Etc::sourcelist=$WORK/ports.list"
+  -o "Dir::Etc::sourceparts=-"
+  -o "Dir::State::lists=$WORK/lists"
+  -o "Dir::Cache::archives=$WORK/archives"
+  -o "Dir::State::status=$WORK/status"
+)
+
+apt-get "${APT_OPTS[@]}" update -qq
+
 log "resolve dependency closure for: ${PACKAGES[*]}"
-# shellcheck disable=SC2046
-apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks \
+apt-cache "${APT_OPTS[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks \
   --no-replaces --no-enhances --no-pre-depends "${PACKAGES[@]}" \
-  | grep -E '^[a-zA-Z0-9.+-]+:arm64$' | sort -u > packages.txt || true
-echo "${PACKAGES[@]}" | tr ' ' '\n' >> packages.txt
+  | grep -E '^[a-zA-Z0-9.+-]+(:arm64)?$' | sed 's/:arm64$//' | sort -u > packages.txt || true
+printf '%s\n' "${PACKAGES[@]}" >> packages.txt
 sort -u -o packages.txt packages.txt
 echo "  $(wc -l < packages.txt) packages"
 
 log "download + unpack .debs"
 mkdir -p "$SYSROOT"
 while read -r pkg; do
-  apt-get download -qq "$pkg" 2>/dev/null || { echo "  skip (not downloadable): $pkg"; continue; }
+  [ -n "$pkg" ] || continue
+  apt-get "${APT_OPTS[@]}" download -qq "$pkg" 2>/dev/null || { echo "  skip (not downloadable): $pkg"; continue; }
 done < packages.txt
 for deb in ./*.deb; do
   [ -f "$deb" ] || continue
   dpkg-deb -x "$deb" "$SYSROOT"
+done
+
+# Ensure UsrMerge layout for busybox/e2fsprogs/f2fs-tools if any .deb unpacked under /bin or /sbin.
+mkdir -p "$SYSROOT/usr/bin" "$SYSROOT/usr/sbin"
+for b in busybox; do
+  [ -e "$SYSROOT/usr/bin/$b" ] || [ ! -e "$SYSROOT/bin/$b" ] || ln -sf "../../bin/$b" "$SYSROOT/usr/bin/$b"
+done
+for s in e2fsck resize2fs debugfs resize.f2fs; do
+  [ -e "$SYSROOT/usr/sbin/$s" ] || [ ! -e "$SYSROOT/sbin/$s" ] || ln -sf "../../sbin/$s" "$SYSROOT/usr/sbin/$s"
 done
 
 log "trim the sysroot to what the installer needs"
