@@ -729,6 +729,9 @@ def build_kernel_fresh(output, inputs, *, replace=False):
     kdk_key = kernel_kdk_version()
     kdk_items = [('kdk', sources / 'out/x12377/kdk')]
     kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None
+    if not kdk_hit and (inputs / 'kdk').is_dir() and any((inputs / 'kdk').rglob('*.h')):
+        shutil.copytree(inputs / 'kdk', sources / 'out/x12377/kdk', dirs_exist_ok=True)
+        kdk_hit = True
     for name in ('refer-libdispatch', 'refer-libplatform', 'refer-AvailabilityVersions', 'ArmCpu', 'ArmDTPlatform'):
         pin = lock['git'][name]
         checkout(name, pin, inputs, sources / pin['path'])
