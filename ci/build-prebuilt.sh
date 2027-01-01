@@ -58,10 +58,11 @@ for target in graphics utilities wifi rotate torch dp camera; do
   python3 tools/build "$target" --inputs "$INPUTS" --output "$BUILD"
 done
 
-# Swift apps (foxshuoControl / foxshuoCamera / ErhaiTouchKeyboard + erhai-osk) are built on a
-# macos-26 runner (see the separate job in prebuilt.yml) and downloaded into $SWIFT_APPS_DIR.
+# Swift apps (foxshuoControl / foxshuoCamera / ErhaiTouchKeyboard + erhai-osk) come either from the
+# optional macOS job or from the private mac bundle built locally with ci/build-mac-bundle.sh
+# (prebuilt.yml extracts both into $SWIFT_APPS_DIR on ubuntu-24.04).
 SWIFT_APPS_DIR="${SWIFT_APPS_DIR:-$REPO_ROOT/out/swift-apps}"
-[ -d "$SWIFT_APPS_DIR" ] || fail "Swift app artifacts missing: $SWIFT_APPS_DIR (macos-26 job downloads them)"
+[ -d "$SWIFT_APPS_DIR" ] || fail "Swift app artifacts missing: $SWIFT_APPS_DIR (provide secrets.MAC_BUNDLE_URL from ci/build-mac-bundle.sh, or run workflow_dispatch with run_macos_jobs=true)"
 
 # ---------------------------------------------------------------------------------------------
 # 2. Stage the four public packages
@@ -81,12 +82,21 @@ for sub in graphics utilities wifi rotate torch dsp; do
   [ -d "$BUILD/$sub" ] && cp -R "$BUILD/$sub" "$STAGE/userland/$sub"
 done
 cp -R "$SWIFT_APPS_DIR"/. "$STAGE/userland/"
-# host tools for macOS/Linux (apfsprogs, liblzfse, lz4) built by the host-tools job
-# (ci/build-host-tools.sh -> artifact host-tools-* -> out/host-tools/<platform>/)
+# Host tools for Linux (apfsprogs, liblzfse, lz4) are REQUIRED from the ubuntu host-tools job
+# (ci/build-host-tools.sh --platform linux-x86_64 -> artifact host-tools-linux-x86_64).
+# The darwin-* directories are OPTIONAL: they come from the optional macOS host-tools job or from
+# the private mac bundle (ci/build-mac-bundle.sh); copy whichever platform dirs are present.
 HOST_TOOLS_DIR="${HOST_TOOLS_DIR:-$REPO_ROOT/out/host-tools}"
-[ -d "$HOST_TOOLS_DIR/linux-x86_64" ] || fail "host tools missing: $HOST_TOOLS_DIR/linux-x86_64 (host-tools job artifact)"
+[ -d "$HOST_TOOLS_DIR/linux-x86_64" ] || fail "host tools missing: $HOST_TOOLS_DIR/linux-x86_64 (required linux-x86_64 host-tools job artifact)"
 mkdir -p "$STAGE/userland/host-tools"
 cp -R "$HOST_TOOLS_DIR"/. "$STAGE/userland/host-tools/"
+for p in linux-x86_64 darwin-arm64 darwin-x86_64; do
+  if [ -d "$HOST_TOOLS_DIR/$p" ]; then
+    log "host-tools included: $p"
+  else
+    log "host-tools optional platform not provided: $p"
+  fi
+done
 
 log "stage: boot"
 require "$BUILD/builder/out/k27/kernel.macho"

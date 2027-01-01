@@ -1,0 +1,522 @@
+/* foxshuoInstaller v2 GUI client — no frameworks, no external resources, token in header only */
+(function () {
+  "use strict";
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  const params = new URLSearchParams(window.location.search);
+  const state = {
+    token: params.get("token") || "",
+    status: null,
+    mode: "A",
+    modal: null,
+    modalSig: "",
+    demoRunning: false,
+    demoStop: false,
+    polling: false,
+    lastLogs: "",
+    booted: false
+  };
+
+  // keep the session token out of the address bar / history once loaded
+  if (state.token && window.history && window.history.replaceState) {
+    try { window.history.replaceState(null, "", window.location.pathname); } catch (e) {}
+  }
+
+  const STEP_LABELS = {
+    A: ["连接检测", "完整备份", "无损分区与准备", "写入与校验", "完成"],
+    B: ["连接检测", "完整备份", "检查系统盘", "写入与校验", "完成"],
+    C: ["连接检测", "完整备份", "检查系统盘（不改动）", "写入与校验", "完成"]
+  };
+
+  async function api(path, method, body) {
+    const opts = { method: method || "GET", headers: { "X-Foxshuo-Token": state.token } };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (e) {
+      throw { title: "连接不上本机安装器服务", message: "程序可能已经关闭。", hint: "请回到终端重新启动图形界面，然后用新链接打开。" };
+    }
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok || !data || data.ok === false) {
+      const err = (data && data.error) || {
+        title: "操作没有完成",
+        message: "服务返回了意外结果（HTTP " + res.status + "）。",
+        hint: "请刷新页面后重试。"
+      };
+      throw err;
+    }
+    return data;
+  }
+
+  // ------------------------------------------------------------------ rendering
+  function renderStatus(st) {
+    state.status = st;
+    if (st.version) $("#ver").textContent = "v" + st.version;
+    const badge = st.badge || { kind: "idle", label: "未连接" };
+    const db = $("#device-badge");
+    db.className = "badge " + badge.kind;
+    $("#device-badge-text").textContent = badge.label;
+    const env = st.env || { ok: false, label: "检查中…", items: [], ports: [] };
+    const eb = $("#env-badge");
+    eb.className = "badge " + (env.ok ? "ok" : "warn");
+    $("#env-badge-text").textContent = env.ok ? "环境正常" : "需要处理";
+    renderEnv(env);
+    renderPorts(env.ports || []);
+    renderJob(st.job);
+  }
+
+  function renderEnv(env) {
+    const panel = $("#env-panel");
+    const list = $("#env-list");
+    $("#env-summary").textContent = env.label || "";
+    list.innerHTML = "";
+    (env.items || []).forEach((item) => {
+      const li = document.createElement("li");
+      const dot = document.createElement("span");
+      dot.className = "env-dot" + (item.ok ? "" : " bad");
+      dot.textContent = item.ok ? "✓" : "!";
+      const text = document.createElement("div");
+      const strong = document.createElement("strong");
+      strong.textContent = item.title;
+      const span = document.createElement("span");
+      span.textContent = item.detail;
+      text.appendChild(strong);
+      text.appendChild(span);
+      li.appendChild(dot);
+      li.appendChild(text);
+      list.appendChild(li);
+    });
+    panel.hidden = false;
+  }
+
+  function renderPorts(ports) {
+    const sel = $("#opt-port-select");
+    const current = sel.value;
+    sel.innerHTML = "";
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = ports.length ? "自动检测" : "自动检测（暂未发现串口）";
+    sel.appendChild(auto);
+    ports.forEach((p) => {
+      const o = document.createElement("option");
+      o.value = p;
+      o.textContent = p;
+      sel.appendChild(o);
+    });
+    if (current && ports.indexOf(current) >= 0) sel.value = current;
+    else sel.value = "";
+  }
+
+  function renderJob(job) {
+    const labels = STEP_LABELS[state.mode] || STEP_LABELS.A;
+    const lis = $$("#timeline li");
+    lis.forEach((li, i) => {
+      const lbl = li.querySelector(".tl-label");
+      if (lbl) lbl.textContent = labels[i];
+    });
+    if (!job) { resetRunUI(); return; }
+
+    const status = job.status;
+    const busy = status === "running" || status === "paused";
+    let done = 0, active = 0;
+    if (status === "done") { done = 5; }
+    else if (status === "running") { done = Math.max(0, job.step - 1); active = job.step; }
+    else if (status === "paused") { done = Math.max(0, job.step - 1); active = job.step; }
+    else if (status === "error" || status === "stopped") { done = Math.max(0, job.step - 1); }
+
+    lis.forEach((li, i) => {
+      const n = i + 1;
+      li.classList.toggle("done", n <= done);
+      li.classList.toggle("active", n === active && status !== "done");
+      const dot = li.querySelector(".dot");
+      if (dot) dot.textContent = n <= done ? "✓" : String(n);
+    });
+
+    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+    $("#progress-num").textContent = pct + "%";
+    const fill = $("#progress-fill");
+    fill.style.width = pct + "%";
+    fill.classList.toggle("active", status === "running");
+    $("#progressbar").setAttribute("aria-valuenow", String(pct));
+
+    const titles = {
+      running: job.demo ? "演示进行中（合成盘）" : "正在执行",
+      paused: job.pending === "confirm_write" ? "只读体检完成" : "等待你确认",
+      done: "全部完成",
+      error: "没有完成",
+      stopped: "已安全停止"
+    };
+    $("#run-title").textContent = titles[status] || "准备就绪";
+    $("#run-message").textContent = job.message || "";
+    const detail = $("#run-detail");
+    if (job.detail) { detail.textContent = job.detail; detail.hidden = false; }
+    else { detail.hidden = true; }
+
+    // result card
+    const rc = $("#result-card");
+    if (status === "done") {
+      rc.hidden = false;
+      $("#result-title").textContent = job.demo ? "演示流程全部完成" : "全部完成";
+      const ul = $("#result-list");
+      ul.innerHTML = "";
+      (job.summary || []).forEach((line) => {
+        const li = document.createElement("li");
+        li.textContent = line;
+        ul.appendChild(li);
+      });
+    } else {
+      rc.hidden = true;
+    }
+
+    // error box
+    const eb = $("#error-box");
+    if (status === "error" && job.error) {
+      eb.hidden = false;
+      $("#error-title").textContent = job.error.title || "出了点问题";
+      $("#error-message").textContent = job.error.message || "";
+      $("#error-hint").textContent = job.error.hint ? "下一步建议：" + job.error.hint : "";
+      if (!$("#logs").open) $("#logs").open = true;
+    } else {
+      eb.hidden = true;
+    }
+
+    // logs
+    const text = (job.logs || []).join("\n") || "还没有日志。";
+    if (text !== state.lastLogs) {
+      state.lastLogs = text;
+      const pre = $("#log-pre");
+      pre.textContent = text;
+      if ($("#logs").open) pre.scrollTop = pre.scrollHeight;
+    }
+
+    // buttons
+    const startBtn = $("#start-btn");
+    const demoBtn = $("#demo-btn");
+    const cancelBtn = $("#cancel-btn");
+    const readonly = $("#opt-readonly").checked;
+    startBtn.disabled = busy || state.demoRunning;
+    startBtn.textContent = readonly ? "开始只读体检" : "开始安装…";
+    demoBtn.disabled = busy || state.demoRunning;
+    demoBtn.textContent = state.demoRunning ? "演示进行中…" : "观看 A→B→C 演示（合成盘，不连真机）";
+    cancelBtn.hidden = !(status === "paused" || (status === "running" && job.demo) || state.demoRunning);
+    cancelBtn.disabled = status === "running" && !job.demo && !state.demoRunning;
+
+    // modals driven by paused state
+    if (status === "paused" && job.pending) {
+      const sig = job.id + ":" + job.pending;
+      if (state.modalSig !== sig && !state.modal) {
+        state.modalSig = sig;
+        if (job.pending === "confirm_write") openCheckupModal(job);
+        else if (job.pending === "confirm_flash") openFlashModal(job);
+      }
+    } else if (status !== "paused") {
+      state.modalSig = "";
+    }
+  }
+
+  function resetRunUI() {
+    $("#progress-num").textContent = "0%";
+    $("#progress-fill").style.width = "0%";
+    $("#progress-fill").classList.remove("active");
+    $("#run-title").textContent = "准备就绪";
+    $("#run-message").textContent = "选好安装方式后，点击下面的按钮开始。";
+    $("#run-detail").hidden = true;
+    $("#result-card").hidden = true;
+    $("#error-box").hidden = true;
+    $("#cancel-btn").hidden = true;
+    $$("#timeline li").forEach((li, i) => {
+      li.classList.remove("done", "active");
+      const dot = li.querySelector(".dot");
+      if (dot) dot.textContent = String(i + 1);
+    });
+  }
+
+  function showClientError(err) {
+    $("#error-box").hidden = false;
+    $("#error-title").textContent = err.title || "操作没有完成";
+    $("#error-message").textContent = err.message || "";
+    $("#error-hint").textContent = err.hint ? "下一步建议：" + err.hint : "";
+    $("#logs").open = true;
+    const pre = $("#log-pre");
+    const line = "[客户端] " + (err.title || "") + " " + (err.message || "");
+    pre.textContent = (pre.textContent === "还没有日志。" ? "" : pre.textContent + "\n") + line;
+    state.lastLogs = "";
+  }
+
+  // ------------------------------------------------------------------ modal
+  function openModal(cfg) {
+    state.modal = cfg;
+    const modal = $("#modal");
+    const card = modal.querySelector(".modal");
+    card.classList.toggle("danger", !!cfg.danger);
+    $("#modal-icon").textContent = cfg.danger ? "!" : "?";
+    $("#modal-title").textContent = cfg.title || "确认";
+    $("#modal-body").textContent = cfg.body || "";
+    const ul = $("#modal-list");
+    ul.innerHTML = "";
+    if (cfg.list && cfg.list.length) {
+      ul.hidden = false;
+      cfg.list.forEach((line) => {
+        const li = document.createElement("li");
+        li.textContent = line;
+        ul.appendChild(li);
+      });
+    } else { ul.hidden = true; }
+    const ackRow = $("#modal-ack-row");
+    const ack = $("#modal-ack");
+    ack.checked = false;
+    ackRow.hidden = !cfg.ackRequired;
+    const cancel = $("#modal-cancel");
+    const confirm = $("#modal-confirm");
+    cancel.textContent = cfg.cancelText || "取消";
+    confirm.textContent = cfg.confirmText || "确认";
+    confirm.classList.toggle("danger", !!cfg.danger);
+    const sync = () => { confirm.disabled = !!cfg.ackRequired && !ack.checked; };
+    ack.onchange = sync;
+    sync();
+    cancel.onclick = () => { const fn = cfg.onCancel; closeModal(); if (fn) fn(); };
+    confirm.onclick = () => { const fn = cfg.onConfirm; closeModal(); if (fn) fn(); };
+    modal.hidden = false;
+    if (cfg.ackRequired) setTimeout(() => ack.focus(), 30); else setTimeout(() => confirm.focus(), 30);
+  }
+
+  function closeModal() {
+    $("#modal").hidden = true;
+    state.modal = null;
+  }
+
+  function modalOpen() { return !!state.modal; }
+
+  function optionsPayload() {
+    const gibRaw = parseInt($("#opt-gib").value, 10);
+    return {
+      readonly_check: $("#opt-readonly").checked,
+      verify_first: $("#opt-verify").checked,
+      port: $("#opt-port").value.trim(),
+      boot_image: $("#opt-boot-image").value.trim(),
+      macos_gib: Number.isFinite(gibRaw) ? gibRaw : 128,
+      work_dir: $("#opt-workdir").value.trim()
+    };
+  }
+
+  function openWriteConfirmModal(onConfirm, onCancel) {
+    openModal({
+      title: "确认开始写入平板？",
+      body: "接下来会向平板写入数据。请确认数据线已经插稳、电量充足，并且已经备份好平板里的重要资料。",
+      list: [
+        "会先完整备份分区表和引导，备份通过后才会开始写入",
+        "不会改动受保护的分区，也不会触碰备用引导槽",
+        "写入过程中请不要拔线、不要合盖休眠"
+      ],
+      ackRequired: true,
+      danger: true,
+      confirmText: "我已了解，开始写入",
+      onConfirm: onConfirm,
+      onCancel: onCancel || (() => {})
+    });
+  }
+
+  function openCheckupModal(job) {
+    openModal({
+      title: "只读体检完成，一切正常",
+      body: "刚才只读取了设备信息，没有写入任何数据。要现在继续写入吗？",
+      list: job.summary || [],
+      cancelText: "先不写入，退出",
+      confirmText: "继续写入…",
+      onConfirm: () => {
+        openWriteConfirmModal(async () => {
+          try {
+            const res = await api("/api/confirm-write", "POST", { ack_write: true });
+            if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+            await refreshStatus();
+          } catch (err) { showClientError(err); }
+        }, () => { state.modalSig = ""; });
+      },
+      onCancel: async () => {
+        try { await api("/api/cancel", "POST", {}); } catch (e) {}
+        await refreshStatus();
+      }
+    });
+  }
+
+  function openFlashModal(job) {
+    const isDemo = !!job.demo;
+    openModal({
+      title: "先免刷验证：引导还没有写入",
+      body: isDemo
+        ? "演示里现在停在“写入引导”之前。真实流程中，你可以先测试引导镜像，确认能进系统后再固化。"
+        : "引导还没有写进平板（很安全）。请先用 fastboot boot 测试引导镜像，确认平板能进入系统后，再回到这里继续。",
+      list: job.summary || [],
+      cancelText: "先停下",
+      confirmText: isDemo ? "模拟验证通过，固化引导" : "我已确认能进系统，固化引导",
+      onConfirm: async () => {
+        try {
+          const res = await api("/api/confirm-flash", "POST", {});
+          if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+          await refreshStatus();
+        } catch (err) { showClientError(err); }
+      },
+      onCancel: async () => {
+        try { await api("/api/cancel", "POST", {}); } catch (e) {}
+        await refreshStatus();
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ actions
+  function selectMode(mode) {
+    state.mode = mode;
+    $$(".mode-card").forEach((card) => {
+      const on = card.getAttribute("data-mode") === mode;
+      card.classList.toggle("selected", on);
+      card.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const gib = $("#opt-gib");
+    gib.disabled = mode !== "A";
+    renderJob(state.status && state.status.job);
+  }
+
+  async function refreshStatus() {
+    if (state.polling) return;
+    state.polling = true;
+    try {
+      const st = await api("/api/status", "GET");
+      renderStatus(st);
+    } catch (err) {
+      if (err && err.code === "unauthorized" || (err && /权限/.test(err.title || ""))) {
+        showClientError(err);
+      } else if (!state.booted) {
+        showClientError(err);
+      }
+    } finally {
+      state.polling = false;
+      state.booted = true;
+    }
+  }
+
+  async function onStartClick() {
+    const readonly = $("#opt-readonly").checked;
+    const body = { mode: state.mode, options: optionsPayload() };
+    if (state.status && state.status.demo_only) body.demo = true;
+    if (readonly) {
+      body.ack_write = false;
+      try {
+        const res = await api("/api/run", "POST", body);
+        if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+        await refreshStatus();
+      } catch (err) { showClientError(err); }
+    } else {
+      openWriteConfirmModal(async () => {
+        body.ack_write = true;
+        try {
+          const res = await api("/api/run", "POST", body);
+          if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+          await refreshStatus();
+        } catch (err) { showClientError(err); }
+      });
+    }
+  }
+
+  async function onDemoClick() {
+    if (state.demoRunning) return;
+    state.demoRunning = true;
+    state.demoStop = false;
+    $("#demo-btn").disabled = true;
+    $("#cancel-btn").hidden = false;
+    for (const mode of ["A", "B", "C"]) {
+      if (state.demoStop) break;
+      selectMode(mode);
+      try {
+        const res = await api("/api/run", "POST", {
+          mode: mode, demo: true, auto: true,
+          options: { readonly_check: false, verify_first: false, macos_gib: 128 }
+        });
+        if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+      } catch (err) {
+        showClientError(err);
+        break;
+      }
+      const finished = await waitForIdle();
+      if (!finished || state.demoStop) break;
+    }
+    state.demoRunning = false;
+    state.demoStop = false;
+    await refreshStatus();
+  }
+
+  function waitForIdle() {
+    return new Promise((resolve) => {
+      const tick = async () => {
+        if (state.demoStop) { resolve(false); return; }
+        await refreshStatus();
+        const job = state.status && state.status.job;
+        if (job && (job.status === "running" || job.status === "paused")) {
+          setTimeout(tick, 350);
+          return;
+        }
+        resolve(!!(job && job.status === "done"));
+      };
+      setTimeout(tick, 300);
+    });
+  }
+
+  async function onCancelClick() {
+    if (state.demoRunning) {
+      state.demoStop = true;
+      try { await api("/api/cancel", "POST", {}); } catch (e) {}
+      await refreshStatus();
+      return;
+    }
+    try {
+      await api("/api/cancel", "POST", {});
+      await refreshStatus();
+    } catch (err) { showClientError(err); }
+  }
+
+  async function onRefreshClick(ev) {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      await api("/api/env/refresh", "POST", {});
+      await refreshStatus();
+    } catch (err) { showClientError(err); }
+    finally { btn.disabled = false; }
+  }
+
+  // ------------------------------------------------------------------ wiring
+  function init() {
+    $$(".mode-card").forEach((card) => {
+      card.addEventListener("click", () => selectMode(card.getAttribute("data-mode")));
+    });
+    $("#start-btn").addEventListener("click", onStartClick);
+    $("#demo-btn").addEventListener("click", onDemoClick);
+    $("#cancel-btn").addEventListener("click", onCancelClick);
+    $("#refresh-btn").addEventListener("click", onRefreshClick);
+    $("#opt-readonly").addEventListener("change", () => {
+      if (state.status) renderJob(state.status.job);
+    });
+    $("#opt-port-select").addEventListener("change", (ev) => {
+      $("#opt-port").value = ev.target.value;
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && modalOpen()) {
+        const cfg = state.modal;
+        closeModal();
+        if (cfg && cfg.onCancel) cfg.onCancel();
+      }
+    });
+    selectMode("A");
+    refreshStatus();
+    setInterval(() => { if (!document.hidden) refreshStatus(); }, 500);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();

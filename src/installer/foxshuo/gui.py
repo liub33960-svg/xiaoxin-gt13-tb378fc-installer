@@ -1,0 +1,1142 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Friendly local web GUI for foxshuoInstaller v2 (pure standard library, browser based).
+
+Run:  python3 -m foxshuo gui [--demo] [--port 0] [--no-browser]
+      PYTHONPATH=src/installer python3 -m foxshuo gui
+
+Design:
+  * one `http.server.ThreadingHTTPServer` bound to 127.0.0.1 on a random port
+  * every `/api/*` call requires the random per-process `X-Foxshuo-Token` header (plus a
+    same-origin `Origin` check on POST); the token is never written to logs or responses
+  * static UI lives in `gui_static/` (index.html, app.css, app.js) and uses no external assets
+  * all real transactions reuse `transport.open_channel` + `HostSession` (no duplicated
+    transaction logic); the mode whitelist is strictly A / B / C and the request validator
+    accepts only known option keys, so there is no way to reach the spare boot slot or to
+    skip the mandatory backup gate through the API
+  * the built-in demo mode drives the *real* host/agent/session stack against a temporary
+    synthetic disk (same fixtures as the unit tests) so the UI can be experienced without a
+    device; fake asset writes only go to a private temp directory that is deleted afterwards
+"""
+from __future__ import annotations
+
+import copy
+import hmac
+import json
+import platform
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import __version__
+
+TITLE = "小新 GT13 双系统安装器"
+STATIC_DIR = Path(__file__).resolve().parent / "gui_static"
+HOST = "127.0.0.1"
+ALLOWED_MODES = ("A", "B", "C")
+TOP_KEYS = frozenset({"mode", "demo", "auto", "options", "ack_write"})
+OPTION_KEYS = frozenset({"readonly_check", "verify_first", "port", "boot_image", "work_dir", "macos_gib"})
+MAX_BODY = 64 * 1024
+MAX_GIB = 1024
+MIN_GIB = 64
+STEP_TITLES = {1: "连接检测", 2: "完整备份", 3: "分区 / 系统准备", 4: "写入与校验", 5: "完成"}
+PHASE_STEP = {"inspect": 1, "backup": 2, "gpt": 3, "store": 3, "pending": 4, "boot": 4, "finalize": 5}
+STEP_BASE = {1: 0, 2: 18, 3: 41, 4: 64, 5: 87}
+STEP_SPAN = {1: 18, 2: 23, 3: 23, 4: 23, 5: 13}
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
+
+
+class BadRequest(Exception):
+    def __init__(self, code: str, message: str, hint: str = "", status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.status = status
+
+
+class _Stopped(Exception):
+    pass
+
+
+def validate_run_request(payload, *, demo_only: bool = False) -> dict:
+    """Strict whitelist validation. Raises BadRequest with a human readable reason."""
+    if not isinstance(payload, dict):
+        raise BadRequest("bad_json", "请求格式不正确", "请刷新页面后重试。")
+    unknown = sorted(set(payload) - TOP_KEYS)
+    if unknown:
+        raise BadRequest("bad_field", "请求里包含不支持的选项", "请刷新页面后重试；界面不会发送额外的危险指令。")
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode not in ALLOWED_MODES:
+        raise BadRequest("bad_mode", "只能选择模式 A、B 或 C", "请在上方三张卡片里重新选择安装方式。")
+    demo = payload.get("demo", False)
+    if not isinstance(demo, bool):
+        raise BadRequest("bad_field", "demo 参数格式不正确", "请刷新页面后重试。")
+    if demo_only:
+        demo = True
+    auto = payload.get("auto", False)
+    if not isinstance(auto, bool):
+        raise BadRequest("bad_field", "auto 参数格式不正确", "请刷新页面后重试。")
+    if auto and not demo:
+        raise BadRequest("bad_field", "自动播放仅用于演示模式", "真机写入必须逐步确认，不能自动执行。")
+    opts = payload.get("options", {})
+    if opts is None:
+        opts = {}
+    if not isinstance(opts, dict):
+        raise BadRequest("bad_option", "高级选项格式不正确", "请展开“高级选项”检查输入。")
+    unknown_opt = sorted(set(opts) - OPTION_KEYS)
+    if unknown_opt:
+        raise BadRequest("bad_option", "高级选项里有不支持的设置", "请只使用界面上提供的开关与输入框。")
+    out: dict = {}
+    for key in ("readonly_check", "verify_first"):
+        value = opts.get(key, True)
+        if not isinstance(value, bool):
+            raise BadRequest("bad_option", f"{key} 只能是开或关", "请刷新页面后重试。")
+        out[key] = value
+    out["port"] = _clean_text(opts.get("port"), "串口", 200, allow_empty=True)
+    out["boot_image"] = _clean_text(opts.get("boot_image"), "引导镜像路径", 4096, allow_empty=True)
+    out["work_dir"] = _clean_text(opts.get("work_dir"), "工作目录", 4096, allow_empty=True)
+    gib = opts.get("macos_gib")
+    if gib is None or gib == "":
+        out["macos_gib"] = 128
+    else:
+        if isinstance(gib, bool) or not isinstance(gib, int):
+            if isinstance(gib, str) and gib.strip().isdigit():
+                gib = int(gib.strip())
+            else:
+                raise BadRequest("bad_option", "macOS 容量需要填整数（单位 GiB）", "例如填 128。")
+        if not MIN_GIB <= gib <= MAX_GIB:
+            raise BadRequest("bad_option", f"macOS 容量需要在 {MIN_GIB}–{MAX_GIB} GiB 之间",
+                             "首次安装建议保持默认 128 GiB。")
+        out["macos_gib"] = gib
+    if mode != "A":
+        out["macos_gib"] = None
+    ack_write = payload.get("ack_write", False)
+    if not isinstance(ack_write, bool):
+        raise BadRequest("bad_field", "确认参数格式不正确", "请重新点击确认按钮。")
+    if auto:
+        out["readonly_check"] = False
+        out["verify_first"] = False
+        ack_write = True
+    if not out["readonly_check"] and not ack_write:
+        raise BadRequest("confirm_required", "写入前需要再确认一次",
+                         "请在确认弹窗里勾选“我已了解”，或先选择只读体检。")
+    return dict(mode=mode, demo=demo, auto=auto, options=out, ack_write=ack_write)
+
+
+def _clean_text(value, label: str, max_len: int, *, allow_empty: bool = False) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise BadRequest("bad_option", f"{label}格式不正确", "请检查后重试。")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise BadRequest("bad_option", f"{label}里包含不可见的控制字符", "请重新输入。")
+    text = value.strip()
+    if len(text) > max_len:
+        raise BadRequest("bad_option", f"{label}太长了", "请缩短后重试。")
+    if not allow_empty and not text:
+        raise BadRequest("bad_option", f"请填写{label}", "")
+    return text
+
+
+# ---------------------------------------------------------------------------------------------
+# friendly errors
+# ---------------------------------------------------------------------------------------------
+
+def friendly_error(exc: BaseException) -> dict:
+    """Turn a technical exception into plain language + a concrete next step."""
+    name = type(exc).__name__
+    text = str(exc)
+    low = text.lower()
+    code = getattr(exc, "code", "") or ""
+    title, hint = "操作没有完成", "请查看详细日志；如果反复失败，请重新连接数据线后再试。"
+    if isinstance(exc, BadRequest):
+        return dict(title=exc.message, message=exc.message, hint=exc.hint, detail=f"{exc.code}: {exc.message}")
+    if isinstance(exc, PermissionError):
+        title = "电脑还没有权限访问平板的串口"
+        hint = "按下面的提示安装一次串口规则文件（只需要做一次），然后重新插拔数据线并点“刷新检测”。"
+    elif code == "wrong_device" or "product" in low and "tb378fc" in low:
+        title = "连接的设备不是小新 GT13（TB378FC）"
+        hint = "请确认数据线插在平板的 USB-C 数据口上，并重新进入安装器引导后重试。"
+    elif code == "userdata_unknown":
+        title = "无法确认安卓数据分区已用空间"
+        hint = "请先解锁平板并进入安卓系统一次，再重新进入安装器；或在高级选项里填写已用空间。"
+    elif code == "plan_failed":
+        title = "当前设备状态不适合这个安装模式"
+        hint = "模式 B 需要平板上已经装过我们的 macOS 双系统；首次安装请先选择模式 A。"
+    elif "not found" in low and ("serial" in low or "port" in low):
+        title = "没有找到平板"
+        hint = "请检查 USB 数据线，确认平板已经启动到安装器界面，然后点“刷新检测”。"
+    elif "multiple serial" in low:
+        title = "发现了多个串口，不知道该用哪一个"
+        hint = "展开“高级选项”，在“串口”里手动选择属于你平板的那一个。"
+    elif "multiplex" in low or "exclusive" in low or "busy" in low:
+        title = "串口正被其他程序占用"
+        hint = "请关闭正在使用平板的其它工具（如 fastboot 窗口、串口助手），再重试。"
+    elif "boot_a image rejected" in low or "boot image" in low or "boot_a" in low and "expected" in low:
+        title = "引导镜像校验没通过"
+        hint = "请确认高级选项里选择的 .img 是本次发布配套的引导镜像（96 MiB），不要用其它版本。"
+    elif "no kernel source" in low:
+        title = "缺少可用的引导镜像"
+        hint = "展开“高级选项”，在“引导镜像（--boot-image）”里选择一个 96 MiB 的 .img 文件。"
+    elif "timeout" in low or "timed out" in low:
+        title = "等待平板响应超时"
+        hint = "请保持数据线连接，确认平板屏幕没有熄灭，然后重新开始。"
+    elif "backup" in low:
+        title = "备份没有完成"
+        hint = "请确认备份目录有足够空间且可写；如果目录里已有旧的备份，请换一个新的工作目录。"
+    return dict(title=title, message=text or name, hint=hint, detail=f"{name}: {text}")
+
+
+def summarize_plan(mode: str, plan: dict) -> list[str]:
+    """A few short lines for the human summary card."""
+    lines: list[str] = []
+    try:
+        macos = plan.get("macos") or {}
+        if mode == "A":
+            userdata = plan.get("userdata") or {}
+            if userdata.get("new_bytes"):
+                lines.append(f"安卓数据分区保留约 {userdata['new_bytes'] / (1024 ** 3):.1f} GiB（不乱删数据）")
+            if macos.get("size_bytes"):
+                lines.append(f"新建 macOS 空间约 {macos['size_bytes'] / (1024 ** 3):.1f} GiB")
+            lines.append("分区表会被安全更新，受保护分区保持原样")
+        elif mode == "B":
+            if macos.get("size_bytes"):
+                lines.append(f"现有 macOS 空间约 {macos['size_bytes'] / (1024 ** 3):.1f} GiB")
+            lines.append("分区表与安卓数据都不会改动")
+            lines.append("会重新写入 macOS 系统盘并更新引导")
+        else:
+            lines.append("分区表、macOS 系统盘与所有数据都不会改动")
+            lines.append("只更新引导（boot）与驱动参数")
+    except Exception:
+        pass
+    return lines
+
+
+# ---------------------------------------------------------------------------------------------
+# demo runtime (real host<->agent session on synthetic files in a temp dir)
+# ---------------------------------------------------------------------------------------------
+
+_DEMO_BOOT_LOCK = threading.Lock()
+_DEMO_BOOT_CACHE: dict[str, bytes] = {}
+_DEMO_CHUNK = 1024 * 1024
+_DEMO_USED = 20 << 30
+
+
+def _demo_stock_boot() -> bytes:
+    from . import boot_pack as bp
+    kernel_len = 4096
+    kernel = bytearray(kernel_len)
+    struct.pack_into("<I", kernel, 0, 0xFA405A4D)
+    struct.pack_into("<I", kernel, 4, 0x14729019)
+    kernel[0x38:0x3C] = bp.ARM64_IMAGE_MAGIC
+    struct.pack_into("<Q", kernel, 0x10, kernel_len)
+    page = bytearray(4096)
+    page[0:8] = bp.BOOT_MAGIC
+    struct.pack_into("<4I", page, 8, kernel_len, 0, 0, bp.BOOT_HEADER_SIZE)
+    struct.pack_into("<I", page, 40, bp.BOOT_HEADER_VERSION)
+    return bytes(page) + bytes(kernel)
+
+
+def _demo_parts() -> dict:
+    from . import boot_pack as bp
+    from . import boot_parts as bparts
+    unit_a = bytes((i * 7 + 3) & 0xFF for i in range(4096))
+    unit_b = bytes((i * 13 + 5) & 0xFF for i in range(4096))
+    frame_macos = (unit_a * (bp.FRAME_BYTES // 4096 + 1))[:bp.FRAME_BYTES]
+    frame_android = (unit_b * (bp.FRAME_BYTES // 4096 + 1))[:bp.FRAME_BYTES]
+    stage0 = bytearray(7544)
+    stage0[bp.STAGE0_META_IN_BLOB:bp.STAGE0_META_IN_BLOB + 16] = bp.STAGE0_MAGIC
+    stage0[-16:] = b"\x5a" * 16
+    adt = (b"ADT\x00\x01<key>PropertyMatch</key><dict><key>UUID</key><string>"
+           + bp.DEFAULT_SYSTEM_UUID.encode("ascii") + b"</string></dict>" + b"\x00" * 64)
+    shim = bytearray(0x4000)
+    shim[0x38:0x3C] = bp.ARM64_IMAGE_MAGIC
+    struct.pack_into("<Q", shim, 0x10, len(shim))
+    return {
+        bparts.STAGE0: bytes(stage0),
+        bparts.FRAME_MACOS: frame_macos,
+        bparts.FRAME_ANDROID: frame_android,
+        bparts.SHIM: bytes(shim),
+        bparts.ADT: adt,
+        bparts.SEED: b"DBRDISK1" + b"\x00" * 24,
+        bparts.TRUST: b"TRUST" * 4,
+        bparts.KC_RAW: b"\x11\x22\x33\x44" * 512,
+    }
+
+
+def _demo_boot_image() -> bytes:
+    with _DEMO_BOOT_LOCK:
+        cached = _DEMO_BOOT_CACHE.get("image")
+        if cached is not None:
+            return cached
+        from .boot_parts import assemble_boot_a
+        image = assemble_boot_a(_demo_parts(), _demo_stock_boot())
+        _DEMO_BOOT_CACHE["image"] = image
+        return image
+
+
+def _demo_stock_table(board):
+    from .device_check import ANDROID_USERDATA_GUID
+    from .gpt import Entry, PartitionTable, geometry
+    total = board.disk_sectors
+    first, last = geometry(total, board.sector_bytes)
+    table = PartitionTable(sector=board.sector_bytes, total_sectors=total,
+                           disk_guid="C9719D7A-FB83-38C1-8675-2C3E077EE972",
+                           first_usable=first, last_usable=last)
+    entries = []
+    for part in board.protected:
+        entries.append(Entry(type_guid=part.type_guid,
+                             unique_guid=f"00000000-0000-4000-8000-{part.number:012d}",
+                             first=part.first, last=part.last, attributes=0, name=part.name))
+    entries.append(Entry(type_guid=ANDROID_USERDATA_GUID,
+                         unique_guid="00000000-0000-4000-8000-000000000018",
+                         first=board.userdata_first, last=last, attributes=0, name="userdata"))
+    for index, entry in enumerate(entries):
+        table.set_entry(index + 1, entry)
+    return table
+
+
+def _demo_store_payload(geometry: dict) -> tuple[bytes, list]:
+    from .store import PAGE
+    bitmap = bytearray(int(geometry["bitmap_blocks"]) * PAGE)
+    chunks = []
+    for index, page in enumerate((0, 5, 17)):
+        for p in (page, page + 1):
+            bitmap[p >> 3] |= 1 << (p & 7)
+        chunks.append((page, bytes([0x41 + index]) * (2 * PAGE)))
+    return bytes(bitmap), chunks
+
+
+class _DemoRuntime:
+    """A complete, disposable host<->agent session on synthetic files."""
+
+    def __init__(self, mode: str):
+        from .agent import TabletAgent
+        from .board import load_board
+        from .device_check import inspect_table
+        from .disk import open_disk
+        from .gpt import read_table, write_table
+        from .plan import plan_install
+        from .session import HostSession
+        from .wire import Channel
+        self.board = load_board()
+        self.mode = mode
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_gui_demo_"))
+        self.disk_path = self.tmp / "disk.img"
+        self.boot_a_path = self.tmp / "boot_a.img"
+        self.boot_b_path = self.tmp / "boot_b.img"
+        self.work = self.tmp / "work"
+        try:
+            self._build_disk(mode, plan_install, inspect_table, read_table, write_table, open_disk)
+            self.boot_image = _demo_boot_image()
+            self.disk = open_disk(self.disk_path, writable=True)
+            self.boot_a = open_disk(self.boot_a_path, writable=True)
+            self.boot_b = open_disk(self.boot_b_path, writable=False)
+            self.resized: list = []
+            self.agent = TabletAgent(self.disk, self.board, boot_a=self.boot_a, boot_b=self.boot_b,
+                                     fs_resizer=lambda new_bytes, fs_type: self.resized.append((new_bytes, fs_type)),
+                                     device={"product": "TB378FC", "serial": "DEMO-GT13"})
+            self.sock_l, self.sock_r = socket.socketpair()
+            self.server = Channel(self.sock_r.makefile("rb"), self.sock_r.makefile("wb"), name="demo-agent")
+            self.client = Channel(self.sock_l.makefile("rb"), self.sock_l.makefile("wb"), name="demo-host")
+            self.thread = threading.Thread(target=self.server.serve, args=(self.agent.handle,), daemon=True)
+            self.thread.start()
+            self.session = HostSession(self.client, workdir=self.work, chunk=_DEMO_CHUNK)
+            self.closed = False
+        except Exception:
+            self.close()
+            raise
+
+    def _build_disk(self, mode, plan_install, inspect_table, read_table, write_table, open_disk):
+        from .gpt import protective_mbr
+        board = self.board
+        total = board.disk_sectors
+        sector = board.sector_bytes
+        with open(self.disk_path, "wb") as handle:
+            handle.truncate(total * sector)
+        for path, size in ((self.boot_a_path, 96 * 1024 * 1024), (self.boot_b_path, 96 * 1024 * 1024)):
+            with open(path, "wb") as handle:
+                handle.truncate(size)
+        table = _demo_stock_table(board)
+        if mode in ("B", "C"):
+            table = plan_install(table, board, userdata_used_bytes=_DEMO_USED).table_new
+        with open_disk(self.disk_path, writable=True) as disk:
+            disk.write(0, protective_mbr(total))
+            write_table(disk, table)
+            disk.flush()
+        if mode == "A":
+            self.plan_hint = None
+        else:
+            with open_disk(self.disk_path, writable=False) as disk:
+                _ = inspect_table(read_table(disk, sector=sector), board)
+
+    def store(self, plan: dict) -> tuple[bytes, list]:
+        return _demo_store_payload(plan["geometry"])
+
+    def close(self) -> None:
+        if getattr(self, "closed", True):
+            return
+        self.closed = True
+        try:
+            if getattr(self, "client", None) is not None:
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+            for sock in (getattr(self, "sock_l", None), getattr(self, "sock_r", None)):
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            thread = getattr(self, "thread", None)
+            if thread is not None:
+                thread.join(timeout=10)
+            try:
+                self.server.close()
+            except Exception:
+                pass
+            for sock in (getattr(self, "sock_l", None), getattr(self, "sock_r", None)):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            for obj in (getattr(self, "disk", None), getattr(self, "boot_a", None), getattr(self, "boot_b", None)):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# controller (state + workers)
+# ---------------------------------------------------------------------------------------------
+
+class GuiController:
+    def __init__(self, *, demo_only: bool = False, demo_pace: float = 0.2, static_dir: Path | None = None):
+        self.demo_only = bool(demo_only)
+        self.demo_pace = float(demo_pace)
+        self.static_dir = Path(static_dir) if static_dir else STATIC_DIR
+        self.token = secrets.token_urlsafe(32)
+        self._lock = threading.RLock()
+        self._job: dict | None = None
+        self._req: dict | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._pending_demo: _DemoRuntime | None = None
+        self._serial_active = False
+        self._env_cache: tuple[float, dict] | None = None
+        self._fastboot_cache: tuple[float, list[str]] | None = None
+
+    # ------------------------------------------------------------------------------ env/status
+    def _ports(self) -> list[str]:
+        try:
+            from .transport import candidate_ports
+            return list(candidate_ports())
+        except Exception:
+            return []
+
+    def _fastboot_devices(self) -> list[str]:
+        if self.demo_only:
+            return []
+        now = time.monotonic()
+        if self._fastboot_cache and now - self._fastboot_cache[0] < 5.0:
+            return self._fastboot_cache[1]
+        devices: list[str] = []
+        exe = shutil.which("fastboot")
+        if exe:
+            try:
+                proc = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=3)
+                for line in proc.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].lower() == "fastboot":
+                        devices.append(parts[0])
+            except Exception:
+                devices = []
+        self._fastboot_cache = (now, devices)
+        return devices
+
+    def environment(self, *, refresh: bool = False) -> dict:
+        now = time.monotonic()
+        if not refresh and self._env_cache and now - self._env_cache[0] < 3.0:
+            return copy.deepcopy(self._env_cache[1])
+        items: list[dict] = []
+        py_ok = sys.version_info >= (3, 10)
+        items.append(dict(key="python", title="运行环境",
+                          detail=f"Python {platform.python_version()} · 纯标准库，无需安装依赖" if py_ok
+                          else f"Python {platform.python_version()} 版本偏低，建议 3.10 或更新",
+                          ok=py_ok))
+        board_ok = False
+        board_detail = "内置板级配置不可用"
+        try:
+            from .board import load_board
+            board = load_board()
+            board_ok = True
+            board_detail = f"已识别机型：{board.model}（{board.name}）"
+        except Exception:
+            board_detail = "内置板级配置不可用（请从完整发布包运行）"
+        items.append(dict(key="board", title="机型资料", detail=board_detail, ok=board_ok))
+        fw_ok = False
+        fw_detail = "固件清单不可用"
+        try:
+            from .firmware import load_manifest
+            manifest = load_manifest()
+            fw_ok = True
+            fw_detail = f"已加载 {len(manifest.get('files') or [])} 项固件校验清单"
+        except Exception:
+            fw_detail = "固件校验清单不可用（不影响演示模式）"
+        items.append(dict(key="firmware", title="固件校验清单", detail=fw_detail, ok=fw_ok or self.demo_only))
+        ports = self._ports()
+        if self.demo_only:
+            items.append(dict(key="port", title="平板连接", detail="演示模式：使用合成盘，不会连接真机", ok=True))
+        elif ports:
+            items.append(dict(key="port", title="平板连接",
+                              detail=f"发现 {len(ports)} 个串口：{', '.join(ports[:3])}", ok=True))
+        else:
+            items.append(dict(key="port", title="平板连接",
+                              detail="暂未发现平板串口。请连接数据线并进入安装器界面，然后点“刷新检测”。", ok=False))
+        devices = self._fastboot_devices()
+        if self.demo_only:
+            items.append(dict(key="fastboot", title="Fastboot", detail="演示模式不检测 Fastboot", ok=True))
+        else:
+            exe = shutil.which("fastboot")
+            if devices:
+                items.append(dict(key="fastboot", title="Fastboot",
+                                  detail=f"检测到 Fastboot 设备：{', '.join(devices[:2])}", ok=True))
+            elif exe:
+                items.append(dict(key="fastboot", title="Fastboot",
+                                  detail="已找到 fastboot 工具，当前没有处于 Fastboot 的平板（串口模式可正常使用）", ok=True))
+            else:
+                items.append(dict(key="fastboot", title="Fastboot",
+                                  detail="未找到 fastboot 工具（仅用于免刷验证，可选）", ok=True))
+        ok = all(item["ok"] for item in items)
+        env = dict(ok=ok, label="一切就绪" if ok else "有项目需要处理", items=items, ports=ports)
+        self._env_cache = (now, env)
+        return copy.deepcopy(env)
+
+    def refresh_env(self) -> dict:
+        return self.environment(refresh=True)
+
+    def _badge(self, job: dict | None) -> dict:
+        if self.demo_only or (job and job.get("demo")):
+            return dict(kind="demo", label="演示模式")
+        if self._serial_active:
+            return dict(kind="serial", label="串口已连接")
+        devices = self._fastboot_devices()
+        if devices:
+            return dict(kind="fastboot", label="Fastboot")
+        return dict(kind="idle", label="未连接")
+
+    @staticmethod
+    def _public(job: dict | None) -> dict | None:
+        if job is None:
+            return None
+        return copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            job = self._public(self._job)
+            badge = self._badge(job)
+            busy = bool(job and job.get("status") in ("running", "paused"))
+        env = self.environment()
+        return dict(ok=True, title=TITLE, version=__version__, demo_only=self.demo_only,
+                    badge=badge, env=env, busy=busy, job=job, step_titles=STEP_TITLES,
+                    modes=self._mode_meta())
+
+    def _mode_meta(self) -> list[dict]:
+        return [
+            dict(id="A", name="全新双系统", tagline="保留安卓，新建 macOS",
+                 desc="无损缩小安卓数据空间，保留安卓系统，新建 macOS 空间。适合第一次安装。",
+                 risks=["首次安装推荐", "会调整分区（不改受保护分区）"]),
+            dict(id="B", name="升级 macOS", tagline="只更新 macOS 与引导",
+                 desc="不动分区表和安卓数据，只重新写入 macOS 系统盘与引导。",
+                 risks=["已有双系统时使用", "不会改动分区表"]),
+            dict(id="C", name="仅更新引导", tagline="几秒完成，最轻量",
+                 desc="不动系统盘与数据，只更新引导和驱动参数。",
+                 risks=["最安全", "不触碰系统盘"]),
+        ]
+
+    # ------------------------------------------------------------------------------ run control
+    def start_run(self, payload) -> dict:
+        req = validate_run_request(payload, demo_only=self.demo_only)
+        with self._lock:
+            if self._job and self._job.get("status") in ("running", "paused"):
+                raise BadRequest("busy", "上一个任务还没有结束", "请等它完成，或先点击“停止”。", 409)
+            self._cleanup_pending_demo_locked()
+            self._job = self._new_job(req)
+            self._req = req
+            self._stop.clear()
+        if req["options"]["readonly_check"]:
+            self._spawn(self._worker_demo_dry if req["demo"] else self._worker_real_dry, req)
+        else:
+            self._spawn(self._worker_demo_write if req["demo"] else self._worker_real_write, req)
+        return self.job_snapshot()
+
+    def _new_job(self, req: dict) -> dict:
+        return dict(id=secrets.token_hex(4), mode=req["mode"], demo=req["demo"],
+                    status="running", step=1, percent=1, message="准备开始…", detail="",
+                    pending=None, logs=[], result=None, error=None, summary=[],
+                    started_at=time.time(), finished_at=None)
+
+    def job_snapshot(self) -> dict | None:
+        with self._lock:
+            return self._public(self._job)
+
+    def _spawn(self, fn, *args) -> None:
+        thread = threading.Thread(target=fn, args=args, daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def _cleanup_pending_demo_locked(self) -> None:
+        runtime = self._pending_demo
+        self._pending_demo = None
+        if runtime is not None:
+            try:
+                runtime.close()
+            except Exception:
+                pass
+
+    def confirm_write(self, payload) -> dict:
+        if not isinstance(payload, dict) or payload.get("ack_write") is not True:
+            raise BadRequest("confirm_required", "请先勾选“我已了解”再继续", "这是写入前的二次确认，不能跳过。")
+        unknown = sorted(set(payload) - {"ack_write"})
+        if unknown:
+            raise BadRequest("bad_field", "确认请求里包含多余字段", "请刷新页面后重试。")
+        with self._lock:
+            job = self._job
+            req = copy.deepcopy(self._req) if self._req else None
+            if not job or not req or job.get("status") != "paused" or job.get("pending") != "confirm_write":
+                raise BadRequest("no_pending", "现在没有等待确认的体检结果", "请重新点击开始。", 409)
+            job.update(status="running", pending=None, error=None, step=2, percent=18,
+                       message="你已确认写入，正在开始…", detail="")
+            job["logs"].append("已收到二次确认，开始写入流程")
+            req["options"]["readonly_check"] = False
+            self._req = req
+            self._stop.clear()
+        self._spawn(self._worker_demo_write if req["demo"] else self._worker_real_write, req)
+        return self.job_snapshot()
+
+    def confirm_flash(self, payload) -> dict:
+        if payload is not None and not isinstance(payload, dict):
+            raise BadRequest("bad_json", "请求格式不正确", "请刷新页面后重试。")
+        with self._lock:
+            job = self._job
+            req = copy.deepcopy(self._req) if self._req else None
+            if not job or not req or job.get("status") != "paused" or job.get("pending") != "confirm_flash":
+                raise BadRequest("no_pending", "现在没有等待确认的引导写入", "请重新开始。", 409)
+            job.update(status="running", pending=None, error=None, step=4, percent=72,
+                       message="已确认免刷验证通过，正在固化引导…", detail="")
+            job["logs"].append("已确认免刷验证通过，继续写入引导")
+            runtime = self._pending_demo
+            self._pending_demo = None
+            self._stop.clear()
+        if req["demo"]:
+            if runtime is None:
+                self._fail(job, BadRequest("demo_lost", "演示会话已结束，请重新开始演示。", ""))
+                return self.job_snapshot()
+            self._spawn(self._worker_demo_flash, req, runtime)
+        else:
+            req["force_flash"] = True
+            self._req = req
+            self._spawn(self._worker_real_write, req)
+        return self.job_snapshot()
+
+    def cancel(self) -> dict:
+        with self._lock:
+            job = self._job
+            if not job:
+                raise BadRequest("no_job", "现在没有正在运行的任务", "")
+            status = job.get("status")
+            if status == "paused":
+                self._cleanup_pending_demo_locked()
+                job.update(status="stopped", pending=None, finished_at=time.time(), step=1, percent=0 if job.get("percent", 0) == 0 else job.get("percent"),
+                           message="已安全停止：没有写入任何引导数据。", detail="你的平板没有被改动。")
+                self._stop.set()
+                return copy.deepcopy(job)
+            if status == "running":
+                if job.get("demo"):
+                    self._stop.set()
+                    job["message"] = "正在停止演示…"
+                else:
+                    raise BadRequest("cannot_stop", "真实写入正在进行中，不能中途停止",
+                                     "请保持数据线和电源连接，耐心等待它完成。", 409)
+            return copy.deepcopy(job)
+
+    # ------------------------------------------------------------------------------ job helpers
+    def _log(self, job: dict, line: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        with self._lock:
+            logs = job["logs"]
+            logs.append(f"[{stamp}] {line}")
+            if len(logs) > 400:
+                del logs[: len(logs) - 300]
+
+    def _update(self, job: dict, **fields) -> None:
+        with self._lock:
+            job.update(fields)
+
+    def _fail(self, job: dict, exc: BaseException) -> None:
+        info = friendly_error(exc)
+        self._log(job, f"出错：{type(exc).__name__}: {exc}")
+        with self._lock:
+            job.update(status="error", error=info, message=info["title"], detail=info["hint"],
+                       pending=None, finished_at=time.time())
+
+    def _finish(self, job: dict, summary_lines: list[str], logs: list[str]) -> None:
+        for line in logs:
+            self._log(job, line)
+        with self._lock:
+            job.update(status="done", step=5, percent=100, pending=None,
+                       message="全部完成，可以拔掉数据线了。", detail="如果平板没有自动重启，请手动长按电源键重启一次。",
+                       summary=summary_lines, finished_at=time.time())
+
+    def _demo_progress(self, job: dict, phase: str, fraction: float, detail: str = "") -> None:
+        if self._stop.is_set():
+            raise _Stopped()
+        step = PHASE_STEP.get(phase, 1)
+        if step == 1:
+            percent = STEP_BASE[1] + fraction * STEP_SPAN[1]
+        else:
+            percent = STEP_BASE[step] + min(1.0, max(0.0, fraction)) * STEP_SPAN[step]
+        phase_text = {
+            "inspect": "正在检查设备和方案", "backup": "正在备份分区表和引导",
+            "gpt": "正在准备分区空间", "store": "正在准备 macOS 系统盘",
+            "pending": "已停在写入引导之前", "boot": "正在写入并校验引导",
+            "finalize": "正在完成最后检查",
+        }.get(phase, "正在处理")
+        message = detail or phase_text
+        with self._lock:
+            job.update(step=step, percent=int(min(100, max(job.get("percent", 0), percent))), message=message)
+            key = (phase, round(fraction * 4))
+            if detail and job.get("_last_log_key") != key:
+                job["_last_log_key"] = key
+                stamp = time.strftime("%H:%M:%S")
+                job["logs"].append(f"[{stamp}] {detail}")
+            should_pace = job.get("_last_pace_key") != key
+            if should_pace:
+                job["_last_pace_key"] = key
+        if should_pace and self.demo_pace > 0:
+            time.sleep(self.demo_pace)
+
+    def _phase_to_job(self, job: dict, phase: str, fraction: float, detail: str = "") -> None:
+        """Progress callback for real runs (no artificial pacing)."""
+        step = PHASE_STEP.get(phase, 1)
+        percent = STEP_BASE[step] + min(1.0, max(0.0, fraction)) * STEP_SPAN[step]
+        with self._lock:
+            job.update(step=step, percent=int(min(100, max(job.get("percent", 0), percent))))
+            if detail:
+                job["detail"] = detail
+
+    # ------------------------------------------------------------------------------ demo workers
+    def _worker_demo_dry(self, req: dict) -> None:
+        job = self._job
+        runtime = None
+        try:
+            runtime = _DemoRuntime(req["mode"])
+            self._log(job, f"演示模式：合成盘准备完成（模式 {req['mode']}）")
+            progress = lambda ph, fr, det="": self._demo_progress(job, ph, fr, det)
+            kwargs = {}
+            if req["mode"] == "A":
+                kwargs.update(userdata_used_bytes=_DEMO_USED, userdata_fs="ext4")
+            result = runtime.session.run(req["mode"], dry_run=True, progress=progress, **kwargs)
+            summary = summarize_plan(req["mode"], result.get("plan") or {})
+            self._log(job, "只读体检完成：没有写入任何数据")
+            with self._lock:
+                job.update(status="paused", pending="confirm_write", step=1, percent=18,
+                           message="只读体检完成，一切正常。要现在开始写入吗？",
+                           detail="接下来会写入分区/引导，可能需要几分钟。点“继续写入”后会再确认一次。",
+                           summary=summary, result=dict(mode=req["mode"], dry_run=True))
+        except _Stopped:
+            with self._lock:
+                job.update(status="stopped", pending=None, message="已停止：没有写入任何数据。", finished_at=time.time())
+        except Exception as exc:
+            self._fail(job, exc)
+        finally:
+            if runtime is not None:
+                runtime.close()
+
+    def _worker_demo_write(self, req: dict) -> None:
+        job = self._job
+        runtime = None
+        try:
+            runtime = _DemoRuntime(req["mode"])
+            self._log(job, f"演示模式：开始用合成盘执行模式 {req['mode']}")
+            progress = lambda ph, fr, det="": self._demo_progress(job, ph, fr, det)
+            opts = req["options"]
+            kwargs = dict(store=runtime.store, boot_image=runtime.boot_image, progress=progress,
+                          flash_boot=(not opts["verify_first"]) or bool(req.get("force_flash")))
+            if req["mode"] == "A":
+                kwargs.update(userdata_used_bytes=_DEMO_USED, userdata_fs="ext4",
+                              macos_gib=opts.get("macos_gib") or 128)
+            result = runtime.session.run(req["mode"], **kwargs)
+            if result.get("pending_boot"):
+                with self._lock:
+                    self._pending_demo = runtime
+                    runtime = None
+                    job.update(status="paused", pending="confirm_flash", step=4, percent=76,
+                               message="已停在写入引导之前（安全）",
+                               detail="这就是“先免刷验证”：引导还没有写进平板。演示里请点“模拟验证通过”继续。",
+                               summary=self._result_summary(req["mode"], result))
+                self._log(job, "已停在写入引导之前：等待用户确认免刷验证")
+                return
+            summary = self._result_summary(req["mode"], result)
+            logs = [f"备份已保存（演示用临时目录，结束后自动清理）", "写入与回读校验全部通过"]
+            runtime.close()
+            runtime = None
+            self._finish(job, summary, logs)
+        except _Stopped:
+            with self._lock:
+                job.update(status="stopped", pending=None, message="已停止演示：真实平板没有受到任何影响。",
+                           finished_at=time.time())
+        except Exception as exc:
+            self._fail(job, exc)
+        finally:
+            if runtime is not None:
+                runtime.close()
+
+    def _worker_demo_flash(self, req: dict, runtime: _DemoRuntime) -> None:
+        job = self._job
+        try:
+            self._log(job, "演示模式：继续完成引导写入与收尾")
+            progress = lambda ph, fr, det="": self._demo_progress(job, ph, fr, det)
+            second = runtime.session.flash_boot(runtime.boot_image, progress=progress)
+            summary = [f"引导已写入并逐字节校验通过", "分区表、受保护分区与数据均符合预期"]
+            runtime.close()
+            self._finish(job, summary, ["免刷验证已确认，引导固化完成"])
+        except _Stopped:
+            with self._lock:
+                job.update(status="stopped", pending=None, message="已停止演示。", finished_at=time.time())
+            runtime.close()
+        except Exception as exc:
+            self._fail(job, exc)
+            runtime.close()
+
+    def _result_summary(self, mode: str, result: dict) -> list[str]:
+        lines = summarize_plan(mode, result.get("plan") or {})
+        backup = result.get("backup") or {}
+        items = backup.get("items") or {}
+        if items:
+            lines.append(f"已备份 {len(items)} 项（分区表、引导等）并校验")
+        final = result.get("final") or {}
+        if final.get("done"):
+            lines.append("写入完成，回读校验通过")
+        if result.get("pending_boot"):
+            lines.append("引导尚未写入（等待免刷验证确认）")
+        return lines
+
+    # ------------------------------------------------------------------------------ real workers
+    def _real_workdir(self, base: str, mode: str) -> Path:
+        root = Path(base).expanduser() if base else (Path.cwd() / "foxshuo-backup")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        candidate = root / f"{mode}-{stamp}"
+        index = 1
+        while candidate.exists():
+            candidate = root / f"{mode}-{stamp}-{index}"
+            index += 1
+        return candidate
+
+    def _read_boot_image(self, path_text: str) -> bytes | None:
+        if not path_text:
+            return None
+        path = Path(path_text).expanduser()
+        if not path.is_file():
+            raise BadRequest("boot_image_missing", "找不到你选择的引导镜像文件",
+                             "请展开“高级选项”，重新选择 96 MiB 的引导镜像 .img 文件。")
+        data = path.read_bytes()
+        if len(data) != 96 * 1024 * 1024:
+            raise BadRequest("boot_image_size", "引导镜像大小不对（应为 96 MiB）",
+                             "请选择本次发布包里的 installer 引导镜像，不要选错文件。")
+        return data
+
+    def _worker_real_dry(self, req: dict) -> None:
+        job = self._job
+        self._real_run(req, write=False)
+
+    def _worker_real_write(self, req: dict) -> None:
+        job = self._job
+        self._real_run(req, write=True)
+
+    def _real_run(self, req: dict, *, write: bool) -> None:
+        job = self._job
+        opts = req["options"]
+        channel = None
+        try:
+            from .session import HostSession
+            from .transport import open_channel, preflight_for_port
+            port = opts.get("port") or None
+            problems = preflight_for_port(port)
+            if problems:
+                raise PermissionError("\n".join(problems))
+            boot_image = self._read_boot_image(opts.get("boot_image") or "")
+            if write and req["mode"] in ("A", "B"):
+                raise BadRequest("real_ab_unsupported", "真机写入目前只开放“模式 C”与“只读体检”",
+                                 "模式 A/B 的完整真机写入还在完善中；现在可以先用“演示模式”体验完整流程，或用只读体检查看方案。", 409)
+            if write and boot_image is None:
+                raise BadRequest("boot_image_missing", "还缺少引导镜像",
+                                 "请展开“高级选项”，在“引导镜像”里选择 96 MiB 的 .img 文件。")
+            self._log(job, f"正在连接平板串口：{port or '自动检测'}")
+            channel = open_channel(port, timeout=20.0, wait=0.0)
+            with self._lock:
+                self._serial_active = True
+            workdir = self._real_workdir(opts.get("work_dir") or "", req["mode"]) if write else None
+            session = HostSession(channel, workdir=workdir, chunk=1024 * 1024)
+            progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
+            kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress)
+            if req["mode"] == "A":
+                kwargs.update(macos_gib=opts.get("macos_gib") or 128)
+            if write:
+                kwargs["flash_boot"] = (not opts["verify_first"]) or bool(req.get("force_flash"))
+            result = session.run(req["mode"], **kwargs)
+            if result.get("pending_boot"):
+                saved = None
+                if boot_image is not None and workdir is not None:
+                    try:
+                        workdir.mkdir(parents=True, exist_ok=True)
+                        saved = workdir / "verified_boot_a.img"
+                        saved.write_bytes(boot_image)
+                    except OSError:
+                        saved = None
+                detail = ("引导还没有写入（安全）。请先在电脑上用 fastboot boot 测试引导镜像，"
+                          "确认平板能进系统后，再点下方按钮继续固化引导。")
+                if saved is not None:
+                    detail += f" 已保存一份到：{saved}"
+                with self._lock:
+                    job.update(status="paused", pending="confirm_flash", step=4, percent=76,
+                               message="已停在写入引导之前（安全）", detail=detail,
+                               summary=self._result_summary(req["mode"], result))
+                self._log(job, "已停在写入引导之前：等待用户确认免刷验证")
+                return
+            if write:
+                self._finish(job, self._result_summary(req["mode"], result),
+                             ["真实备份已保存到工作目录", "引导写入并回读校验通过"])
+            else:
+                summary = summarize_plan(req["mode"], result.get("plan") or {})
+                with self._lock:
+                    job.update(status="paused", pending="confirm_write", step=1, percent=18,
+                               message="只读体检完成，没有写入任何数据。要现在继续吗？",
+                               detail="点“继续写入”后会再弹出一次确认。",
+                               summary=summary, result=dict(mode=req["mode"], dry_run=True))
+                self._log(job, "只读体检完成：没有写入任何数据")
+        except Exception as exc:
+            self._fail(job, exc)
+        finally:
+            if channel is not None:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._serial_active = False
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        with self._lock:
+            self._cleanup_pending_demo_locked()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self.demo_only:
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------------------------
+
+class GuiHandler(BaseHTTPRequestHandler):
+    server_version = "FoxshuoGui/2"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # never log request lines (the page URL contains the token)
+        return
+
+    # ------------------------------------------------------------------------------ plumbing
+    @property
+    def gui(self) -> GuiController:
+        return self.server.gui  # type: ignore[attr-defined]
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if content_type.startswith("text/html"):
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'self'; style-src 'self'; "
+                             "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header("X-Frame-Options", "DENY")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, obj: dict) -> None:
+        body = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _error(self, status: int, code: str, title: str, message: str = "", hint: str = "") -> None:
+        # close the connection on any error so an unread request body can never desync keep-alive
+        self.close_connection = True
+        self._json(status, dict(ok=False, error=dict(code=code, title=title, message=message or title, hint=hint)))
+
+    def _check_auth(self) -> bool:
+        token = self.headers.get("X-Foxshuo-Token") or ""
+        if not token or not hmac.compare_digest(token, self.gui.token):
+            self._error(401, "unauthorized", "没有访问权限", "请从终端里显示的完整链接（带 token）打开本页面。",
+                        "刷新页面或重新运行启动命令。")
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            allowed = getattr(self.server, "allowed_origins", set())
+            if origin not in allowed:
+                self._error(403, "bad_origin", "请求来源不被允许", "", "请直接在本机浏览器里操作。")
+                return False
+        return True
+
+    def _read_json(self) -> dict:
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise BadRequest("bad_content_type", "请求格式不正确", "请刷新页面后重试。", 415)
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            raise BadRequest("bad_request", "请求格式不正确", "")
+        if length <= 0 or length > MAX_BODY:
+            raise BadRequest("bad_request", "请求内容过大或为空", "", 413 if length > MAX_BODY else 400)
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise BadRequest("bad_json", "请求内容不是有效的 JSON", "请刷新页面后重试。")
+        if not isinstance(data, dict):
+            raise BadRequest("bad_json", "请求内容格式不正确", "")
+        return data
+
+    # ------------------------------------------------------------------------------ verbs
+    def do_GET(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        if path in STATIC_FILES:
+            name, ctype = STATIC_FILES[path]
+            file = self.gui.static_dir / name
+            try:
+                data = file.read_bytes()
+            except OSError:
+                self._send(404, b"not found", "text/plain; charset=utf-8")
+                return
+            self._send(200, data, ctype)
+            return
+        if path == "/api/status":
+            if not self._check_auth():
+                return
+            self._json(200, self.gui.snapshot())
+            return
+        if path.startswith("/api/"):
+            self._error(404, "not_found", "接口不存在", "", "")
+            return
+        self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    do_HEAD = do_GET
+
+    def do_POST(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/"):
+            self._error(404, "not_found", "接口不存在", "", "")
+            return
+        if not self._check_auth():
+            return
+        try:
+            data = self._read_json()
+            if path == "/api/run":
+                job = self.gui.start_run(data)
+                self._json(200, dict(ok=True, job=job))
+            elif path == "/api/confirm-write":
+                job = self.gui.confirm_write(data)
+                self._json(200, dict(ok=True, job=job))
+            elif path == "/api/confirm-flash":
+                job = self.gui.confirm_flash(data)
+                self._json(200, dict(ok=True, job=job))
+            elif path == "/api/cancel":
+                job = self.gui.cancel()
+                self._json(200, dict(ok=True, job=job))
+            elif path == "/api/env/refresh":
+                env = self.gui.refresh_env()
+                self._json(200, dict(ok=True, env=env, badge=self.gui.snapshot()["badge"]))
+            else:
+                self._error(404, "not_found", "接口不存在", "", "")
+        except BadRequest as exc:
+            self._error(exc.status, exc.code, exc.message, exc.message, exc.hint)
+        except Exception as exc:  # never leak stack traces to the browser
+            info = friendly_error(exc)
+            self._json(500, dict(ok=False, error=dict(code="internal", title="界面遇到了一点意外",
+                                                      message=info["message"], hint=info["hint"])))
+
+
+class GuiServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, gui: GuiController, address=(HOST, 0)):
+        self.gui = gui
+        super().__init__(address, GuiHandler)
+        port = self.server_address[1]
+        self.allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+
+
+def make_server(*, demo_only: bool = False, port: int = 0, demo_pace: float = 0.2,
+                static_dir: Path | None = None) -> GuiServer:
+    gui = GuiController(demo_only=demo_only, demo_pace=demo_pace, static_dir=static_dir)
+    server = GuiServer(gui, (HOST, int(port)))
+    return server
+
+
+def page_url(server: GuiServer) -> str:
+    port = server.server_address[1]
+    return f"http://127.0.0.1:{port}/?token={server.gui.token}"
+
+
+def serve(*, demo_only: bool = False, port: int = 0, open_browser: bool = True,
+          demo_pace: float = 0.2) -> int:
+    server = make_server(demo_only=demo_only, port=port, demo_pace=demo_pace)
+    url = page_url(server)
+    print(f"{TITLE} v{__version__} 图形界面已启动", flush=True)
+    print(f"  打开这个地址（包含本次专用访问令牌，请勿分享）：\n  {url}", flush=True)
+    print("  按 Ctrl+C 结束。界面只监听本机 127.0.0.1，不会对外网开放。", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        print("\n正在关闭…")
+    finally:
+        try:
+            server.gui.shutdown()
+        finally:
+            server.server_close()
+    return 0

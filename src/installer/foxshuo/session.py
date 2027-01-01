@@ -91,7 +91,7 @@ class HostSession:
     def backup_info(self) -> dict:
         return self.call("backup_info")
 
-    def backup(self, *, allow_existing: bool = False) -> dict:
+    def backup(self, *, allow_existing: bool = False, progress=None) -> dict:
         """Download every backup item into workdir/backup, verify each digest and acknowledge it."""
         if self.workdir is None:
             raise SessionError("a work directory is required to store the backup")
@@ -106,6 +106,8 @@ class HostSession:
             raise SessionError(f"backup directory already has files: {bdir}; use a fresh work directory")
         bdir.mkdir(parents=True, exist_ok=True)
         manifest_items: dict = {}
+        total_bytes = sum(int(item["size"]) for item in items) or 1
+        done_bytes = 0
         for item in items:
             name, size, want = item["name"], int(item["size"]), str(item["sha256"]).lower()
             if size <= 0:
@@ -131,6 +133,9 @@ class HostSession:
             if path.stat().st_size != size:
                 raise SessionError(f"backup file {path} is {path.stat().st_size} B, expected {size} B")
             manifest_items[name] = dict(size=size, sha256=got, file=path.name)
+            done_bytes += size
+            if progress is not None:
+                progress("backup", min(1.0, done_bytes / total_bytes), f"{name} ({done_bytes >> 20}/{total_bytes >> 20} MiB)")
         ack = self.call("backup_ack", {"entries": {k: v["sha256"] for k, v in manifest_items.items()}})
         if not ack.get("complete"):
             raise SessionError("agent did not accept the whole backup; still missing: "
@@ -144,12 +149,14 @@ class HostSession:
     def apply_gpt(self) -> dict:
         return self.call("apply_gpt")
 
-    def upload_store(self, bitmap: bytes, segments) -> dict:
+    def upload_store(self, bitmap: bytes, segments, progress=None) -> dict:
         if not isinstance(bitmap, (bytes, bytearray)):
             raise SessionError("bitmap must be bytes")
         begin = self.call("store_begin", {"bitmap_sha256": hashlib.sha256(bitmap).hexdigest()},
                           blob=bytes(bitmap))
         max_pages = self.chunk // PAGE
+        total_pages = sum(len(data) // PAGE for _start, data in segments) or 1
+        done_pages = 0
         for index, (start_page, data) in enumerate(segments):
             if not isinstance(data, (bytes, bytearray)) or not data:
                 raise SessionError(f"store segment {index} is empty")
@@ -163,12 +170,17 @@ class HostSession:
                           blob=piece)
                 page += take // PAGE
                 pos += take
+                done_pages += take // PAGE
+                if progress is not None:
+                    progress("store", min(1.0, done_pages / total_pages), "写入系统盘数据页")
+        if progress is not None:
+            progress("store", 1.0, "封存系统盘索引")
         seal = self.call("store_seal")
         if not seal.get("sealed"):
             raise SessionError("agent did not seal the store")
         return dict(begin=begin, seal=seal)
 
-    def write_boot(self, image: bytes) -> dict:
+    def write_boot(self, image: bytes, progress=None) -> dict:
         if len(image) != boot_pack.PARTITION_BYTES:
             raise SessionError(f"boot_a image is {len(image)} B, expected {boot_pack.PARTITION_BYTES} B")
         opened = self.call("boot_begin", {"size": len(image)})
@@ -179,6 +191,10 @@ class HostSession:
             take = min(self.chunk, len(image) - offset)
             self.call("boot_chunk", {"offset": offset}, blob=image[offset:offset + take])
             offset += take
+            if progress is not None:
+                progress("boot", min(1.0, offset / len(image)), f"上传引导镜像 {offset >> 20}/{len(image) >> 20} MiB")
+        if progress is not None:
+            progress("boot", 1.0, "回读校验引导镜像")
         result = self.call("boot_finish")
         if not result.get("verified"):
             raise SessionError("agent did not confirm the boot_a readback")
@@ -187,10 +203,15 @@ class HostSession:
     def finalize(self) -> dict:
         return self.call("finalize")
 
-    def flash_boot(self, boot_image: bytes) -> dict:
+    def flash_boot(self, boot_image: bytes, progress=None) -> dict:
         """Second phase of the deferred flow: upload boot_a, confirm the readback, finalize."""
-        boot = self.write_boot(boot_image)
+        emit = progress or (lambda *_a, **_k: None)
+        emit("boot", 0.0, "开始写入引导镜像")
+        boot = self.write_boot(boot_image, progress=progress)
+        emit("boot", 1.0, "引导镜像写入并校验通过")
+        emit("finalize", 0.0, "完成收尾检查")
         final = self.finalize()
+        emit("finalize", 1.0, "全部完成")
         return dict(boot=boot, final=final)
 
     # ------------------------------------------------------------------------------ full flow
@@ -198,7 +219,7 @@ class HostSession:
             debug: bool = False, system_uuid: str | None = None, dry_run: bool = False,
             userdata_used_bytes: int | None = None, userdata_fs: str | None = None,
             key_pem: str | bytes | None = None, min_keep_gib: int | None = None,
-            margin_bytes: int | None = None, flash_boot: bool = True) -> dict:
+            margin_bytes: int | None = None, flash_boot: bool = True, progress=None) -> dict:
         """Run one complete mode A / B / C transaction (or a read-only dry run).
 
         With flash_boot=False the run stops after the store is sealed (or after backup for mode C)
@@ -208,20 +229,26 @@ class HostSession:
         mode = str(mode).upper()
         if mode not in ("A", "B", "C"):
             raise SessionError(f"mode must be A, B or C (got {mode!r})")
+        emit = progress or (lambda *_a, **_k: None)
         self.log(f"== mode {mode} ==")
+        emit("inspect", 0.0, "正在连接平板并读取设备信息")
         hello = self.hello()
+        emit("inspect", 0.35, "正在检查分区表与设备状态")
         inspection = self.inspect()
         if not inspection.get("ok"):
             raise SessionError("device check failed: " + "; ".join(inspection.get("problems") or []))
+        emit("inspect", 0.6, "正在计算安全的安装方案")
         plan = self.plan(mode, macos_gib=macos_gib, debug=debug, system_uuid=system_uuid,
                          userdata_used_bytes=userdata_used_bytes, userdata_fs=userdata_fs,
                          min_keep_gib=min_keep_gib, margin_bytes=margin_bytes)
         boot_check = None
         if boot_image is not None:
+            emit("inspect", 0.85, "正在验证引导镜像的完整性与签名")
             check = verify_boot_a(boot_image, key_pem=key_pem, debug=debug, system_uuid=system_uuid)
             boot_check = dict(ok=check["ok"], problems=check["problems"])
             if not check["ok"]:
                 raise SessionError("boot_a image rejected: " + "; ".join(check["problems"]))
+        emit("inspect", 1.0, "设备检查与方案生成通过")
         if dry_run:
             return dict(dry_run=True, mode=mode, hello=hello, inspect=inspection, plan=plan,
                         boot_check=boot_check)
@@ -235,17 +262,36 @@ class HostSession:
             bitmap, segments = store
         else:
             bitmap, segments = None, None
-        backup = self.backup()
-        gpt = self.apply_gpt() if mode == "A" else None
-        store_result = self.upload_store(bitmap, segments) if mode in ("A", "B") else None
+        emit("backup", 0.0, "开始完整备份（分区表与引导）")
+        backup = self.backup(progress=progress)
+        emit("backup", 1.0, "备份完成并已校验")
+        if mode == "A":
+            emit("gpt", 0.0, "正在无损缩小安卓数据分区并写入新分区表")
+            gpt = self.apply_gpt()
+            emit("gpt", 1.0, "分区调整完成")
+        else:
+            gpt = None
+            emit("gpt", 1.0, "分区表保持不变")
+        if mode in ("A", "B"):
+            emit("store", 0.0, "正在准备 macOS 系统盘数据")
+            store_result = self.upload_store(bitmap, segments, progress=progress)
+            emit("store", 1.0, "系统盘数据已写入并封存")
+        else:
+            store_result = None
+            emit("store", 1.0, "模式 C 不触碰系统盘与数据")
         if not flash_boot:
             state = self.status()
             self.log("boot_a deferred: backup/table/store complete, boot_a NOT written yet")
+            emit("pending", 1.0, "已停在写入引导之前：等待免刷验证确认")
             return dict(dry_run=False, mode=mode, hello=hello, inspect=inspection, plan=plan,
                         boot_check=boot_check, backup=backup, gpt=gpt, store=store_result,
                         boot=None, final=None, pending_boot=True, state=state.get("state"))
-        boot = self.write_boot(boot_image)
+        emit("boot", 0.0, "正在写入引导镜像")
+        boot = self.write_boot(boot_image, progress=progress)
+        emit("boot", 1.0, "引导镜像写入并校验通过")
+        emit("finalize", 0.0, "正在完成最后检查")
         final = self.finalize()
+        emit("finalize", 1.0, "全部完成")
         return dict(dry_run=False, mode=mode, hello=hello, inspect=inspection, plan=plan,
                     boot_check=boot_check, backup=backup, gpt=gpt, store=store_result, boot=boot,
                     final=final, pending_boot=False)

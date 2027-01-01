@@ -29,13 +29,13 @@
 | 路径 | 说明 |
 | --- | --- |
 | `.github/workflows/prebuilt.yml`、`installer.yml` | 覆盖上游 workflow；新增 `stage-release` 作业与私有输入步骤 |
-| `src/installer/foxshuo/` | 纯标准库核心（`agent/session/wire/boot_pack/boot_parts/transport/fsresize/firmware_extract/device_probe/lp/...`） |
+| `src/installer/foxshuo/` | 纯标准库核心（`agent/session/wire/boot_pack/boot_parts/transport/fsresize/firmware_extract/device_probe/lp/...`）＋本地图形面板 `gui.py` + `gui_static/`（`python3 -m foxshuo gui [--demo]`，说明见 `docs/GUI.md`） |
 | `src/scripts/install.sh`、`install.cmd`、`foxshuo_serial.ps1` | 三端入口 + PS 诊断客户端 |
-| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
+| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`build-mac-bundle.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
 | `installer-build/`（`build_installer.py`、`boot_v4.py`、`init`） | installer.img 构建器（ramdisk + boot v4 + AVB）；`init` 在把 `/dev/ttyGS0` 交给代理前执行 `stty raw -echo`，`agent-serve` 自身也对 tty stdio 设 raw 并在退出时恢复 |
 | `resources/`（`boards/tb378fc.toml`、`firmware/tb378fc.toml`、`keys/avb_testkey_rsa4096.pem` + `NOTICE.txt`、`udev/70-foxshuo-tb378fc.rules`） | 板级/固件白名单/签名测试密钥/udev |
 | `pins/devkit.lock.toml`、`pins/python-embed.lock.toml`、`pins/host-tools.lock.toml` | devkit 缓存键 + python-embed 钉死 + 主机侧开源工具（apfsprogs/lzfse/lz4）钉死 |
-| `tests/`、`docs/` | 单测（211 项）与文档（本清单、PHASE2–7） |
+| `tests/`、`docs/` | 单测（240 项）与文档（本清单、PHASE2–7、GUI.md） |
 
 ### 1.3 首次推送前的 4 件仓库缺口及现状
 
@@ -57,23 +57,26 @@
 
 | 名称 | 必需性 | 内容 | 说明 |
 | --- | --- | --- | --- |
-| `KDK_URL` | 必需（首次会 miss 时用） | KDK 26.5.2 dmg 的私有直链 | 也可用 `DEVKIT_ARCHIVE_URL` 私有预打包（SDK+KDK 头）加速；`devkit-extract` 跑完即删临时文件，**绝不**作为 artifact 上传 |
-| `DEVKIT_ARCHIVE_URL` | 可选 | 预打包 SDK/KDK 头归档私有直链 | 命中缓存时不需要 |
+| `DEVKIT_ARCHIVE_URL` | **必需**（默认 ubuntu 路径，首次缓存 miss 时用） | 私有预打包归档（`.tar.zst`/`.tar`，内含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/` 只含头文件） | `devkit-extract-linux`（ubuntu-24.04）直接解包并按 `pins/devkit.lock.toml` 校验后写入私有 Actions cache；不需要 Xcode/macOS runner。跑完即删临时文件，**绝不**作为 artifact 上传 |
+| `MAC_BUNDLE_URL` | **必需**（当不勾选 `run_macos_jobs` 时） | 本地 Mac 用 `ci/build-mac-bundle.sh` 编好的私有归档直链（`out/mac-bundle/foxshuo-mac-bundle.tar.zst`） | 内含 `swift-apps/`、`host-tools/darwin-arm64/`、`host-tools/darwin-x86_64/`、`BUNDLE.json`、`SHA256SUMS`；`build-prebuilt` 在 ubuntu 上校验 `SHA256SUMS` 后展开使用 |
+| `KDK_URL` | 可选（仅 macOS `run_macos_jobs=true` 路径） | KDK 26.5.2 dmg 的私有直链 | 仅 `devkit-extract`（macos-15）从 Xcode 取 SDK 时使用；默认 ubuntu 路径不需要 |
 | `STOCK_BOOT_A_URL` | hybrid 路线必需 | 原厂 `.278` `boot_a` 镜像（96 MiB）的私有直链（http(s)） | 仅 hybrid：`installer-build --stock-boot-a` 取其中的内核字节；**永不公开** |
 | `INSTALLER_KERNEL_URL` | mainline 路线必需（与上项二选一） | arm64 Linux `Image`（plain 或 `.gz`） | `INSTALLER_KERNEL=mainline` 时使用 |
 | `INSTALLER_DTB_URL` | 强烈建议 | TB378FC 的 arm64 DTB | 除非在 Variables 设 `INSTALLER_ALLOW_NO_DTB=1`（仅实验） |
-| `PRIVATE_ASSET_TOKEN` | 可选（URL 指向**私有** Release/API 资产时必需） | 有私有仓库 `Contents: read` 权限的 token（fine-grained PAT 或 classic PAT） | 由 `ci/private_download.sh` 使用：私有 Release 链接走 `gh release download`，`api.github.com` 链接走 `curl` + Bearer；**绝不打印/回显**（脚本内会临时 `set +x`）；只在 `devkit-extract` 与 `build-installer` 两个作业透传 |
+| `PRIVATE_ASSET_TOKEN` | 可选（URL 指向**私有** Release/API 资产时必需） | 有私有仓库 `Contents: read` 权限的 token（fine-grained PAT 或 classic PAT） | 由 `ci/private_download.sh` 使用：私有 Release 链接走 `gh release download`，`api.github.com` 链接走 `curl` + Bearer；**绝不打印/回显**（脚本内会临时 `set +x`）；在 `devkit-extract`、`devkit-extract-linux`、`build-prebuilt`、`build-installer` 作业中透传 |
 
 > **私有输入的推荐托管方式：GitHub Private 仓库的 Release 附件**（不再依赖会过期的签名直链）。
 > 做法：建一个 Private 仓库（可与构建仓库同一个，也可单独一个只存附件的仓库），把 KDK dmg、stock `boot_a`、内核 `Image`、DTB 上传到某个 Release tag（例如 `private-inputs-2027-01`），然后把 URL 填进 Secrets：
 >
 > | Secret | 私有 Release 链接示例 |
 > | --- | --- |
-> | `KDK_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg` |
+> | `DEVKIT_ARCHIVE_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/devkit-sdk-kdk.tar.zst` |
+> | `MAC_BUNDLE_URL` | `https://github.com/<owner>/<private-repo>/releases/download/mac-bundle-2027-01/foxshuo-mac-bundle.tar.zst` |
 > | `STOCK_BOOT_A_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/boot_a_278.img` |
-> | `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` / `DEVKIT_ARCHIVE_URL` | 同上格式 |
+> | `KDK_URL`（仅 `run_macos_jobs=true`） | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg` |
+> | `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` | 同上格式 |
 >
-> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`）与 `ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
+> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`）、`ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）以及 `build-prebuilt` 的 Mac bundle 恢复步骤（`MAC_BUNDLE_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
 >
 > 1. URL 匹配 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` → `GH_TOKEN="$PRIVATE_ASSET_TOKEN" gh release download "$tag" -R "$owner/$repo" -p "$asset" -O "<dest>.part" --clobber`（`curl` 直连私有 Release 链接会 404）；
 > 2. URL 为 `https://api.github.com/...` → `curl -H "Authorization: Bearer $PRIVATE_ASSET_TOKEN" -H "Accept: application/octet-stream"`；
@@ -92,22 +95,50 @@
 | `INSTALLER_DTB_SHA256` | `…` | 同上 |
 | `INSTALLER_ALLOW_NO_DTB` | `1` 或留空 | 仅实验；正常发布不要设 |
 
+### 2.3 方案 1：本地 Mac 编包 + ubuntu 主流水线（默认路径，完全不依赖免费 macOS runner）
+
+免费 hosted macOS runner 目前常出现 `runner=null` 排队 15 分钟被自动取消，所以默认路径改为：
+
+- `installer.yml`：`unit-tests` / `host-dry-run` 只在 `ubuntu-24.04` 跑；macOS（`macos-15`）只有在 `workflow_dispatch` 手动勾选 `run_macos_jobs=true` 时才加入矩阵。
+- `prebuilt.yml`：`devkit-check`、`devkit-extract-linux`、`host-tools`（仅 `linux-x86_64`）、`build-prebuilt`、`build-installer`、`stage-release`、`release` 全部是 `ubuntu-24.04`；`swift-apps`、`host-tools-macos`（`darwin-arm64`/`darwin-x86_64`）、`devkit-extract`（从 Xcode 提取）只在 `workflow_dispatch` 且 `run_macos_jobs=true` 时才排队。
+- 默认（不勾 `run_macos_jobs`）时，`build-prebuilt` 从 `secrets.MAC_BUNDLE_URL` 拉取本地 Mac 编好的私有归档，从 `secrets.DEVKIT_ARCHIVE_URL` 解包恢复 SDK/KDK 缓存。`build-prebuilt` 只**强依赖** `host-tools` 作业的 `linux-x86_64`；`darwin-*` 目录有就校验，没有就注明 optional（但 Swift 应用载荷必须存在）。
+
+**本地 Mac 一键编包**（在发布仓库根目录，已 `bash ci/assemble-publish-repo.sh` 组装好且有 `apps/`）：
+
+```bash
+bash ci/build-mac-bundle.sh
+# 产物：
+#   out/mac-bundle/foxshuo-mac-bundle.tar.zst
+#   out/mac-bundle/foxshuo-mac-bundle.tar.zst.sha256
+# 可选参数：--out DIR --work DIR --apps-dir DIR
+#           --skip-swift-build / --skip-host-tools-build（复用已有 out/swift-apps、out/host-tools）
+```
+
+脚本依次：`ci/build-swift-apps.sh` 编三个 Swift 应用 → `ci/build-host-tools.sh --platform darwin-arm64` 与 `darwin-x86_64` 编 lzfse/lz4 并生成 `manifest.json` → `host_tools.py verify-one` 校验 → 打包 `swift-apps/`、`host-tools/darwin-*/`、`BUNDLE.json`、`SHA256SUMS` → `zstd -19` 压缩 → 打印归档 SHA-256 并写 `.sha256`。要求本机有 `zstd`（`brew install zstd`）。
+
+上传与配置：
+1. 把 `foxshuo-mac-bundle.tar.zst` 上传为**私有 GitHub Release** 的附件（不要把 `swift-apps`/工具包推入公开仓库或公开 Release）。
+2. 仓库 Settings → Secrets 新增 `MAC_BUNDLE_URL` = 该私有 Release 附件的下载链接；`PRIVATE_ASSET_TOKEN` 需有该私有仓库的 `Contents: read`。
+3. `DEVKIT_ARCHIVE_URL` 需是包含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/`（只含头文件）的 `.tar.zst`/`.tar` 私有归档；ubuntu runner 用 `extract-devkit.sh` 直接解包、按 `pins/devkit.lock.toml` 校验后保存缓存，不需要 `KDK_URL`。
+4. 触发 `prebuilt.yml`（push 或 `workflow_dispatch`），`run_macos_jobs` 保持 `false`。若 `build-prebuilt` 报 `macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set`，按上面 1–2 步补齐即可。
+
 ---
 
 ## 三、触发顺序（首次试跑）
 
 1. **推分支**（`push` 或 PR）→ 自动触发 `installer.yml`：
-   - `unit-tests`：ubuntu-24.04 + macos-26 两个平台跑 191 项单测 + 合规门禁（范围 `resources ci pins installer-build src`）。**先确认这个全绿再往下**。
-   - `host-dry-run`：`install.sh` 的 `--self-test`、三模式 `--dry-run`、以及全部构建脚本 `bash -n`。
+   - `matrix-plan`（ubuntu-24.04）：默认输出 `["ubuntu-24.04"]`；只有 `workflow_dispatch` 且勾选 `run_macos_jobs=true` 时输出 `["ubuntu-24.04","macos-15"]`。
+   - `unit-tests`：默认只在 ubuntu-24.04 跑全部单测 + 合规门禁（范围 `resources ci pins installer-build src`）。**先确认这个全绿再往下**。
+   - `host-dry-run`：默认只在 ubuntu-24.04 跑 `install.sh` 的 `--self-test`、三模式 `--dry-run`、以及全部构建脚本 `bash -n`。
    - `windows-entry-check`：`install.cmd` 结构检查（CRLF、ASCII batch、`#PS_BEGIN/#PS_END`、括号平衡、无 flash/set_active、含 `python-embed`/`host-run`）。
    - 注意：PR 也会触发 `prebuilt.yml`（`pull_request` 事件）；若 secrets 未配好，`build-installer` 会把“缺少私有输入”作为明确错误报出来。
 2. **配好 §二 的 Secrets / Variables**。
-3. **Actions → “prebuilt” → Run workflow**（`workflow_dispatch`），首次勾选 `force_devkit = true`：
+3. **Actions → “prebuilt” → Run workflow**（`workflow_dispatch`），首次勾选 `force_devkit = true`，`run_macos_jobs` 保持 `false`（默认只跑 ubuntu-24.04）：
    - `devkit-check`（ubuntu）：`lookup-only` 探测 3 个私有缓存键；miss → 进入下一步。
-   - `devkit-extract`（macos-26）：从 runner 预装 Xcode 取 `iPhoneOS26.5.sdk` / `MacOSX26.1.sdk`，从 `KDK_URL` 只取 4 个模块头文件，按 `pins/devkit.lock.toml` 的 sha256 校验 → `actions/cache/save` → 清临时文件。
-   - `swift-apps`（macos-26）：`apps/` 下三个 Swift 应用 → artifact `swift-apps`。
-   - `host-tools`（矩阵：ubuntu-24.04 `linux-x86_64` + macos-26 `darwin-arm64`/`darwin-x86_64`）：`ci/build-host-tools.sh` 按 `pins/host-tools.lock.toml` 编译开源主机工具 → `manifest.json` 自检 → artifact `host-tools-<platform>`（保留 `<platform>/` 前缀）。
-   - `build-prebuilt`（ubuntu-24.04）：恢复私有缓存 → 合并下载 `host-tools-*` 到 `out/host-tools` 并 `ci/host_tools.py verify` → `tools/build` 交叉编译 → 4 个确定性 `tar.zst` + `prebuilt-manifest.json`（kext 数自动统计）+ `PREBUILT-SHA256SUMS` → 合规门禁 → artifact `prebuilt-dist`。
+   - `devkit-extract-linux`（ubuntu-24.04，默认）：解包 `secrets.DEVKIT_ARCHIVE_URL`（需含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`kdk/` 头文件），按 `pins/devkit.lock.toml` 校验 → `actions/cache/save` → 清临时文件。不依赖 Xcode/macOS。
+   - （可选）勾选 `run_macos_jobs=true` 时才出现的 Mac 作业：`devkit-extract`（macos-15，从 runner Xcode 取 SDK + `KDK_URL`）、`swift-apps`（macos-15）、`host-tools-macos`（macos-15，`darwin-arm64`/`darwin-x86_64`）。
+   - `host-tools`（ubuntu-24.04，必需）：只编 `linux-x86_64`（`mkapfs`/`apfsck`/`lzfse`/`lz4`）→ `manifest.json` 自检 → artifact `host-tools-linux-x86_64`。
+   - `build-prebuilt`（ubuntu-24.04）：恢复私有缓存 → 下载必需 `host-tools-linux-x86_64` 到 `out/host-tools`（`verify-one linux-x86_64`）→ 若 Mac 作业被跳过则从 `secrets.MAC_BUNDLE_URL` 下载并校验 `SHA256SUMS`，把 `swift-apps/` 与 `host-tools/darwin-*` 展开到 `out/`（darwin 目录有则 `verify-one`，无则标注 optional）→ 确认 `out/swift-apps` 非空 → `tools/build` 交叉编译 → 4 个确定性 `tar.zst` + `prebuilt-manifest.json`（kext 数自动统计）+ `PREBUILT-SHA256SUMS` → 合规门禁 → artifact `prebuilt-dist`。
    - `build-installer`（ubuntu-24.04）：下载 `prebuilt-dist` → 校验/合规 → **拉取私有输入**（`fetch-installer-inputs.sh`）→ 跑 `ci/build-installer.sh`（内部：准备/复用 arm64 sysroot → `installer-build/build_installer.py` → 生成 `installer.img` 96 MiB + `installer-build.json` → 校验嵌入 SUMS → 追加 `installer.img` 到 SUMS → 合规 + selfcheck）→ artifact `release-dist`。
    - `stage-release`（ubuntu-24.04）：下载 `release-dist` → `ci/stage-release.sh` 组装发布包（`install.sh`、`install.cmd`、`installer/foxshuo/`、`python-embed/`、`udev/`）→ 合规 → artifact `release-bundle`。
 4. **检查产物**（Actions 页面下载 artifact，或本地对照）：
@@ -127,7 +158,10 @@
 ## 四、首次试跑最可能出问题的 6 个观察点（按概率排序）
 
 1. **`ci/fetch-installer-sysroot.sh`（apt arm64 ports）**：`dpkg --add-architecture arm64` + `ports.ubuntu.com` 源在 runner 镜像上可能有镜像/签名差异；`f2fs-tools` 在 noble 里 `resize.f2fs` 的路径若不是 `/usr/sbin/resize.f2fs` 需在 `installer-build/build_installer.py` 的 `TOOLS` 里补候选（已容忍 `usr/sbin|sbin|usr/bin`）。若实在拉不到，可先用 `INSTALLER_SYSROOT` 指向自备的 arm64 rootfs。
-2. **私有输入**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；若日志出现 `private GitHub Release assets need PRIVATE_ASSET_TOKEN`，说明 URL 指向私有 Release 但 token 未配或权限不足（需要私有资产仓库的 `Contents: read`）；`devkit-extract` 的 KDK 下载失败同理检查 `PRIVATE_ASSET_TOKEN` 与 `KDK_URL` 的 owner/repo/tag/asset 拼写。`*_SHA256` 不匹配会立刻失败并删除文件。
+2. **私有输入与 Mac 包**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；若日志出现 `private GitHub Release assets need PRIVATE_ASSET_TOKEN`，说明 URL 指向私有 Release 但 token 未配或权限不足（需要私有资产仓库的 `Contents: read`）。默认路径下：
+   - `DEVKIT_ARCHIVE_URL` 未配/归档缺少 SDK 或 `kdk/` 目录 → `devkit-extract-linux` 报 `DEVKIT_ARCHIVE_URL` 相关错误（不会自动跑去开 Mac runner）；归档内 `SDKSettings.json` 与 `pins/devkit.lock.toml` 不一致会直接 pin mismatch。
+   - 未勾 `run_macos_jobs` 且未配 `MAC_BUNDLE_URL` → `build-prebuilt` 明确报 `macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set`；`MAC_BUNDLE_URL` 的 `SHA256SUMS` 校验失败/缺 `host-tools/darwin-*` 也会在 `out/mac-bundle` 步骤直接失败。
+   - `PRIVATE_ASSET_TOKEN`/`MAC_BUNDLE_URL`/`DEVKIT_ARCHIVE_URL` 的 owner/repo/tag/asset 拼写错误同样会体现在下载失败日志中。`*_SHA256` 不匹配会立刻失败并删除文件。
 3. **`build-prebuilt` 的上游产物路径假设**：`$BUILD/builder/out/k27/kernel.macho`、`$BUILD/native-kexts`、`$BUILD/{graphics,utilities,wifi,rotate,torch,dsp}`、`$SWIFT_APPS_DIR`、`$HOST_TOOLS_DIR`（`host-tools` 作业已补，`build-prebuilt.sh` 断言 `out/host-tools/linux-x86_64` 存在）。第一次跑大概率还需要在 `build-prebuilt.sh` 或 `prebuilt.yml` 里对齐真实产物路径。
 4. **Windows：`install.cmd --self-test` 与 `host-run --dry-run`** 仍未在真实 Windows 上跑过（本机是 macOS）；`python-embed` 解包与 `._pth` 已在本机验证过字节与路径，但 COM 口实收（`WindowsSerialPort`）需真机验证。
 5. **`installer.img` 真机启动**：hybrid 路线（原厂 `.278` kernel + 我们的 initramfs）是否被 ABL 以 `rdinit=/init` 拉起、configfs gadget 是否出现 `/dev/ttyGS0`、`resize.f2fs`/`e2fsck` 是否在 ramdisk 中可执行——全部只能在真机 `fastboot boot`（免刷）验证，CI 无法覆盖。
@@ -139,13 +173,15 @@
 
 ```bash
 cd stage4/foxshuoInstaller_v2
-python3 -m unittest discover -s tests -p "test_*.py"       # 211 tests：本机 209 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
+python3 -m unittest discover -s tests -p "test_*.py"       # 240 tests：本机 238 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
 python3 ci/compliance_check.py src resources ci pins installer-build
 bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/stage-release.sh \
         ci/fetch-python-embed.sh ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh \
         ci/private_download.sh ci/devkit/extract-devkit.sh
-bash -n ci/build-host-tools.sh ci/assemble-publish-repo.sh
+bash -n ci/build-host-tools.sh ci/build-mac-bundle.sh ci/assemble-publish-repo.sh
+bash -n ci/devkit/extract-devkit.sh ci/devkit/verify-cache.sh
 python3 tests/check_install_cmd.py src/scripts/install.cmd
+python3 -m unittest tests.test_ci_tools -v                  # 含 mac bundle / devkit 归档 / 平台选择校验
 bash src/scripts/install.sh --self-test
 bash ci/build-host-tools.sh --platform darwin-arm64       # 本机实跑通过（lzfse/lz4 + manifest）
 bash ci/assemble-publish-repo.sh --out <新的空目录>        # 本机实跑：合规 PASS，列出 osk 硬编码 BLOCKER

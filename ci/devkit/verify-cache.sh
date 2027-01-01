@@ -10,7 +10,15 @@ import sys, tomllib
 print(tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]][sys.argv[3]])
 PY
 }
-sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256_of() { # portable across macOS (shasum) and Linux runners (sha256sum)
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  fi
+}
 
 if [ "$NEED_IOS" = "1" ]; then
   d="$OUT_DIR/$(pin_get sdk_ios directory)"

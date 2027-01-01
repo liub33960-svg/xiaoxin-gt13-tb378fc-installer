@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Runs on a macOS runner (macos-26).  Extracts the pinned iPhoneOS / MacOSX SDKs from the
-# preinstalled Xcode and the headers-only KDK from secrets.KDK_URL, checks every pin, and leaves the
-# results in $OUT_DIR/<sdk dir>, $OUT_DIR/kdk so actions/cache/save can store them privately.
+# Runs on a macOS runner (macos-26) OR on an ubuntu-24.04 runner (archive-only mode, no Xcode):
+#   * macOS: extracts the pinned iPhoneOS / MacOSX SDKs from the preinstalled Xcode and the
+#     headers-only KDK from secrets.KDK_URL (or DEVKIT_ARCHIVE_URL), checks every pin, and leaves the
+#     results in $OUT_DIR/<sdk dir>, $OUT_DIR/kdk so actions/cache/save can store them privately.
+#   * Linux (DEVKIT_ARCHIVE_ONLY=1 is automatic off Darwin): downloads DEVKIT_ARCHIVE_URL (tar.zst
+#     or tar holding iPhoneOS*.sdk/, MacOSX*.sdk/, kdk/), unpacks it and checks every pin.  No Xcode,
+#     no KDK dmg/hdiutil and no macOS runner are required.
 # Nothing from Apple is ever uploaded as a workflow artifact or attached to a Release.
 #
 # PRIVATE_ASSET_TOKEN (optional, never logged): when KDK_URL / DEVKIT_ARCHIVE_URL point at a
@@ -23,6 +27,13 @@ NEED_MACOS="${NEED_MACOS:-false}"
 NEED_KDK="${NEED_KDK:-false}"
 KDK_URL="${KDK_URL:-}"
 DEVKIT_ARCHIVE_URL="${DEVKIT_ARCHIVE_URL:-}"
+# archive-only: never look at the local Xcode / KDK dmg; only unpack DEVKIT_ARCHIVE_URL.
+# Forced automatically on non-Darwin hosts (e.g. the ubuntu-24.04 CI runner).
+if [ "$(uname -s)" != "Darwin" ]; then
+  ARCHIVE_ONLY=1
+else
+  ARCHIVE_ONLY="${DEVKIT_ARCHIVE_ONLY:-0}"
+fi
 TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/zhiyu-devkit.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -36,7 +47,15 @@ data = tomllib.load(open(sys.argv[1], "rb"))
 print(data[sys.argv[2]][sys.argv[3]])
 PY
 }
-sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256_of() { # portable across macOS (shasum) and Linux runners (sha256sum)
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  fi
+}
 mkdir -p "$OUT_DIR"
 
 # --- optional private pre-packed archive (accelerator): expects iPhoneOS*.sdk/, MacOSX*.sdk/, kdk/ ---
@@ -98,15 +117,18 @@ ensure_sdk() { # ensure_sdk <platform_dir> <pin_section> <label> <need_flag>
   fi
   rm -rf "$dst"
   src=""
-  if src="$(fetch_sdk_from_runner "$platform" "$want")"; then
-    log "$label SDK found in local Xcode: $src"
-  elif [ -d "$TMP_DIR/archive/$want" ] || unpack_private_archive; then
+  if [ "$ARCHIVE_ONLY" != "1" ]; then
+    if src="$(fetch_sdk_from_runner "$platform" "$want")"; then
+      log "$label SDK found in local Xcode: $src"
+    fi
+  fi
+  if [ -z "$src" ] && { [ -d "$TMP_DIR/archive/$want" ] || unpack_private_archive; }; then
     if [ -d "$TMP_DIR/archive/$want" ]; then
       log "$label SDK taken from DEVKIT_ARCHIVE_URL"
       src="$TMP_DIR/archive/$want"
     fi
   fi
-  [ -n "$src" ] || fail "$label SDK $want not found. Install Xcode 26.x that ships it, or provide DEVKIT_ARCHIVE_URL. (APPLE_ID sign-in is intentionally not supported: 2FA is unreliable on CI.)"
+  [ -n "$src" ] || fail "$label SDK $want not found. On Linux set secrets.DEVKIT_ARCHIVE_URL (archive holding iPhoneOS*.sdk/, MacOSX*.sdk/, kdk/), or run the workflow with run_macos_jobs=true; on macOS also Xcode 26.x works. (APPLE_ID sign-in is intentionally not supported: 2FA is unreliable on CI.)"
   local got
   got="$(sha256_of "$src/SDKSettings.json")"
   [ "$got" = "$sha" ] || fail "$label SDK SDKSettings.json sha256 $got != pinned $sha (wrong Xcode/SDK version)"
@@ -126,7 +148,7 @@ ensure_kdk() {
     return 0
   fi
   rm -rf "$dst"
-  if [ -n "$KDK_URL" ]; then
+  if [ "$ARCHIVE_ONLY" != "1" ] && [ -n "$KDK_URL" ]; then
     dmg="$TMP_DIR/$(pin_get kdk filename)"
     log "downloading pinned KDK ($(basename "$dmg")) from secrets.KDK_URL"
     private_download "$KDK_URL" "$dmg" 10 \
@@ -139,7 +161,7 @@ ensure_kdk() {
       return 0
     fi
   fi
-  [ -n "$dmg" ] || fail "KDK missing: set secrets.KDK_URL (direct .dmg URL) or DEVKIT_ARCHIVE_URL"
+  [ -n "$dmg" ] || fail "KDK missing: set secrets.DEVKIT_ARCHIVE_URL (archive holding kdk/ headers; required on ubuntu), or on macOS set secrets.KDK_URL (direct .dmg URL), or run workflow_dispatch with run_macos_jobs=true"
   local got
   got="$(sha256_of "$dmg")"
   [ "$got" = "$want_sha" ] || fail "KDK dmg sha256 $got != pinned $want_sha"

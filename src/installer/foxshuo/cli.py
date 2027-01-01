@@ -475,6 +475,12 @@ def cmd_device_probe(args):
     return 0 if not result["problems"] else 1
 
 
+def cmd_gui(args):
+    """Local browser GUI (pure stdlib http.server, 127.0.0.1 + random port + session token)."""
+    from .gui import serve
+    return serve(demo_only=bool(args.demo), port=int(args.port or 0), open_browser=not args.no_browser)
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="foxshuo", description=f"foxshuoInstaller v2 core {__version__} (TB378FC)")
     p.add_argument("--board", help="path to a board TOML (default: bundled tb378fc.toml)")
@@ -639,6 +645,13 @@ def build_parser():
                    help="map vendor_a inside super read-only with losetup when it is a logical partition")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_device_probe)
+
+    s = sub.add_parser("gui", help="friendly local web installer panel in the browser (pure stdlib, 127.0.0.1 only)")
+    s.add_argument("--demo", action="store_true",
+                   help="use the built-in synthetic-disk demo only (never opens a real serial port)")
+    s.add_argument("--port", type=int, default=0, help="localhost port to listen on (0 = pick a free random port)")
+    s.add_argument("--no-browser", action="store_true", help="do not open the default browser automatically")
+    s.set_defaults(func=cmd_gui)
 
     return p
 

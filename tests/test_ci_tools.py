@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -342,14 +345,45 @@ class WorkflowYamlTests(unittest.TestCase):
             import yaml  # type: ignore
         except Exception:
             self.skipTest("PyYAML not installed")
-        for name, jobs in (("prebuilt.yml", {"devkit-check", "devkit-extract", "swift-apps", "host-tools",
+        for name, jobs in (("prebuilt.yml", {"devkit-check", "devkit-extract", "devkit-extract-linux",
+                                             "swift-apps", "host-tools", "host-tools-macos",
                                              "build-prebuilt", "build-installer", "stage-release", "release"}),
-                           ("installer.yml", {"unit-tests", "host-dry-run", "windows-entry-check"})):
+                           ("installer.yml", {"matrix-plan", "unit-tests", "host-dry-run",
+                                              "windows-entry-check"})):
             data = yaml.safe_load((V2 / ".github" / "workflows" / name).read_text())
             self.assertTrue(jobs.issubset(set(data["jobs"])), f"{name}: {sorted(data['jobs'])}")
         # the private devkit cache must never be uploaded as an artifact
         text = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text()
         self.assertNotIn("upload-artifact", text.split("devkit-extract:")[1].split("swift-apps:")[0])
+        # ubuntu-24.04 only by default: all macOS jobs are gated on the manual run_macos_jobs input
+        wf = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
+        for job, next_job in (("swift-apps", "host-tools"), ("devkit-extract", "devkit-extract-linux"),
+                              ("host-tools-macos", "build-prebuilt")):
+            block = wf.split(f"\n  {job}:\n")[1].split(f"\n  {next_job}:\n")[0]
+            self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true",
+                          block, job)
+        linux_extract = wf.split("\n  devkit-extract-linux:\n")[1].split("\n  swift-apps:\n")[0]
+        self.assertIn("runs-on: ubuntu-24.04", linux_extract)
+        self.assertIn("DEVKIT_ARCHIVE_URL: ${{ secrets.DEVKIT_ARCHIVE_URL }}", linux_extract)
+        self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", linux_extract)
+        self.assertNotIn("macos-", linux_extract)
+        host_linux = wf.split("\n  host-tools:\n")[1].split("\n  host-tools-macos:\n")[0]
+        self.assertIn("runs-on: ubuntu-24.04", host_linux)
+        self.assertIn("--platform linux-x86_64", host_linux)
+        self.assertIn("name: host-tools-linux-x86_64", host_linux)
+        build_pre = wf.split("\n  build-prebuilt:\n")[1].split("\n  build-installer:\n")[0]
+        self.assertIn("needs: [devkit-check, devkit-extract, devkit-extract-linux, swift-apps, host-tools, host-tools-macos]", build_pre)
+        self.assertIn("needs.host-tools.result == 'success'", build_pre)
+        self.assertIn("needs.host-tools-macos.result == 'success'", build_pre)
+        self.assertIn("MAC_BUNDLE_URL: ${{ secrets.MAC_BUNDLE_URL }}", build_pre)
+        self.assertIn("ci/build-mac-bundle.sh", build_pre)
+        self.assertIn("name: host-tools-linux-x86_64", build_pre)
+        # installer.yml: default ubuntu only, macOS only via workflow_dispatch switch
+        inst = (V2 / ".github" / "workflows" / "installer.yml").read_text(encoding="utf-8")
+        self.assertIn("os: ${{ fromJSON(needs.matrix-plan.outputs.os_json) }}", inst)
+        self.assertIn("run_macos_jobs", inst)
+        self.assertIn('os_json=["ubuntu-24.04"]', inst)
+        self.assertNotIn("os: [ubuntu-24.04, macos-15]", inst)
 
 
 def _stub_bin(root: Path) -> Path:
@@ -652,25 +686,268 @@ class HostToolsTests(unittest.TestCase):
     def test_scripts_syntax_and_workflow_wiring(self):
         bash = shutil.which("bash")
         if bash:
-            for script in ("build-host-tools.sh", "assemble-publish-repo.sh"):
+            for script in ("build-host-tools.sh", "build-mac-bundle.sh", "assemble-publish-repo.sh",
+                           "devkit/extract-devkit.sh", "devkit/verify-cache.sh"):
                 proc = subprocess.run([bash, "-n", str(CI / script)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
         text = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
         for needle in ("\n  host-tools:\n",
-                       "platform: linux-x86_64", "platform: darwin-arm64", "platform: darwin-x86_64",
+                       "\n  host-tools-macos:\n",
+                       "platform: darwin-arm64", "platform: darwin-x86_64",
+                       "bash ci/build-host-tools.sh --platform linux-x86_64",
                        "bash ci/build-host-tools.sh --platform",
                        "name: host-tools-${{ matrix.platform }}",
-                       "needs: [devkit-check, devkit-extract, swift-apps, host-tools]",
+                       "name: host-tools-linux-x86_64",
+                       "needs: [devkit-check, devkit-extract, devkit-extract-linux, swift-apps, host-tools, host-tools-macos]",
                        "needs.host-tools.result == 'success'",
-                       "pattern: host-tools-*",
+                       "pattern: host-tools-darwin-*",
                        "merge-multiple: true",
-                       "python3 ci/host_tools.py verify out/host-tools"):
+                       "python3 ci/host_tools.py verify-one out/host-tools/linux-x86_64",
+                       "python3 ci/host_tools.py verify-one \"out/host-tools/$p\"",
+                       "bash ci/devkit/extract-devkit.sh",
+                       "run_macos_jobs"):
             self.assertIn(needle, text, needle)
         prebuilt = (CI / "build-prebuilt.sh").read_text(encoding="utf-8")
         self.assertIn("out/host-tools", prebuilt)
         self.assertIn('$HOST_TOOLS_DIR/linux-x86_64', prebuilt)
         installer = (V2 / ".github" / "workflows" / "installer.yml").read_text(encoding="utf-8")
-        self.assertIn("ci/build-host-tools.sh ci/assemble-publish-repo.sh", installer)
+        self.assertIn("ci/build-host-tools.sh ci/build-mac-bundle.sh ci/assemble-publish-repo.sh", installer)
+
+
+class HostToolsPlatformSelectionTests(unittest.TestCase):
+    """ci/host_tools.py verify can be limited to a subset (build-prebuilt requires linux-x86_64)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_htsel_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = _fake_host_tools_repo(self.tmp / "repo")
+
+    def test_verify_subset_and_cli(self):
+        root = self.tmp / "host-tools"
+        _populate_platform(root / "linux-x86_64", "linux-x86_64")
+        ht.build_manifest(root / "linux-x86_64", "linux-x86_64", repo_root=self.repo)
+        report = ht.verify(root, ["linux-x86_64"])
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(list(report["platforms"]), ["linux-x86_64"])
+        # full verification (default) rightly reports the missing darwin dirs
+        self.assertFalse(ht.verify(root)["ok"])
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "verify", str(root),
+                               "--platforms", "linux-x86_64"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("HOST-TOOLS OK", proc.stdout)
+        with self.assertRaises(ht.HostToolsError):
+            ht.verify(root, ["bogus-platform"])
+        # once darwin dirs exist, the subset can include them too
+        for platform in ("darwin-arm64", "darwin-x86_64"):
+            _populate_platform(root / platform, platform)
+            ht.build_manifest(root / platform, platform, repo_root=self.repo)
+        self.assertTrue(ht.verify(root, ["linux-x86_64", "darwin-arm64", "darwin-x86_64"])["ok"])
+
+
+class DevkitArchiveModeTests(unittest.TestCase):
+    """ci/devkit/extract-devkit.sh on ubuntu without Xcode: restore SDK/KDK from DEVKIT_ARCHIVE_URL."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_devkitarc_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _make_fixture(self):
+        arch = self.tmp / "archive"
+        shas = {}
+        for sdk in ("iPhoneOS26.5.sdk", "MacOSX26.1.sdk"):
+            (arch / sdk / "System" / "Library" / "Frameworks").mkdir(parents=True)
+            (arch / sdk / "System" / "Library" / "Frameworks" / "placeholder.txt").write_text("framework\n")
+            payload = json.dumps({"sdk": sdk}).encode()
+            (arch / sdk / "SDKSettings.json").write_bytes(payload)
+            shas[sdk] = hashlib.sha256(payload).hexdigest()
+        for mod in ("CoreEntitlements", "TrustCache", "CodeSignature", "TrustedExecutionMonitor"):
+            (arch / "kdk" / mod).mkdir(parents=True)
+            (arch / "kdk" / mod / f"{mod}.h").write_text(f"/* {mod} header */\n", encoding="utf-8")
+        pin = self.tmp / "devkit.lock.toml"
+        pin.write_text(
+            "[image]\nbuild_container = \"test\"\n\n"
+            '[sdk_ios]\ndirectory = "iPhoneOS26.5.sdk"\n'
+            f'settings_sha256 = "{shas["iPhoneOS26.5.sdk"]}"\ncache_key = "k-ios"\n\n'
+            '[sdk_macos]\ndirectory = "MacOSX26.1.sdk"\n'
+            f'settings_sha256 = "{shas["MacOSX26.1.sdk"]}"\ncache_key = "k-mac"\n\n'
+            '[kdk]\nfilename = "test.dmg"\nsha256 = "' + "0" * 64 + '"\ncache_key = "k-kdk"\n',
+            encoding="utf-8")
+        tar_path = self.tmp / "devkit.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for p in sorted(arch.rglob("*")):
+                if p.is_file():
+                    tf.add(p, arcname=p.relative_to(arch).as_posix())
+        zstd = shutil.which("zstd")
+        if zstd:
+            zst = self.tmp / "devkit.tar.zst"
+            subprocess.run([zstd, "-q", "-f", "-o", str(zst), str(tar_path)], check=True)
+            return pin, zst
+        gz = self.tmp / "devkit.tar.gz"
+        with tarfile.open(gz, "w:gz") as tf:
+            for p in sorted(arch.rglob("*")):
+                if p.is_file():
+                    tf.add(p, arcname=p.relative_to(arch).as_posix())
+        return pin, gz
+
+    def test_requires_zstd_or_gzip_and_runs_archive_only(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash not available")
+        pin, archive = self._make_fixture()
+        out = self.tmp / "inputs"
+        env = dict(os.environ, PIN_FILE=str(pin), OUT_DIR=str(out), NEED_IOS="true", NEED_MACOS="true",
+                   NEED_KDK="true", DEVKIT_ARCHIVE_ONLY="1", DEVKIT_ARCHIVE_URL=archive.as_uri(),
+                   PRIVATE_ASSET_TOKEN="tok-should-not-leak", RUNNER_TEMP=str(self.tmp))
+        proc = subprocess.run(["bash", str(CI / "devkit" / "extract-devkit.sh")],
+                              capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("iPhoneOS SDK OK", proc.stdout)
+        self.assertIn("MacOSX SDK OK", proc.stdout)
+        self.assertIn("KDK headers OK", proc.stdout)
+        self.assertIn("devkit extraction complete", proc.stdout)
+        self.assertTrue((out / "iPhoneOS26.5.sdk" / "SDKSettings.json").is_file())
+        self.assertTrue((out / "MacOSX26.1.sdk" / "SDKSettings.json").is_file())
+        self.assertTrue((out / "kdk" / "CoreEntitlements" / "CoreEntitlements.h").is_file())
+        self.assertTrue((out / "kdk" / "TrustedExecutionMonitor" / "TrustedExecutionMonitor.h").is_file())
+        self.assertNotIn(env["PRIVATE_ASSET_TOKEN"], proc.stdout + proc.stderr)
+
+    def test_archive_only_without_url_fails_with_actionable_message(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash not available")
+        pin, _archive = self._make_fixture()
+        out = self.tmp / "inputs-missing"
+        env = dict(os.environ, PIN_FILE=str(pin), OUT_DIR=str(out), NEED_IOS="true", NEED_MACOS="false",
+                   NEED_KDK="false", DEVKIT_ARCHIVE_ONLY="1", DEVKIT_ARCHIVE_URL="",
+                   RUNNER_TEMP=str(self.tmp))
+        proc = subprocess.run(["bash", str(CI / "devkit" / "extract-devkit.sh")],
+                              capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("DEVKIT_ARCHIVE_URL", proc.stdout + proc.stderr)
+        self.assertIn("run_macos_jobs=true", proc.stdout + proc.stderr)
+
+    def test_script_auto_archive_only_off_darwin_and_portable_sha(self):
+        text = (CI / "devkit" / "extract-devkit.sh").read_text(encoding="utf-8")
+        self.assertIn('if [ "$(uname -s)" != "Darwin" ]; then', text)
+        self.assertIn("sha256sum", text)
+        self.assertIn('if [ "$ARCHIVE_ONLY" != "1" ] && [ -n "$KDK_URL" ]; then', text)
+        verify = (CI / "devkit" / "verify-cache.sh").read_text(encoding="utf-8")
+        self.assertIn("sha256sum", verify)
+
+
+class MacBundleScriptTests(unittest.TestCase):
+    """ci/build-mac-bundle.sh: stage swift-apps + darwin host-tools, checksum and pack."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_macbundle_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run(self, *args, env_extra=None):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        env = dict(os.environ, **(env_extra or {}))
+        return subprocess.run(["bash", str(CI / "build-mac-bundle.sh"), *map(str, args)],
+                              capture_output=True, text=True, env=env, timeout=120)
+
+    def test_syntax_and_help(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        proc = subprocess.run(["bash", "-n", str(CI / "build-mac-bundle.sh")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self._run("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--skip-swift-build", proc.stdout)
+        self.assertIn("--skip-host-tools-build", proc.stdout)
+        self.assertIn("MAC_BUNDLE_URL", proc.stdout)
+
+    def _make_artifacts(self):
+        swift = self.tmp / "artifacts" / "swift-apps"
+        (swift / "foxshuoControl" / "foxshuoControl.app").mkdir(parents=True)
+        (swift / "foxshuoControl" / "foxshuoControl.app" / "Info.plist").write_text("<plist/>\n", encoding="utf-8")
+        (swift / "foxshuoControl" / "org.foxshuo.control.plist").write_text("<plist/>\n", encoding="utf-8")
+        (swift / "foxshuoCamera" / "foxshuoCamera.app").mkdir(parents=True)
+        (swift / "foxshuoCamera" / "foxshuoCamera.app" / "Info.plist").write_text("<plist/>\n", encoding="utf-8")
+        (swift / "ErhaiTouchKeyboard" / "ErhaiTouchKeyboard.app").mkdir(parents=True)
+        (swift / "ErhaiTouchKeyboard" / "ErhaiTouchKeyboard.app" / "Info.plist").write_text("<plist/>\n", encoding="utf-8")
+        (swift / "foxshuoControl" / ".DS_Store").write_text("junk", encoding="utf-8")
+        repo = _fake_host_tools_repo(self.tmp / "pinrepo")
+        host = self.tmp / "artifacts" / "host-tools"
+        for platform in ("darwin-arm64", "darwin-x86_64"):
+            _populate_platform(host / platform, platform)
+            ht.build_manifest(host / platform, platform, repo_root=repo)
+        return swift, host
+
+    @unittest.skipUnless(sys.platform == "darwin", "build-mac-bundle.sh is macOS-only")
+    def test_packs_bundle_with_checksums(self):
+        zstd = shutil.which("zstd")
+        if not zstd:
+            self.skipTest("zstd not installed")
+        swift, host = self._make_artifacts()
+        out = self.tmp / "bundle-out"
+        env = {"SWIFT_APPS_OUT": str(swift), "HOST_TOOLS_DIR": str(host)}
+        proc = self._run("--skip-swift-build", "--skip-host-tools-build",
+                         "--out", out, "--work", self.tmp / "bundle-work", env_extra=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        archive = out / "foxshuo-mac-bundle.tar.zst"
+        sha_file = out / "foxshuo-mac-bundle.tar.zst.sha256"
+        self.assertTrue(archive.is_file())
+        self.assertTrue(sha_file.is_file())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(sha_file.read_text(encoding="utf-8").strip(), f"{digest}  foxshuo-mac-bundle.tar.zst")
+        self.assertIn(digest, proc.stdout)
+        # inspect the archive without external tar quirks
+        raw = subprocess.run([zstd, "-dc", str(archive)], capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+            names = tf.getnames()
+            self.assertIn("./swift-apps/foxshuoControl/foxshuoControl.app/Info.plist", names)
+            self.assertIn("./host-tools/darwin-arm64/manifest.json", names)
+            self.assertIn("./host-tools/darwin-x86_64/manifest.json", names)
+            self.assertIn("./BUNDLE.json", names)
+            self.assertIn("./SHA256SUMS", names)
+            self.assertFalse(any("linux-x86_64" in n for n in names), "linux host tools must not be bundled")
+            self.assertFalse(any(".DS_Store" in n for n in names), ".DS_Store must be stripped")
+            try:
+                tf.extractall(self.tmp / "extracted", filter="data")
+            except TypeError:  # Python < 3.12
+                tf.extractall(self.tmp / "extracted")
+        root = self.tmp / "extracted"
+        meta = json.loads((root / "BUNDLE.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["schema"], 1)
+        self.assertEqual(sorted(meta["platforms"]), ["darwin-arm64", "darwin-x86_64"])
+        # every file listed in SHA256SUMS must match
+        listed = {}
+        for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            digest_line, rel = line.split("  ", 1)
+            listed[rel] = digest_line
+        self.assertIn("host-tools/darwin-arm64/lzfse", listed)
+        self.assertIn("swift-apps/ErhaiTouchKeyboard/ErhaiTouchKeyboard.app/Info.plist", listed)
+        for rel, want in listed.items():
+            self.assertEqual(hashlib.sha256((root / rel).read_bytes()).hexdigest(), want, rel)
+        # extracted darwin host tools pass the same verifier CI runs
+        verify = subprocess.run([sys.executable, str(CI / "host_tools.py"), "verify", str(root / "host-tools"),
+                                 "--platforms", "darwin-arm64", "darwin-x86_64"], capture_output=True, text=True)
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "build-mac-bundle.sh is macOS-only")
+    def test_refuses_empty_swift_apps_or_broken_host_tools(self):
+        zstd = shutil.which("zstd")
+        if not zstd:
+            self.skipTest("zstd not installed")
+        swift, host = self._make_artifacts()
+        empty = self.tmp / "empty-swift"
+        empty.mkdir()
+        env = {"SWIFT_APPS_OUT": str(empty), "HOST_TOOLS_DIR": str(host)}
+        proc = self._run("--skip-swift-build", "--skip-host-tools-build",
+                         "--out", self.tmp / "o1", "--work", self.tmp / "w1", env_extra=env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("empty", (proc.stdout + proc.stderr).lower())
+        # corrupted host tool rejected by verify-one
+        (host / "darwin-x86_64" / "lz4").write_bytes(_fake_macho(0x01000007) + b"tampered")
+        env = {"SWIFT_APPS_OUT": str(swift), "HOST_TOOLS_DIR": str(host)}
+        proc = self._run("--skip-swift-build", "--skip-host-tools-build",
+                         "--out", self.tmp / "o2", "--work", self.tmp / "w2", env_extra=env)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL", proc.stdout + proc.stderr)
 
 
 def _write(path: Path, text: str = "x\n", mode: int = 0o644) -> None:

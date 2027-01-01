@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>小新 GT13 双系统安装器</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar card">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
+            <rect x="4" y="3" width="24" height="26" rx="6" stroke="currentColor" stroke-width="2.2"/>
+            <path d="M10 22V10l6 7 6-7v12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>小新 GT13 双系统安装器 <span class="ver" id="ver">v2.1</span></h1>
+          <p>一步一步，把 macOS 装进你的平板</p>
+        </div>
+      </div>
+      <div class="statuses">
+        <span class="badge" id="device-badge"><i></i><span id="device-badge-text">未连接</span></span>
+        <span class="badge" id="env-badge"><i></i><span id="env-badge-text">检查中…</span></span>
+        <button class="btn ghost small" id="refresh-btn" type="button">刷新检测</button>
+      </div>
+    </header>
+
+    <section class="env-panel card" id="env-panel" hidden>
+      <div class="env-head">
+        <h3>环境检查</h3>
+        <span class="subtle" id="env-summary"></span>
+      </div>
+      <ul class="env-list" id="env-list"></ul>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>选择安装方式</h2>
+        <p>不确定选哪个？第一次安装，选「全新双系统」就对了。</p>
+      </div>
+      <div class="modes" id="modes" role="radiogroup" aria-label="安装方式">
+        <button class="mode-card selected" type="button" data-mode="A" role="radio" aria-checked="true">
+          <span class="mode-check" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none"><path d="M4 10.5l4 4 8-9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <div class="mode-icon icon-a" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none"><rect x="3" y="4" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M8 10.5l2.5 2.5L16 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="mode-body">
+            <span class="mode-kicker">模式 A</span>
+            <h3>全新双系统</h3>
+            <p class="mode-tagline">保留安卓，新建 macOS</p>
+            <p class="mode-desc">无损缩小安卓数据空间，保留安卓系统，新建 macOS 空间。推荐给首次安装。</p>
+            <div class="mode-tags">
+              <span class="tag good">首次安装推荐</span>
+              <span class="tag neutral">会调整分区</span>
+            </div>
+          </div>
+        </button>
+
+        <button class="mode-card" type="button" data-mode="B" role="radio" aria-checked="false">
+          <span class="mode-check" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none"><path d="M4 10.5l4 4 8-9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <div class="mode-icon icon-b" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none"><path d="M12 4v10M8.5 10.5L12 14l3.5-3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 16.5v1.5A2 2 0 006 20h12a2 2 0 002-2v-1.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </div>
+          <div class="mode-body">
+            <span class="mode-kicker">模式 B</span>
+            <h3>升级 macOS</h3>
+            <p class="mode-tagline">只更新系统盘与引导</p>
+            <p class="mode-desc">不动分区表与安卓数据，只重新写入 macOS 系统盘和引导。</p>
+            <div class="mode-tags">
+              <span class="tag neutral">已有双系统时使用</span>
+              <span class="tag good">不改分区表</span>
+            </div>
+          </div>
+        </button>
+
+        <button class="mode-card" type="button" data-mode="C" role="radio" aria-checked="false">
+          <span class="mode-check" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none"><path d="M4 10.5l4 4 8-9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <div class="mode-icon icon-c" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6L13 3z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="mode-body">
+            <span class="mode-kicker">模式 C</span>
+            <h3>仅更新引导</h3>
+            <p class="mode-tagline">几秒完成，最轻量</p>
+            <p class="mode-desc">不动系统盘与数据，只更新引导和驱动参数。</p>
+            <div class="mode-tags">
+              <span class="tag good">最安全</span>
+              <span class="tag neutral">不触碰系统盘</span>
+            </div>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <section class="card safety">
+      <div class="card-head">
+        <h2>安全设置</h2>
+        <span class="subtle">默认已选最稳妥的方式</span>
+      </div>
+      <div class="switch-row">
+        <div class="switch-text">
+          <strong>先做只读体检（不写入任何数据）</strong>
+          <span>先读取分区表和设备信息，给你看方案，确认后才开始写入。</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="opt-readonly" checked>
+          <span class="track"><span class="knob"></span></span>
+        </label>
+      </div>
+      <div class="switch-row">
+        <div class="switch-text">
+          <strong>先免刷验证，确认能进系统后再固化引导</strong>
+          <span>先把引导写到安全位置并测试，确认平板能进入系统后，才真正写入引导。</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="opt-verify" checked>
+          <span class="track"><span class="knob"></span></span>
+        </label>
+      </div>
+
+      <details class="advanced" id="advanced">
+        <summary>高级选项<span class="chev" aria-hidden="true">›</span></summary>
+        <div class="adv-grid">
+          <label class="field">
+            <span>串口（不填则自动查找平板）</span>
+            <select id="opt-port-select"><option value="">自动检测</option></select>
+            <input type="text" id="opt-port" placeholder="例如 /dev/cu.usbmodem1101 或 COM3" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>引导镜像（--boot-image）</span>
+            <input type="text" id="opt-boot-image" placeholder="选择一个 96 MiB 的 .img 文件路径" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>macOS 目标容量（GiB，仅模式 A 生效）</span>
+            <input type="number" id="opt-gib" value="128" min="64" max="1024" step="1" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>备份保存目录（留空使用默认目录）</span>
+            <input type="text" id="opt-workdir" placeholder="例如 ./foxshuo-backup" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <p class="adv-note">高级选项只提供安全范围内的设置。界面不提供跳过备份、切换启动槽或写入备用槽之类的选项。</p>
+      </details>
+    </section>
+
+    <section class="card run" id="run-card">
+      <div class="run-head">
+        <div>
+          <h2 id="run-title">准备就绪</h2>
+          <p id="run-message">选好安装方式后，点击下面的按钮开始。</p>
+          <p class="run-detail" id="run-detail" hidden></p>
+        </div>
+        <div class="progress-num" id="progress-num">0%</div>
+      </div>
+      <div class="progressbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressbar">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+      <ol class="timeline" id="timeline">
+        <li data-step="1"><span class="dot">1</span><span class="tl-label">连接检测</span></li>
+        <li data-step="2"><span class="dot">2</span><span class="tl-label">完整备份</span></li>
+        <li data-step="3"><span class="dot">3</span><span class="tl-label" id="step3-label">分区 / 系统准备</span></li>
+        <li data-step="4"><span class="dot">4</span><span class="tl-label">写入与校验</span></li>
+        <li data-step="5"><span class="dot">5</span><span class="tl-label">完成</span></li>
+      </ol>
+      <div class="run-actions">
+        <button class="btn primary big" id="start-btn" type="button">开始只读体检</button>
+        <button class="btn soft" id="demo-btn" type="button">观看 A→B→C 演示（合成盘，不连真机）</button>
+        <button class="btn danger-ghost" id="cancel-btn" type="button" hidden>停止</button>
+      </div>
+      <div class="result-card" id="result-card" hidden>
+        <div class="result-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none"><path d="M5 12.5l4.5 4.5L19 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div>
+          <strong id="result-title">全部完成</strong>
+          <ul id="result-list"></ul>
+        </div>
+      </div>
+      <div class="error-box" id="error-box" hidden role="alert">
+        <div class="error-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M12 8v5M12 16.5v.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/></svg>
+        </div>
+        <div>
+          <strong id="error-title">出了点问题</strong>
+          <p id="error-message"></p>
+          <p class="error-hint" id="error-hint"></p>
+        </div>
+      </div>
+      <details class="logs" id="logs">
+        <summary>查看详细日志</summary>
+        <pre id="log-pre">还没有日志。</pre>
+      </details>
+    </section>
+
+    <footer class="foot">
+      <span>只在电脑本机运行（127.0.0.1），不会联网，也不会收集任何信息。</span>
+      <span>不会修改备用引导槽，也不会跳过备份。</span>
+    </footer>
+  </div>
+
+  <div class="modal-backdrop" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal card">
+      <div class="modal-icon" id="modal-icon" aria-hidden="true">!</div>
+      <h3 id="modal-title">确认</h3>
+      <p id="modal-body"></p>
+      <ul class="modal-list" id="modal-list" hidden></ul>
+      <label class="ack-row" id="modal-ack-row" hidden>
+        <input type="checkbox" id="modal-ack">
+        <span>我已了解：写入会改动平板的分区或引导，过程中请保持数据线和电源连接。</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn ghost" id="modal-cancel" type="button">取消</button>
+        <button class="btn primary" id="modal-confirm" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

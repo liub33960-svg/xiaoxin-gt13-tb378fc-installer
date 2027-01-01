@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # foxshuoInstaller v2 — prebuilt pipeline for Lenovo TB378FC (zhiyu).
 #
+# Default path is 100% ubuntu-24.04 (free hosted macOS runners can stay queued for 15+ minutes and
+# get auto-cancelled).  macOS jobs only run on a manual workflow_dispatch with run_macos_jobs=true:
+#
 #   devkit-check (ubuntu)      lookup-only probe of the three private devkit caches
 #        │ missing any (or cache evicted after 7 days, or manual dispatch force_devkit)
+#        ├─ default: devkit-extract-linux (ubuntu-24.04)  unpack secrets.DEVKIT_ARCHIVE_URL
+#        │           (iPhoneOS*.sdk/, MacOSX*.sdk/, kdk/ headers) -> pin check -> cache/save
+#        └─ optional: devkit-extract (macos-15, run_macos_jobs=true) Xcode SDKs + KDK -> cache/save
 #        ▼
-#   devkit-extract (macos-15)  pinned iPhoneOS/MacOSX SDKs from the runner's Xcode + headers-only KDK
-#        │                     from secrets.KDK_URL (plain URL, or private Release asset via
-#        │                     secrets.PRIVATE_ASSET_TOKEN + gh) -> actions/cache/save (private)
+#   host-tools (ubuntu-24.04)  REQUIRED: linux-x86_64 mkapfs/apfsck/lzfse/lz4 -> artifact
+#   host-tools-macos (macos-15) OPTIONAL (run_macos_jobs=true): darwin-arm64 + darwin-x86_64
+#   swift-apps (macos-15)       OPTIONAL (run_macos_jobs=true): foxshuoControl/Camera/osk
+#        │  when the macOS jobs are skipped, build-prebuilt pulls the private "mac bundle"
+#        │  (built locally by ci/build-mac-bundle.sh, hosted on a private Release at
+#        │  secrets.MAC_BUNDLE_URL, fetched with secrets.PRIVATE_ASSET_TOKEN)
 #        ▼
-#   swift-apps (macos-15)      build our own Swift apps (foxshuoControl/Camera/osk)
-#   host-tools (matrix)        linux-x86_64 (ubuntu): mkapfs/apfsck/lzfse/lz4
-#                              darwin-arm64+x86_64 (macos-15): lzfse/lz4 -> out/host-tools/<platform>/
-#   build-prebuilt (ubuntu)    restore caches + host-tools -> cross-compile kernel, KEXT objects, userland, boot
+#   build-prebuilt (ubuntu)    restore caches + linux host-tools (+ mac bundle or mac artifacts)
+#        │                     -> cross-compile kernel, KEXT objects, userland, boot
 #        │                     -> zhiyu-prebuilt-{kernel,kexts,userland,boot}.tar.zst + manifest + SUMS
 #        │                     -> compliance gate (no Apple files, no stock firmware, no private paths)
 #        ▼
@@ -33,6 +40,10 @@ on:
     inputs:
       force_devkit:
         description: "Re-extract SDK/KDK caches even if the cache lookup hits"
+        type: boolean
+        default: false
+      run_macos_jobs:
+        description: "Run the optional macOS jobs (Xcode devkit extract, Swift apps, darwin host tools). Leave off unless needed."
         type: boolean
         default: false
 
@@ -109,9 +120,9 @@ jobs:
           fi
 
   devkit-extract:
-    name: Extract SDK/KDK into private cache (macos-15)
+    name: Extract SDK/KDK from Xcode into private cache (macos-15, optional)
     needs: devkit-check
-    if: needs.devkit-check.outputs.need_any == 'true'
+    if: needs.devkit-check.outputs.need_any == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -147,8 +158,49 @@ jobs:
         if: always()
         run: rm -rf inputs
 
+  devkit-extract-linux:
+    name: Restore SDK/KDK from private archive (ubuntu-24.04, default)
+    needs: devkit-check
+    if: needs.devkit-check.outputs.need_any == 'true' && (github.event_name != 'workflow_dispatch' || inputs.run_macos_jobs != true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
+      - name: Unpack secret DEVKIT_ARCHIVE_URL into pinned SDK/KDK inputs (no Xcode required)
+        env:
+          NEED_IOS: ${{ needs.devkit-check.outputs.need_ios }}
+          NEED_MACOS: ${{ needs.devkit-check.outputs.need_macos }}
+          NEED_KDK: ${{ needs.devkit-check.outputs.need_kdk }}
+          DEVKIT_ARCHIVE_URL: ${{ secrets.DEVKIT_ARCHIVE_URL }}
+          PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
+        run: bash ci/devkit/extract-devkit.sh
+      - name: Save iPhoneOS SDK cache (private)
+        if: needs.devkit-check.outputs.need_ios == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.ios_dir }}
+          key: ${{ needs.devkit-check.outputs.ios_key }}
+      - name: Save MacOSX SDK cache (private)
+        if: needs.devkit-check.outputs.need_macos == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.macos_dir }}
+          key: ${{ needs.devkit-check.outputs.macos_key }}
+      - name: Save KDK header cache (private)
+        if: needs.devkit-check.outputs.need_kdk == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/kdk
+          key: ${{ needs.devkit-check.outputs.kdk_key }}
+      - name: Clean temporary Apple files from the runner
+        if: always()
+        run: rm -rf inputs
+
   swift-apps:
-    name: Build Swift apps (macos-15)
+    name: Build Swift apps (macos-15, optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -164,13 +216,33 @@ jobs:
           retention-days: 7
 
   host-tools:
-    name: Build host tools (${{ matrix.platform }})
+    name: Build Linux host tools (linux-x86_64, required)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential git patch >/dev/null
+      - name: Build linux-x86_64 host tools
+        run: bash ci/build-host-tools.sh --platform linux-x86_64
+      - name: Self-check host tools manifest
+        run: python3 ci/host_tools.py verify-one out/host-tools/linux-x86_64
+      - name: Upload Linux host tools artifact (public open-source binaries)
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-tools-linux-x86_64
+          # upload the parent so the artifact keeps the linux-x86_64/ directory prefix
+          path: out/host-tools
+          if-no-files-found: error
+          retention-days: 7
+
+  host-tools-macos:
+    name: Build macOS host tools (${{ matrix.platform }}, optional)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
           - os: macos-15
             platform: darwin-arm64
           - os: macos-15
@@ -179,30 +251,28 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential git patch >/dev/null
       - name: Build ${{ matrix.platform }} host tools
         run: bash ci/build-host-tools.sh --platform "${{ matrix.platform }}"
       - name: Self-check host tools manifest
         run: python3 ci/host_tools.py verify-one "out/host-tools/${{ matrix.platform }}"
-      - name: Upload host tools artifact (public open-source binaries)
+      - name: Upload ${{ matrix.platform }} host tools artifact (public open-source binaries)
         uses: actions/upload-artifact@v4
         with:
           name: host-tools-${{ matrix.platform }}
-          # upload the parent so the artifact keeps the <platform>/ directory prefix
           path: out/host-tools
           if-no-files-found: error
           retention-days: 7
 
   build-prebuilt:
     name: Cross-compile + package prebuilt tarballs (ubuntu-24.04)
-    needs: [devkit-check, devkit-extract, swift-apps, host-tools]
+    needs: [devkit-check, devkit-extract, devkit-extract-linux, swift-apps, host-tools, host-tools-macos]
     if: |
       always() && !cancelled() &&
-      needs.swift-apps.result == 'success' &&
       needs.host-tools.result == 'success' &&
-      (needs.devkit-extract.result == 'success' || needs.devkit-extract.result == 'skipped')
+      (needs.devkit-extract.result == 'success' || needs.devkit-extract.result == 'skipped') &&
+      (needs.devkit-extract-linux.result == 'success' || needs.devkit-extract-linux.result == 'skipped') &&
+      (needs.devkit-check.outputs.need_any != 'true' ||
+       needs.devkit-extract.result == 'success' || needs.devkit-extract-linux.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -227,18 +297,70 @@ jobs:
           fail-on-cache-miss: true
       - name: Install packaging tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
-      - uses: actions/download-artifact@v4
+      - name: Download Linux host tools (required)
+        uses: actions/download-artifact@v4
+        with:
+          name: host-tools-linux-x86_64
+          path: out/host-tools
+      - name: Download Swift apps from the optional macOS job
+        if: needs.swift-apps.result == 'success'
+        uses: actions/download-artifact@v4
         with:
           name: swift-apps
           path: out/swift-apps
-      - name: Download host tools (linux-x86_64 + darwin-arm64 + darwin-x86_64)
+      - name: Download macOS host tools from the optional macOS job
+        if: needs.host-tools-macos.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          pattern: host-tools-*
+          pattern: host-tools-darwin-*
           path: out/host-tools
           merge-multiple: true
-      - name: Verify host tools manifests (files, sha256, ELF/Mach-O arch)
-        run: python3 ci/host_tools.py verify out/host-tools
+      - name: Restore private Mac bundle when macOS jobs were skipped
+        if: needs.swift-apps.result != 'success' || needs.host-tools-macos.result != 'success'
+        env:
+          MAC_BUNDLE_URL: ${{ secrets.MAC_BUNDLE_URL }}
+          PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MAC_BUNDLE_URL:-}" ]; then
+            echo "ERROR: macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set." >&2
+            echo "On a Mac run 'bash ci/build-mac-bundle.sh', upload out/mac-bundle/foxshuo-mac-bundle.tar.zst to a private GitHub Release and set secrets.MAC_BUNDLE_URL (plus secrets.PRIVATE_ASSET_TOKEN for private assets), or re-run workflow_dispatch with run_macos_jobs=true." >&2
+            exit 1
+          fi
+          . ci/private_download.sh
+          rm -rf out/mac-bundle && mkdir -p out/mac-bundle/extracted
+          private_download "$MAC_BUNDLE_URL" out/mac-bundle/bundle.tar.zst 10
+          zstd -dc out/mac-bundle/bundle.tar.zst | tar -C out/mac-bundle/extracted -xf -
+          ROOT=out/mac-bundle/extracted
+          ( cd "$ROOT" && sha256sum -c SHA256SUMS >/dev/null ) || { echo "ERROR: mac bundle SHA256SUMS verification failed" >&2; exit 1; }
+          if [ ! -d out/swift-apps ] || [ -z "$(find out/swift-apps -type f -print -quit 2>/dev/null)" ]; then
+            [ -d "$ROOT/swift-apps" ] || { echo "ERROR: mac bundle has no swift-apps/ directory" >&2; exit 1; }
+            rm -rf out/swift-apps && cp -R "$ROOT/swift-apps" out/swift-apps
+          fi
+          for p in darwin-arm64 darwin-x86_64; do
+            if [ ! -f "out/host-tools/$p/manifest.json" ]; then
+              [ -f "$ROOT/host-tools/$p/manifest.json" ] || { echo "ERROR: mac bundle is missing host-tools/$p" >&2; exit 1; }
+              mkdir -p "out/host-tools/$p"
+              cp -R "$ROOT/host-tools/$p/." "out/host-tools/$p/"
+            fi
+          done
+          rm -rf out/mac-bundle
+      - name: Verify host tools (linux-x86_64 required; darwin verified when present)
+        run: |
+          python3 ci/host_tools.py verify-one out/host-tools/linux-x86_64
+          for p in darwin-arm64 darwin-x86_64; do
+            if [ -d "out/host-tools/$p" ]; then
+              python3 ci/host_tools.py verify-one "out/host-tools/$p"
+            else
+              echo "note: host-tools/$p absent (optional for the Linux build)"
+            fi
+          done
+      - name: Check Swift app payload is present
+        run: |
+          [ -d out/swift-apps ] && [ -n "$(find out/swift-apps -type f -print -quit)" ] || {
+            echo "ERROR: swift app payload missing (set secrets.MAC_BUNDLE_URL or run workflow_dispatch with run_macos_jobs=true)" >&2
+            exit 1
+          }
       - name: Build kernel / KEXT objects / userland / boot artifacts
         env:
           VERSION: ${{ github.ref_name }}

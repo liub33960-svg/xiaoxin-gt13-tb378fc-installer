@@ -13,7 +13,7 @@ get LOCK SECTION KEY             print a pinned value (git / commit / tag / sche
 patches LOCK SECTION             print the pinned patch paths, one per line
 identity LOCK SECTION REPO_ROOT  sha256 identity over the pinned commit + patch file contents
 manifest STAGE --platform P      validate STAGE, write STAGE/manifest.json
-verify ROOT                      verify ROOT/<platform>/{manifest.json,files} for all platforms
+verify ROOT [--platforms P ...]  verify ROOT/<platform>/{manifest.json,files} (default: all platforms)
 """
 from __future__ import annotations
 
@@ -206,16 +206,25 @@ def verify_platform(pdir: Path, platform: str) -> tuple[dict | None, list[str]]:
     return summary, problems
 
 
-def verify(root: Path) -> dict:
+def verify(root: Path, platforms=None) -> dict:
+    """Verify the named platform dirs (default: all three).
+
+    `build-prebuilt` only hard-depends on linux-x86_64; the darwin directories come either from the
+    optional macOS job or from the private mac bundle, so CI can verify them selectively.
+    """
     root = Path(root)
+    wanted = tuple(platforms) if platforms else PLATFORMS
+    unknown = [p for p in wanted if p not in REQUIRED]
+    if unknown:
+        raise HostToolsError(f"unknown platform(s) {', '.join(unknown)}; expected one of {', '.join(PLATFORMS)}")
     problems: list[str] = []
-    platforms: dict[str, dict] = {}
-    for platform in PLATFORMS:
+    summary_by_platform: dict[str, dict] = {}
+    for platform in wanted:
         summary, found = verify_platform(root / platform, platform)
         problems.extend(found)
         if summary is not None:
-            platforms[platform] = summary
-    return {"ok": not problems, "problems": problems, "platforms": platforms}
+            summary_by_platform[platform] = summary
+    return {"ok": not problems, "problems": problems, "platforms": summary_by_platform}
 
 
 def main(argv=None) -> int:
@@ -238,6 +247,8 @@ def main(argv=None) -> int:
     p.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     p = sub.add_parser("verify")
     p.add_argument("root", type=Path)
+    p.add_argument("--platforms", nargs="+", default=None,
+                   help="only verify these platform dirs (default: linux-x86_64 darwin-arm64 darwin-x86_64)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("verify-one")
     p.add_argument("pdir", type=Path, help="a single out/host-tools/<platform> directory")
@@ -269,7 +280,7 @@ def main(argv=None) -> int:
             for problem in problems:
                 print("  problem:", problem)
             return 0 if not problems else 1
-        report = verify(args.root)
+        report = verify(args.root, args.platforms)
         if args.json:
             print(json.dumps(report, indent=2, sort_keys=True))
         else:

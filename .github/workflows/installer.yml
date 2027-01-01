@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Host-side test matrix for the three-platform entries (never touches Apple SDKs, never flashes).
+#
+# Default: EVERYTHING runs on ubuntu-24.04 (free hosted macOS runners can sit queued for 15+ min
+# and get auto-cancelled). The macOS matrix entry is opt-in only through a manual
+# workflow_dispatch run with `run_macos_jobs = true`.
 name: installer
 
 on:
@@ -7,6 +11,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos_jobs:
+        description: "Also run the macOS test jobs (off by default: free macOS runners may queue for a long time)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,12 +28,33 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  matrix-plan:
+    name: Plan test runners
+    runs-on: ubuntu-24.04
+    outputs:
+      os_json: ${{ steps.plan.outputs.os_json }}
+    steps:
+      - name: Choose runner list
+        id: plan
+        env:
+          RUN_MACOS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_jobs == true }}
+        run: |
+          set -euo pipefail
+          if [ "${RUN_MACOS:-false}" = "true" ]; then
+            echo 'os_json=["ubuntu-24.04","macos-15"]' >> "$GITHUB_OUTPUT"
+            echo "matrix: ubuntu-24.04 + macos-15 (manual opt-in)"
+          else
+            echo 'os_json=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT"
+            echo "matrix: ubuntu-24.04 only (macOS jobs are opt-in via workflow_dispatch run_macos_jobs=true)"
+          fi
+
   unit-tests:
     name: Unit tests (${{ matrix.os }})
+    needs: matrix-plan
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.matrix-plan.outputs.os_json) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -42,11 +72,11 @@ jobs:
 
   host-dry-run:
     name: install.sh dry-run A/B/C (${{ matrix.os }})
-    needs: unit-tests
+    needs: [matrix-plan, unit-tests]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.matrix-plan.outputs.os_json) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -57,7 +87,7 @@ jobs:
           bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/devkit/extract-devkit.sh ci/devkit/verify-cache.sh
           bash -n ci/stage-release.sh ci/fetch-python-embed.sh
           bash -n ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh ci/private_download.sh
-          bash -n ci/build-host-tools.sh ci/assemble-publish-repo.sh
+          bash -n ci/build-host-tools.sh ci/build-mac-bundle.sh ci/assemble-publish-repo.sh
       - name: Prepare a fake release directory (fixture assets, no real images)
         run: |
           python3 tests/make_release_fixture.py out/fixture-release
