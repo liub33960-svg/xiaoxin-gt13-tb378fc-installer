@@ -352,6 +352,172 @@ class WorkflowYamlTests(unittest.TestCase):
         self.assertNotIn("upload-artifact", text.split("devkit-extract:")[1].split("swift-apps:")[0])
 
 
+def _stub_bin(root: Path) -> Path:
+    """Fake gh/curl binaries that record argv + GH_TOKEN and materialise the -O/-o output file."""
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        '{ printf "GH"; for a in "$@"; do printf "|%s" "$a"; done;\n'
+        '  printf "|TOKEN=%s\\n" "${GH_TOKEN:-}"; } >> "${STUB_LOG:?}"\n'
+        'out=""; prev=""; for a in "$@"; do [ "$prev" = "-O" ] && out="$a"; prev="$a"; done\n'
+        '[ -n "$out" ] && printf "RELEASE-DATA" > "$out"\n'
+        'exit 0\n', encoding="utf-8")
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        '{ printf "CURL"; for a in "$@"; do printf "|%s" "$a"; done; printf "\\n"; } >> "${STUB_LOG:?}"\n'
+        '[ "${STUB_FAIL:-0}" = "1" ] && exit 22\n'
+        'out=""; prev=""; for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n'
+        '[ -n "$out" ] && printf "CURL-DATA" > "$out"\n'
+        'exit 0\n', encoding="utf-8")
+    gh.chmod(0o755)
+    curl.chmod(0o755)
+    return bin_dir
+
+
+class PrivateAssetDownloadTests(unittest.TestCase):
+    """ci/private_download.sh: URL parsing + gh/curl dispatch for private GitHub Release assets."""
+
+    HELPER = CI / "private_download.sh"
+    SECRET = "tok-SECRET-do-not-print"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_privdl_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin_dir = _stub_bin(self.tmp)
+        self.log = self.tmp / "stub.log"
+
+    def _run(self, script: str, *, token: str | None = None, xtrace: bool = False, fail: bool = False):
+        env = {"PATH": str(self.bin_dir) + ":/usr/bin:/bin:/usr/local/bin", "STUB_LOG": str(self.log),
+               "HOME": str(self.tmp), "PRIVATE_ASSET_TOKEN": token or "", "STUB_FAIL": "1" if fail else "0"}
+        proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        return proc
+
+    def _head(self, xtrace: bool = False) -> str:
+        pre = "set -euo pipefail\n"
+        if xtrace:
+            pre += "set -x\n"
+        return pre + f'. "{self.HELPER}"\n'
+
+    def _calls(self) -> list[list[str]]:
+        if not self.log.exists():
+            return []
+        return [line.split("|") for line in self.log.read_text(encoding="utf-8").splitlines() if line]
+
+    def test_url_classification_and_release_parts(self):
+        urls = [
+            ("https://github.com/acme/private-inputs/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg", "release"),
+            ("https://github.com/acme/private-inputs/releases/download/v1/boot_a_278.img", "release"),
+            ("https://api.github.com/repos/acme/private-inputs/releases/assets/42", "api"),
+            ("https://example.com/kdk.dmg", "plain"),
+            ("https://github.com/acme/private-inputs/archive/refs/tags/v1.tar.gz", "plain"),
+            ("http://github.com/acme/r/releases/download/t/a", "plain"),
+        ]
+        script = self._head() + "".join(
+            f'printf "%s\\n" "$(private_url_kind {u!r})"\n'.replace("'", '"') for u, _ in urls)
+        # build without shell quoting surprises: URLs contain no spaces/quotes
+        script = self._head() + "".join(f'printf "kind=%s\\n" "$(private_url_kind {u})"\n' for u, _ in urls)
+        script += ('printf "parts=%s\\n" "$(private_release_parts '
+                   'https://github.com/acme/private-inputs/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg)"\n')
+        script += 'if private_release_parts https://example.com/x >/dev/null; then echo bad; else echo parts_rc=1; fi\n'
+        proc = self._run(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        kinds = [line.split("=", 1)[1] for line in proc.stdout.splitlines() if line.startswith("kind=")]
+        self.assertEqual(kinds, [want for _, want in urls])
+        self.assertIn("parts=acme\tprivate-inputs\tprivate-inputs-2027-01\tKDK_26.5.2.dmg", proc.stdout)
+        self.assertIn("parts_rc=1", proc.stdout)
+
+    def test_release_url_with_token_uses_gh_release_download(self):
+        url = "https://github.com/acme/private-inputs/releases/download/private-inputs-2027-01/boot_a_278.img"
+        dest = self.tmp / "boot_a.part"
+        proc = self._run(self._head() + f'private_download {url} {dest} 2\n', token=self.SECRET)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual([c[0] for c in calls], ["GH"])
+        self.assertEqual(calls[0][1:11], ["release", "download", "private-inputs-2027-01", "-R",
+                                          "acme/private-inputs", "-p", "boot_a_278.img", "-O", str(dest), "--clobber"])
+        self.assertIn(f"TOKEN={self.SECRET}", calls[0])
+        self.assertEqual(dest.read_bytes(), b"RELEASE-DATA")
+        self.assertNotIn(self.SECRET, proc.stdout + proc.stderr)
+
+    def test_api_url_with_token_uses_curl_bearer_octet_stream(self):
+        url = "https://api.github.com/repos/acme/private-inputs/releases/assets/42"
+        dest = self.tmp / "asset.part"
+        proc = self._run(self._head() + f'private_download {url} {dest} 7\n', token=self.SECRET)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual([c[0] for c in calls], ["CURL"])
+        args = calls[0]
+        self.assertIn("Authorization: Bearer " + self.SECRET, args)
+        self.assertIn("Accept: application/octet-stream", args)
+        self.assertIn("-fsSL", args)
+        # retry delay from the caller (7) is forwarded to curl
+        self.assertEqual(args[args.index("--retry-delay") + 1], "7")
+        self.assertEqual(args[args.index("-o") + 1], str(dest))
+        self.assertEqual(args[-1], url)
+        self.assertEqual(dest.read_bytes(), b"CURL-DATA")
+        self.assertNotIn(self.SECRET, proc.stdout + proc.stderr)
+
+    def test_plain_url_with_token_stays_plain_curl_without_auth_header(self):
+        url = "https://cdn.example.com/releases/kernel.img"
+        dest = self.tmp / "kernel.part"
+        proc = self._run(self._head() + f'private_download {url} {dest} 2\n', token=self.SECRET)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual([c[0] for c in calls], ["CURL"])
+        self.assertNotIn("Authorization: Bearer " + self.SECRET, calls[0])
+        self.assertFalse(any("application/octet-stream" in a for a in calls[0]))
+        self.assertEqual(calls[0][-1], url)
+        self.assertEqual(dest.read_bytes(), b"CURL-DATA")
+
+    def test_release_url_without_token_falls_back_to_curl_and_hints_on_failure(self):
+        url = "https://github.com/acme/private-inputs/releases/download/t/KDK_26.5.2.dmg"
+        dest = self.tmp / "kdk.part"
+        proc = self._run(self._head() + f'private_download {url} {dest} 5\nexit 0\n', token="", fail=True)
+        calls = self._calls()
+        self.assertEqual([c[0] for c in calls], ["CURL"])
+        self.assertEqual(calls[0][-1], url)
+        self.assertNotIn("Authorization", " ".join(calls[0]))
+        self.assertIn("PRIVATE_ASSET_TOKEN", proc.stderr)
+        self.assertIn("private GitHub Release", proc.stderr)
+        self.assertFalse(dest.exists())
+
+    def test_xtrace_never_leaks_token(self):
+        url = "https://github.com/acme/private-inputs/releases/download/t/kdk.dmg"
+        dest = self.tmp / "k.part"
+        proc = self._run(self._head(xtrace=True) + f'private_download {url} {dest} 2\necho done\n',
+                         token=self.SECRET, xtrace=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # the stub recorded the token as GH_TOKEN, but our own trace output must not contain it
+        self.assertIn(f"TOKEN={self.SECRET}", self.log.read_text(encoding="utf-8"))
+        self.assertNotIn(self.SECRET, proc.stdout)
+        self.assertNotIn(self.SECRET, proc.stderr)
+        self.assertIn("done", proc.stdout)
+        # xtrace is restored after the guarded call
+        self.assertIn("+ echo done", proc.stderr)
+
+    def test_scripts_and_workflow_wire_the_token(self):
+        fi = (CI / "fetch-installer-inputs.sh").read_text(encoding="utf-8")
+        ed = (CI / "devkit" / "extract-devkit.sh").read_text(encoding="utf-8")
+        self.assertIn('. "$SCRIPT_DIR/private_download.sh"', fi)
+        self.assertIn('. "$SCRIPT_DIR/../private_download.sh"', ed)
+        self.assertIn('private_download "$src" "$dest.part" 2', fi)
+        self.assertIn('private_download "$KDK_URL" "$dmg" 10', ed)
+        self.assertIn('private_download "$DEVKIT_ARCHIVE_URL" "$arc" 5', ed)
+        # no bare curl download of the KDK / archive / inputs may remain (comments excluded)
+        for text, name in ((fi, "fetch-installer-inputs.sh"), (ed, "extract-devkit.sh")):
+            code = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            self.assertFalse([ln for ln in code if "curl " in ln], name)
+        wf = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
+        devkit = wf.split("  devkit-extract:")[1].split("  swift-apps:")[0]
+        inst = wf.split("  build-installer:")[1].split("  stage-release:")[0]
+        self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", devkit)
+        self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", inst)
+        self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", wf.split("  build-installer:")[1])
+
+
 def _fake_elf() -> bytes:
     data = bytearray(64)
     data[0:4] = b"\x7fELF"

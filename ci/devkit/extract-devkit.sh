@@ -4,9 +4,17 @@
 # preinstalled Xcode and the headers-only KDK from secrets.KDK_URL, checks every pin, and leaves the
 # results in $OUT_DIR/<sdk dir>, $OUT_DIR/kdk so actions/cache/save can store them privately.
 # Nothing from Apple is ever uploaded as a workflow artifact or attached to a Release.
+#
+# PRIVATE_ASSET_TOKEN (optional, never logged): when KDK_URL / DEVKIT_ARCHIVE_URL point at a
+# private GitHub Release asset (https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>)
+# or an https://api.github.com/... endpoint, the download goes through ci/private_download.sh
+# (gh release download / curl + Bearer + octet-stream) instead of a plain curl that would 404.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ci/private_download.sh
+[ -f "$SCRIPT_DIR/../private_download.sh" ] || { printf '[devkit] ERROR: missing %s\n' "$SCRIPT_DIR/../private_download.sh" >&2; exit 1; }
+. "$SCRIPT_DIR/../private_download.sh"
 REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 PIN_FILE="${PIN_FILE:-$REPO_ROOT/pins/devkit.lock.toml}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/inputs}"
@@ -36,8 +44,8 @@ unpack_private_archive() {
   [ -n "$DEVKIT_ARCHIVE_URL" ] || return 1
   log "downloading private DEVKIT_ARCHIVE_URL into a temp dir"
   local arc="$TMP_DIR/devkit.tar.zst"
-  curl -fsSL --retry 3 --retry-delay 5 -o "$arc" "$DEVKIT_ARCHIVE_URL" \
-    || { log "DEVKIT_ARCHIVE_URL download failed; falling back to local extraction"; return 1; }
+  private_download "$DEVKIT_ARCHIVE_URL" "$arc" 5 \
+    || { log "DEVKIT_ARCHIVE_URL download failed (private GitHub Release asset needs PRIVATE_ASSET_TOKEN); falling back to local extraction"; return 1; }
   mkdir -p "$TMP_DIR/archive"
   if command -v zstd >/dev/null 2>&1; then
     zstd -dc "$arc" | tar -C "$TMP_DIR/archive" -xf -
@@ -121,7 +129,8 @@ ensure_kdk() {
   if [ -n "$KDK_URL" ]; then
     dmg="$TMP_DIR/$(pin_get kdk filename)"
     log "downloading pinned KDK ($(basename "$dmg")) from secrets.KDK_URL"
-    curl -fsSL --retry 3 --retry-delay 10 -o "$dmg" "$KDK_URL" || fail "KDK download failed"
+    private_download "$KDK_URL" "$dmg" 10 \
+      || fail "KDK download failed (if KDK_URL is a private GitHub Release asset, set repository secret PRIVATE_ASSET_TOKEN)"
   elif [ -f "$TMP_DIR/archive/kdk/CoreEntitlements" ] || unpack_private_archive; then
     if [ -d "$TMP_DIR/archive/kdk" ]; then
       log "KDK headers taken from DEVKIT_ARCHIVE_URL"

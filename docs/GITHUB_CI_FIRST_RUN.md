@@ -31,11 +31,11 @@
 | `.github/workflows/prebuilt.yml`、`installer.yml` | 覆盖上游 workflow；新增 `stage-release` 作业与私有输入步骤 |
 | `src/installer/foxshuo/` | 纯标准库核心（`agent/session/wire/boot_pack/boot_parts/transport/fsresize/firmware_extract/device_probe/lp/...`） |
 | `src/scripts/install.sh`、`install.cmd`、`foxshuo_serial.ps1` | 三端入口 + PS 诊断客户端 |
-| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
+| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
 | `installer-build/`（`build_installer.py`、`boot_v4.py`、`init`） | installer.img 构建器（ramdisk + boot v4 + AVB）；`init` 在把 `/dev/ttyGS0` 交给代理前执行 `stty raw -echo`，`agent-serve` 自身也对 tty stdio 设 raw 并在退出时恢复 |
 | `resources/`（`boards/tb378fc.toml`、`firmware/tb378fc.toml`、`keys/avb_testkey_rsa4096.pem` + `NOTICE.txt`、`udev/70-foxshuo-tb378fc.rules`） | 板级/固件白名单/签名测试密钥/udev |
 | `pins/devkit.lock.toml`、`pins/python-embed.lock.toml`、`pins/host-tools.lock.toml` | devkit 缓存键 + python-embed 钉死 + 主机侧开源工具（apfsprogs/lzfse/lz4）钉死 |
-| `tests/`、`docs/` | 单测（204 项）与文档（本清单、PHASE2–7） |
+| `tests/`、`docs/` | 单测（211 项）与文档（本清单、PHASE2–7） |
 
 ### 1.3 首次推送前的 4 件仓库缺口及现状
 
@@ -62,8 +62,25 @@
 | `STOCK_BOOT_A_URL` | hybrid 路线必需 | 原厂 `.278` `boot_a` 镜像（96 MiB）的私有直链（http(s)） | 仅 hybrid：`installer-build --stock-boot-a` 取其中的内核字节；**永不公开** |
 | `INSTALLER_KERNEL_URL` | mainline 路线必需（与上项二选一） | arm64 Linux `Image`（plain 或 `.gz`） | `INSTALLER_KERNEL=mainline` 时使用 |
 | `INSTALLER_DTB_URL` | 强烈建议 | TB378FC 的 arm64 DTB | 除非在 Variables 设 `INSTALLER_ALLOW_NO_DTB=1`（仅实验） |
+| `PRIVATE_ASSET_TOKEN` | 可选（URL 指向**私有** Release/API 资产时必需） | 有私有仓库 `Contents: read` 权限的 token（fine-grained PAT 或 classic PAT） | 由 `ci/private_download.sh` 使用：私有 Release 链接走 `gh release download`，`api.github.com` 链接走 `curl` + Bearer；**绝不打印/回显**（脚本内会临时 `set +x`）；只在 `devkit-extract` 与 `build-installer` 两个作业透传 |
 
-> 私有直链的通用做法：放私有仓库 release asset 或对象存储的短期签名 URL（有效期覆盖首次构建）；或者用 self-hosted runner 把文件预放到 `out/installer-inputs/` 并跳过 `fetch-installer-inputs.sh`。无论哪种，都**不要**把文件 commit 或上传为公开 artifact。
+> **私有输入的推荐托管方式：GitHub Private 仓库的 Release 附件**（不再依赖会过期的签名直链）。
+> 做法：建一个 Private 仓库（可与构建仓库同一个，也可单独一个只存附件的仓库），把 KDK dmg、stock `boot_a`、内核 `Image`、DTB 上传到某个 Release tag（例如 `private-inputs-2027-01`），然后把 URL 填进 Secrets：
+>
+> | Secret | 私有 Release 链接示例 |
+> | --- | --- |
+> | `KDK_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg` |
+> | `STOCK_BOOT_A_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/boot_a_278.img` |
+> | `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` / `DEVKIT_ARCHIVE_URL` | 同上格式 |
+>
+> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`）与 `ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
+>
+> 1. URL 匹配 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` → `GH_TOKEN="$PRIVATE_ASSET_TOKEN" gh release download "$tag" -R "$owner/$repo" -p "$asset" -O "<dest>.part" --clobber`（`curl` 直连私有 Release 链接会 404）；
+> 2. URL 为 `https://api.github.com/...` → `curl -H "Authorization: Bearer $PRIVATE_ASSET_TOKEN" -H "Accept: application/octet-stream"`；
+> 3. 其余普通 URL（对象存储/自建镜像/本地路径）→ 保持原 `curl -fsSL --retry 3` 逻辑，不带任何 token。
+>
+> **安全**：`PRIVATE_ASSET_TOKEN` 仅作为 `GH_TOKEN` 传给 `gh` 或作为 `curl` 请求头，脚本不会 `echo`/写日志/写入 `$GITHUB_ENV`，并在下载期间临时关闭 `xtrace`（`set +x`）防止 runner 开着 `-x` 时泄漏。token 权限只需对私有资产仓库的 **Contents: Read-only**，不要给 `write`；备注不需要放进公开仓库或 Release。
+> 也可用对象存储的短期签名 URL（有效期覆盖首次构建），或用 self-hosted runner 预放 `out/installer-inputs/` 跳过 `fetch-installer-inputs.sh`。无论哪种，都**不要**把文件 commit 或上传为公开 artifact。
 
 ### 2.2 Variables（非敏感参数）
 
@@ -110,7 +127,7 @@
 ## 四、首次试跑最可能出问题的 6 个观察点（按概率排序）
 
 1. **`ci/fetch-installer-sysroot.sh`（apt arm64 ports）**：`dpkg --add-architecture arm64` + `ports.ubuntu.com` 源在 runner 镜像上可能有镜像/签名差异；`f2fs-tools` 在 noble 里 `resize.f2fs` 的路径若不是 `/usr/sbin/resize.f2fs` 需在 `installer-build/build_installer.py` 的 `TOOLS` 里补候选（已容忍 `usr/sbin|sbin|usr/bin`）。若实在拉不到，可先用 `INSTALLER_SYSROOT` 指向自备的 arm64 rootfs。
-2. **私有输入**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；`*_SHA256` 不匹配会立刻失败并删除文件。
+2. **私有输入**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；若日志出现 `private GitHub Release assets need PRIVATE_ASSET_TOKEN`，说明 URL 指向私有 Release 但 token 未配或权限不足（需要私有资产仓库的 `Contents: read`）；`devkit-extract` 的 KDK 下载失败同理检查 `PRIVATE_ASSET_TOKEN` 与 `KDK_URL` 的 owner/repo/tag/asset 拼写。`*_SHA256` 不匹配会立刻失败并删除文件。
 3. **`build-prebuilt` 的上游产物路径假设**：`$BUILD/builder/out/k27/kernel.macho`、`$BUILD/native-kexts`、`$BUILD/{graphics,utilities,wifi,rotate,torch,dsp}`、`$SWIFT_APPS_DIR`、`$HOST_TOOLS_DIR`（`host-tools` 作业已补，`build-prebuilt.sh` 断言 `out/host-tools/linux-x86_64` 存在）。第一次跑大概率还需要在 `build-prebuilt.sh` 或 `prebuilt.yml` 里对齐真实产物路径。
 4. **Windows：`install.cmd --self-test` 与 `host-run --dry-run`** 仍未在真实 Windows 上跑过（本机是 macOS）；`python-embed` 解包与 `._pth` 已在本机验证过字节与路径，但 COM 口实收（`WindowsSerialPort`）需真机验证。
 5. **`installer.img` 真机启动**：hybrid 路线（原厂 `.278` kernel + 我们的 initramfs）是否被 ABL 以 `rdinit=/init` 拉起、configfs gadget 是否出现 `/dev/ttyGS0`、`resize.f2fs`/`e2fsck` 是否在 ramdisk 中可执行——全部只能在真机 `fastboot boot`（免刷）验证，CI 无法覆盖。
@@ -122,10 +139,11 @@
 
 ```bash
 cd stage4/foxshuoInstaller_v2
-python3 -m unittest discover -s tests -p "test_*.py"       # 204 tests：本机 202 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
+python3 -m unittest discover -s tests -p "test_*.py"       # 211 tests：本机 209 pass / 1 fail（下述夹具漂移）/ 1 skip（无 PyYAML）
 python3 ci/compliance_check.py src resources ci pins installer-build
 bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/stage-release.sh \
-        ci/fetch-python-embed.sh ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh
+        ci/fetch-python-embed.sh ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh \
+        ci/private_download.sh ci/devkit/extract-devkit.sh
 bash -n ci/build-host-tools.sh ci/assemble-publish-repo.sh
 python3 tests/check_install_cmd.py src/scripts/install.cmd
 bash src/scripts/install.sh --self-test
@@ -150,4 +168,4 @@ bash ci/assemble-publish-repo.sh --out /path/to/new-repo
 - overlay v2：`.github/workflows/`、`src/`、`ci/`、`installer-build/`、`resources/`、`pins/`（与上游 pins 合并）、`tests/`、`docs/`；清理 `__pycache__`/`*.pyc`/`.DS_Store`。
 - 写 `VERSION`（v2 版本）；自动处理 §1.3 的 `boot/bento/menu_*.rgb565`、`apps/*`（含 `osk_v110` → `ErhaiTouchKeyboard`、`EldenIcon.swift`）。
 - 结束前跑 overlay 目录合规门禁 + 全部 `bash -n` + 拷贝树本机路径扫描（对 `apps tools boot drivers image userland boards kernel pins resources ci installer-build src` 跑 `grep -rInE '/(Users|home)/[A-Za-z0-9_.-]{2,}/'`，`tests/`、`docs/` 因含测试夹具串不扫），打印 `notes` / `MISSING` / `BLOCKERS`：缺失项或本机路径残留时退出 3 并给出 `NOT READY`，全部就绪退出 0（`READY`）。
-- 已知本机路径残留（本机实跑抓到）：上游工作树未跟踪文件 `voiddel_26c91/image/apfs_mac.py:10` 写死 `DEFAULT_APFSPROGS = Path("/Users/<name>/.../stage4/build_26c91/apfsprogs")`；需改为环境变量/相对路径（如 `Path(os.environ.get("APFS_PREBUILT_DIR") or Path(__file__).resolve().parent / "apfsprogs")`）后再推，否则会把个人家目录路径公开。`apps/` 与 v2 源码/文档已无本机路径。
+- 本机路径残留（已修复）：上游工作树未跟踪文件 `voiddel_26c91/image/apfs_mac.py:10` 原写死 `DEFAULT_APFSPROGS = Path("/Users/<name>/.../stage4/build_26c91/apfsprogs")`，已改为 `Path(os.environ.get("APFS_PREBUILT_DIR") or Path(__file__).resolve().parent / "apfsprogs")`；`apps/`、v2 源码与文档均无本机路径。

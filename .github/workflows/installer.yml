@@ -56,7 +56,7 @@ jobs:
           bash -n src/scripts/install.sh
           bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/devkit/extract-devkit.sh ci/devkit/verify-cache.sh
           bash -n ci/stage-release.sh ci/fetch-python-embed.sh
-          bash -n ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh
+          bash -n ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh ci/private_download.sh
           bash -n ci/build-host-tools.sh ci/assemble-publish-repo.sh
       - name: Prepare a fake release directory (fixture assets, no real images)
         run: |

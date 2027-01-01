@@ -5,7 +5,8 @@
 #        │ missing any (or cache evicted after 7 days, or manual dispatch force_devkit)
 #        ▼
 #   devkit-extract (macos-26)  pinned iPhoneOS/MacOSX SDKs from the runner's Xcode + headers-only KDK
-#        │                     from secrets.KDK_URL -> actions/cache/save (private, never an artifact)
+#        │                     from secrets.KDK_URL (plain URL, or private Release asset via
+#        │                     secrets.PRIVATE_ASSET_TOKEN + gh) -> actions/cache/save (private)
 #        ▼
 #   swift-apps (macos-26)      build our own Swift apps (foxshuoControl/Camera/osk)
 #   host-tools (matrix)        linux-x86_64 (ubuntu): mkapfs/apfsck/lzfse/lz4
@@ -122,6 +123,7 @@ jobs:
           NEED_KDK: ${{ needs.devkit-check.outputs.need_kdk }}
           KDK_URL: ${{ secrets.KDK_URL }}
           DEVKIT_ARCHIVE_URL: ${{ secrets.DEVKIT_ARCHIVE_URL }}
+          PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
         run: bash ci/devkit/extract-devkit.sh
       - name: Save iPhoneOS SDK cache (private)
         if: needs.devkit-check.outputs.need_ios == 'true'
@@ -287,6 +289,7 @@ jobs:
           INSTALLER_KERNEL_SHA256: ${{ vars.INSTALLER_KERNEL_SHA256 }}
           INSTALLER_DTB_SHA256: ${{ vars.INSTALLER_DTB_SHA256 }}
           STOCK_BOOT_A_SHA256: ${{ vars.STOCK_BOOT_A_SHA256 }}
+          PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
         run: bash ci/fetch-installer-inputs.sh
       - name: "Build installer.img (installer-build/: hybrid stock .278 kernel or mainline)"
         env:

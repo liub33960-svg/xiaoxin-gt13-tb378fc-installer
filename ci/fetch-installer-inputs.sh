@@ -9,11 +9,18 @@
 #   STOCK_BOOT_A_URL       stock .278 boot_a image (hybrid)       -> STOCK_BOOT_A
 #   *_SHA256               expected SHA-256 for each (recommended; mismatch aborts)
 #   INSTALLER_INPUT_DIR    output directory (default out/installer-inputs)
+#   PRIVATE_ASSET_TOKEN    optional token for assets hosted on a PRIVATE GitHub Release
+#                          (https://github.com/<owner>/<repo>/releases/download/<tag>/<asset> is
+#                          fetched with `gh release download`; https://api.github.com/... gets
+#                          Authorization: Bearer + Accept: application/octet-stream).  Never logged.
 # A URL may also be a plain local path (shell tooling checks it before curl).
 # Exports are appended to $GITHUB_ENV when running in GitHub Actions, otherwise printed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=ci/private_download.sh
+[ -f "$SCRIPT_DIR/private_download.sh" ] || { printf 'ERROR: missing %s/private_download.sh\n' "$SCRIPT_DIR" >&2; exit 1; }
+. "$SCRIPT_DIR/private_download.sh"
 REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 OUT="${INSTALLER_INPUT_DIR:-$REPO_ROOT/out/installer-inputs}"
 mkdir -p "$OUT"
@@ -36,7 +43,10 @@ fetch() {  # fetch <label> <source> <dest> <sha256 or empty>
     cp -f "$src" "$dest"
   else
     log "download $label"
-    curl -fsSL --retry 3 --retry-delay 2 -o "$dest.part" "$src" || { rm -f "$dest.part"; fail "$label download failed: $src"; }
+    private_download "$src" "$dest.part" 2 || {
+      rm -f "$dest.part"
+      fail "$label download failed: $src (private GitHub Release assets need PRIVATE_ASSET_TOKEN)"
+    }
     mv "$dest.part" "$dest"
   fi
   if [ -n "$want" ]; then
