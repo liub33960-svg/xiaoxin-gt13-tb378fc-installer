@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# NativeGopDisplay nub for Lenovo Xiaoxin Pad Pro GT 13 (TB378FC / zhiyu) CSOT NT36526 panel.
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 3504
+framebuffer-height = 2190
+framebuffer-stride = 14016
+panel-width-mm = 280
+panel-height-mm = 175
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000
+
+# TB378FC ambient light sensor (stk6b9x) reports lux only, not RGB colour temperature.
+[arm-io.aop.iop-aop-nub.als.u32]
+als-supports-color = 0

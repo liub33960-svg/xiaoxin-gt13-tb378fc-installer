@@ -1,0 +1,13 @@
+#!/bin/sh
+UID_NUM="$(id -u)"
+launchctl bootout "gui/${UID_NUM}/org.erhai.osk" 2>/dev/null || true
+launchctl bootout "gui/${UID_NUM}/org.erhai.touchkeyboard" 2>/dev/null || true
+sudo rm -f /Library/LaunchAgents/org.erhai.osk.plist /Library/LaunchAgents/org.erhai.touchkeyboard.plist /usr/local/libexec/erhai-osk
+sudo rm -rf "/Library/Input Methods/ErhaiTouchKeyboard.app"
+{
+  echo "=== TURNIPMETAL PATH & MOUNT ==="
+  ls -la /System/Library/Extensions/TurnipMetal.bundle /Library/GPUBundles/TurnipMetal.bundle /System/Volumes/Project 2>&1 || true
+  mount | grep -iE "project|system|preboot|data" || true
+  echo "=== ELDEN KEYBOARD ==="
+  ls -la /Applications/EldenKeyboard.app /Library/LaunchAgents/*elden* ~/Library/LaunchAgents/*elden* 2>&1 || true
+} | curl -s -X POST --data-binary @- http://192.168.2.143:18766/diag >/dev/null 2>&1

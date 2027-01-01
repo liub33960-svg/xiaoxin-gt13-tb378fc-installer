@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compile the board's PMIC GLINK battery and USB-C observer."""
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+import tomllib
+
+# The fields of ChargeBoard.h, in order; board.toml has them in snake case.
+CELL = ('series', 'capacity_mah', 'temp_bounds', 'fv_mv', 'full_mv', 'recharge_mv', 'full_ma', 'full_count',
+        'unqualified_fv_mv', 'unqualified_full_mv', 'unqualified_recharge_mv', 'unqualified_ma', 'overvoltage_mv',
+        'aged_cycles', 'aged_drop_mv', 'ffc_temp_bounds', 'ffc_skip_mv', 'ffc_fv_mv', 'ffc_ma', 'ffc_full_mv', 'ffc_full_ma')
+WIRED = ('gear_mv', 'gear_drop_mv', 'fcc_ma')
+ADSP_PUMP = ('temp_min', 'temp_max', 'warm_temp', 'warm_soc', 'warm_mv', 'max_soc')
+
+
+def literal(value):
+    return '{' + ', '.join(map(literal, value)) + '}' if isinstance(value, list) else str(value)
+
+
+def constant(kind, name, table, fields):
+    rows = [f'    .{re.sub("_(.)", lambda m: m[1].upper(), field)} = {literal(table[field])},' for field in fields]
+    return [f'constexpr {kind} {name} = {{', *rows, '};']
+
+
+def write_board_header(board_toml, output):
+    board = tomllib.loads(board_toml.read_text())['power']
+    layout = board['battery_layout']
+    if layout not in ('oplus', 'lenovo-zhiyu') or not 1 <= board['ucsi_connector'] <= 127:
+        raise ValueError('Unsupported battery layout or UCSI connector')
+    gauge = board.get('gauge')
+    if gauge and len(gauge['pins']) != 2:
+        raise ValueError('[power.gauge] pins must be SDA and SCL')
+    stock_limit_ua = int(board.get('stock_charge_limit_ua', 9400000))
+    is_lenovo = layout == "lenovo-zhiyu"
+    device_name = board.get('device_name', 'qcom-battmgr' if is_lenovo else 'oplus-battmgr')
+    manufacturer = board.get('manufacturer', 'Lenovo' if is_lenovo else 'OnePlus')
+    output.write_text('\n'.join([
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent',
+        '// Generated from board.toml [power].',
+        '#pragma once',
+        '#include "ChargeBoard.h"',
+        f'#define ERHAI_BATTERY_LAYOUT_LENOVO {int(is_lenovo)}',
+        f'#define ZHIYU_STOCK_CHARGE_LIMIT_UA {stock_limit_ua}u',
+        f'#define ERHAI_BATTERY_DEVICE_NAME {json.dumps(device_name)}',
+        f'#define ERHAI_BATTERY_MANUFACTURER {json.dumps(manufacturer)}',
+        f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}',
+        f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}',
+        f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}',
+        f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
+        f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
+        f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+        # Only boards with a gauge the AP reads have [power.gauge].
+        *([f'#define ERHAI_GAUGE_TLMM {gauge["tlmm"]:#x}ULL',
+           f'#define ERHAI_GAUGE_PINS {{{gauge["pins"][0]}, {gauge["pins"][1]}}}'] if gauge else []),
+        'namespace erhaipower {',
+        *constant('CellData', 'kCell', board['cell'], CELL),
+        *(constant('WiredData', 'kWired', board['wired'], WIRED) if 'wired' in board else []),
+        # Only boards whose charger firmware runs the fast charge itself have [power.adsp_pump].
+        f'constexpr bool kFirmwarePump = {str("adsp_pump" in board).lower()};',
+        *constant('AdspPumpData', 'kAdspPump', board.get('adsp_pump', dict.fromkeys(ADSP_PUMP, 0)), ADSP_PUMP),
+        '}', '']))
+    return board
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--header':
+        write_board_header(Path(sys.argv[2]), Path(sys.argv[3]))
+        return
+    work = Path('/build/power')
+    work.mkdir(exist_ok=True)
+    here = Path(__file__).resolve().parent
+    drivers = runpy.run_path('/project/tools/build-support/drivers.py')
+    board = write_board_header(drivers['BOARD']['TOML'], work / 'ErhaiPowerBoard.h')
+    # BatteryLimit.h: by the pumps' charge curves, or by the stock table of a board that charges through the PMIC alone.
+    limit = drivers['BOARD']['DRIVERS'] / 'charge' if 'pump' in board else here / 'wired'
+    drivers['compile_driver'](
+        'ErhaiPower',
+        [here / 'ErhaiPower.cpp', here / 'AppleSMCBridge.cpp', here / 'PowerSource.cpp', here / 'protocol/BatteryBattmgr.c'],
+        [here, here / 'protocol', work, here / 'Sm8750Power', limit, here.parents[1] / 'common/tlmm', drivers['INCLUDE']],
+        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=here / 'ErhaiPower.json')
+
+
+if __name__ == '__main__':
+    main()

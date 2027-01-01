@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Devkit pins for the private GitHub Actions caches of the TB378FC installer.
+# Values mirror stage4/voiddel_26c91/pins/kernel-build.lock.toml ([kdk], [sdk], [mac_sdk]).
+# Never commit the SDK/KDK archives themselves; only these hashes belong in Git.
+
+[image]
+build_container = "ghcr.io/yzddmr6/erhai-macos-build:72bd104aabefd5bd"
+
+[sdk_ios]
+directory = "iPhoneOS26.5.sdk"
+settings_sha256 = "6d01ffc01efe09ccb1bbaf5e90a96a34b07bfe049ee77e7352303984193f83f0"
+cache_key = "zhiyu-devkit-ios-26.5-v1"
+
+[sdk_macos]
+directory = "MacOSX26.1.sdk"
+settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
+cache_key = "zhiyu-devkit-macosx-26.1-v1"
+
+[kdk]
+filename = "Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+sha256 = "faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab"
+cache_key = "zhiyu-devkit-kdk-26.5.2-25F84-v1"
+# Modules kept by tools/build-support/kdk-headers.py (headers only; no KDK binaries are cached).
+headers_only_modules = ["CoreEntitlements", "TrustCache", "CodeSignature", "TrustedExecutionMonitor"]

@@ -1,0 +1,11 @@
+#!/bin/sh
+{
+  echo "=== PS ==="
+  ps aux | grep -iE "erhai|osk|keyboard|elden" | grep -v grep || true
+  echo "=== PROBE ==="
+  /usr/local/libexec/erhai-osk --probe 2>&1 || true
+  echo "=== LAUNCHCTL ==="
+  launchctl list | grep -iE "erhai|osk|elden" || true
+  echo "=== LOG (last 2m) ==="
+  log show --last 2m --predicate 'process == "erhai-osk" OR process == "ErhaiTouchKeyboard"' --style compact 2>&1 | tail -n 40 || true
+} | curl -s -X POST --data-binary @- http://192.168.2.143:18766/diag >/dev/null 2>&1

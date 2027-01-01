@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# TB378FC (zhiyu) board facts for foxshuoInstaller v2 — self-contained subset.
+# Source: stage4/voiddel_26c91/boards/zhiyu/board.toml (VoidDel/XiaoxinPad-Pro-GT13-macOS, BSD-2-Clause-Patent)
+
+[board]
+name = "zhiyu"
+model = "Lenovo TB378FC"
+soc = "SM8750P"
+
+[installer]
+disk = "/dev/disk/internal"
+sector_bytes = 4096
+disk_sectors = 61390848
+other_disk_sectors = [123871232]
+last_usable_lba = 61390842
+alignment_bytes = 8388608
+android_gib = 64
+linux_root_gib = 48
+macos_nvram_mib = 8
+macos_gib = 64
+usb_vendor = "0x1d6b"
+usb_product = "0x0104"
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 773
+name = "proinfo"
+type = "1DFD76D9-7E4F-434B-9DC6-28F9C983CD91"
+
+[[installer.protected]]
+number = 2
+first = 774
+last = 901
+name = "lenovolock"
+type = "CBFB84FE-2179-43E2-BCAF-49C5CD50F79B"
+
+[[installer.protected]]
+number = 3
+first = 902
+last = 77701
+name = "lenovocust"
+type = "AF02CEE5-F4E0-48EA-8009-0147B8979F92"
+
+[[installer.protected]]
+number = 4
+first = 77702
+last = 81797
+name = "lenovoraw"
+type = "5594C694-C871-4B5F-90B1-690A6F68E0F7"
+
+[[installer.protected]]
+number = 5
+first = 81798
+last = 81799
+name = "ssd"
+type = "2C86E742-745E-4FDD-BFD8-B6A7AC638772"
+
+[[installer.protected]]
+number = 6
+first = 81800
+last = 89991
+name = "persist"
+type = "6C95E238-E343-4BA8-B489-8681ED22AD0B"
+
+[[installer.protected]]
+number = 7
+first = 89992
+last = 90247
+name = "misc"
+type = "82ACC91F-357C-4A68-9C8F-689E1B1A23A1"
+
+[[installer.protected]]
+number = 8
+first = 90248
+last = 90375
+name = "keystore"
+type = "DE7D4029-0F5B-41C8-AE7E-F6C023A02B33"
+
+[[installer.protected]]
+number = 9
+first = 90376
+last = 90503
+name = "frp"
+type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
+
+[[installer.protected]]
+number = 10
+first = 90504
+last = 5988743
+name = "super"
+type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+[[installer.protected]]
+number = 11
+first = 5988744
+last = 5988759
+name = "vbmeta_system_a"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+
+[[installer.protected]]
+number = 12
+first = 5988760
+last = 5988775
+name = "vbmeta_system_b"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 13
+first = 5988776
+last = 6005159
+name = "metadata"
+type = "988A98C9-2910-4123-AAEC-1CF6B1BC28F9"
+
+[[installer.protected]]
+number = 14
+first = 6005160
+last = 6070695
+name = "rawdump"
+type = "66C9B323-F7FC-48B6-BF96-6F32E335A428"
+
+[[installer.protected]]
+number = 15
+first = 6070696
+last = 6103463
+name = "pstoredump"
+type = "71D24153-E4E2-4275-815C-08E10959803B"
+
+[[installer.protected]]
+number = 16
+first = 6103464
+last = 6234535
+name = "dataext_a"
+type = "A0F09A3A-2626-591D-9933-ED779B664CEF"
+
+[[installer.protected]]
+number = 17
+first = 6234536
+last = 6365607
+name = "dataext_b"
+type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+
+[[variants]]
+name = "tb378fc"
+product = "Lenovo Xiaoxin Pad Pro GT 13"
+project_ids = ["TB378FC", "zhiyu"]
+super_last_lba = 5988743
+
+[foxshuo]
+apfs_type_guid = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+macos_name = "macos"
+min_macos_gib = 64
+default_macos_gib = 128
+min_android_keep_gib = 16
+userdata_margin_bytes = 1073741824
+store_page_bytes = 4096

@@ -1,0 +1,11 @@
+#!/bin/sh
+{
+  echo "=== BOOT-ARGS ==="
+  sysctl -n kern.bootargs 2>&1 || true
+  echo "=== ARCH & CODESIGN ==="
+  file /usr/local/libexec/erhai-osk "/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard" /Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard 2>&1 || true
+  echo "=== RUN DIRECT ==="
+  /usr/local/libexec/erhai-osk --probe 2>&1; echo "EXIT=$?"
+  echo "=== AMFI LOG ==="
+  log show --last 3m --predicate 'eventMessage CONTAINS "erhai-osk" OR eventMessage CONTAINS "ErhaiTouchKeyboard" OR subsystem == "com.apple.amfi"' --style compact 2>&1 | tail -n 25 || true
+} | curl -s -X POST --data-binary @- http://192.168.2.143:18766/diag >/dev/null 2>&1

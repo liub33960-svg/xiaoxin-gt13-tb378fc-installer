@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+curl -fsSL http://192.168.2.143:18765/osk_v110_zhiyu.tar.gz -o /tmp/osk_v110_zhiyu.tar.gz
+curl -fsSL http://192.168.2.143:18765/install_on_pad.sh -o /tmp/install_on_pad.sh
+bash /tmp/install_on_pad.sh

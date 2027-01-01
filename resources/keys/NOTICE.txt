@@ -1,0 +1,11 @@
+AVB signing key notice — avb_testkey_rsa4096.pem
+=================================================
+
+This RSA-4096 key pair is the public project test key used by foxshuoInstaller to sign the
+TB378FC dual-boot boot_a image with the AVB hash footer (algorithm SHA256_RSA4096).
+
+* It is NOT a secret and MUST NOT be treated as one: it is distributed with the installer so that
+  every user can sign the boot_a image locally without any external service.
+* The TB378FC bootloader is unlocked; the AVB footer exists so the stock boot chain and recovery
+  flows keep accepting the partition, not for cryptographic trust.
+* It must never be used to sign anything other than this project's own boot_a images.

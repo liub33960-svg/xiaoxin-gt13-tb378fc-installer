@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Cross-compile, bundle-sign and stage the CoreMediaIO camera extension daemon."""
+import os
+from pathlib import Path
+import plistlib
+import runpy
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from project_identity import bundle as stamp_bundle
+from board import CONFIG, DRIVERS
+
+BUNDLE_ID = 'org.erhai.camera.extension'
+BUNDLE_NAME = 'ErhaiCameraExtension.systemextension'
+EXEC_NAME = 'ErhaiCameraExtension'
+PRODUCT = CONFIG['adt']['product']['string']['product-name']
+
+
+def build(work):
+    source = Path(__file__).resolve().parent
+    driver = source.parents[1] / 'drivers/soc/camera'
+    board_cfg = runpy.run_path(str(source.parents[1] / 'tools/board.py'))['CONFIG']
+    cam_cfg = board_cfg.get('camera', {})
+    product_name = board_cfg.get('adt', {}).get('product', {}).get('string', {}).get('product-name', 'OnePlus Pad 2 Pro')
+    rear_rot180 = int(cam_cfg.get('rear_isp_rotate180', 1))
+    front_rot180 = int(cam_cfg.get('front_isp_rotate180', 1))
+    use_shading = int(cam_cfg.get('use_erhai_shading', 1))
+    work.mkdir(parents=True, exist_ok=True)
+    sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
+
+    obj = work / 'ErhaiCameraExtension.o'
+    flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3',
+             '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
+             f'-DERHAI_PRODUCT="{PRODUCT}"',
+             '-I', str(source.parent / 'camera'), '-I', str(driver), '-I', str(DRIVERS / 'camera')]
+    subprocess.run([cc, *flags, '-c', str(source / 'ErhaiCameraExtension.m'), '-o', str(obj)], check=True)
+
+    root = work / 'install'
+    ext_bundle = root / 'usr/local/libexec' / BUNDLE_NAME
+    if ext_bundle.exists():
+        shutil.rmtree(ext_bundle)
+    macos_dir = ext_bundle / 'Contents/MacOS'
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    binary = macos_dir / EXEC_NAME
+
+    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                    '-syslibroot', sdk, '-o', str(binary), str(obj),
+                    '-framework', 'CoreMediaIO', '-framework', 'CoreMedia',
+                    '-framework', 'CoreVideo',
+                    '-framework', 'Foundation', '-framework', 'CoreFoundation',
+                    '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
+    binary.chmod(0o755)
+
+    info = {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDisplayName': 'Erhai Camera',
+        'CFBundleExecutable': EXEC_NAME,
+        'CFBundleIdentifier': BUNDLE_ID,
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': EXEC_NAME,
+        'CFBundlePackageType': 'SYSX',
+        'CFBundleSupportedPlatforms': ['MacOSX'],
+        'LSMinimumSystemVersion': '14.0',
+        'NSSystemExtensionUsageDescription': f'Provides the built-in cameras of the {PRODUCT}.',
+        'CMIOExtension': {
+            'CMIOExtensionMachServiceName': BUNDLE_ID,
+        },
+    }
+    stamp_bundle(info, {'copyright': ''})
+    (ext_bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+
+    entitlements = work / 'camera-extension-entitlements.plist'
+    entitlements.write_bytes(plistlib.dumps({
+        'org.erhai.camera.client': True,
+        'com.apple.private.cmio.extension.configuration': True,
+        'com.apple.private.tcc.manager.check-by-audit-token': ['kTCCServiceCamera'],
+        'com.apple.systemstatus.publisher.domains': ['media'],
+    }))
+
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null',
+                    '--entitlements-xml-file', str(entitlements),
+                    str(ext_bundle)], check=True)
+    binary.chmod(0o755)
+
+    launch = root / 'Library/LaunchDaemons/org.erhai.camera.extension.plist'
+    launch.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source / launch.name, launch)
+    launch.chmod(0o644)
+
+
+if __name__ == '__main__':
+    build(Path(sys.argv[1]).resolve())

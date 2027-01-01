@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Binary members are staged locally under firmware/vendor/zhiyu/ via tools/extract-zuxos-fw.py
+# from the user's own Lenovo TB378FC device or stock ZUXOS ROM (NEVER committed to git).
+release = "TB378_ZUXOS_2.0.10.278"
+stock_license = "LicenseRef-Lenovo-ZUXOS-Stock"
+stock_license_note = "Original vendor firmware extracted locally from Lenovo TB378FC stock ZUXOS images. Not distributed in this repository."
+
+[[file]]
+path = "WCN7860/amss20.bin"
+image = "NON-HLOS.bin"
+member = "/image/peach/amss20.bin"
+size = 6967360
+sha256 = "fec2c8d5354d4b3686ac5a6f06f96e29ec2f645bbc374d7bf3dce55e3ef8e476"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "WCN7860/phy_ucode20.elf"
+image = "NON-HLOS.bin"
+member = "/image/peach/phy_ucode20.elf"
+size = 290816
+sha256 = "9ce44f8aca32e357d89cff23e8124e78fc34389574e8e788b2d36d9ffea6bdf7"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "WCN7860/aux_ucode20.elf"
+image = "NON-HLOS.bin"
+member = "/image/peach/aux_ucode20.elf"
+size = 61440
+sha256 = "657eb8f5eaa37571c5926860e88555a4a28d2fbf9b88bb674bf1c65d2f8876d2"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "WCN7860/bdwlan.elf"
+image = "NON-HLOS.bin"
+member = "/image/peach/bdwlan.elf"
+size = 125420
+sha256 = "6f4eb8ac8f9ab51e5c0e51db86abeda521f7426c8b34ab9c03ad7f8fa07b9d0b"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "WCN7860/regdb.bin"
+image = "NON-HLOS.bin"
+member = "/image/peach/regdb.bin"
+size = 24278
+sha256 = "2975441aecd84713f79a66d821b214493d6fb17adf2a1772dabbdca07b02d1bb"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "WCN7860/qdss_trace_config_v2.cfg"
+image = "NON-HLOS.bin"
+member = "/image/peach/qdss_trace_config_v2.cfg"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "novatek/novatek_ts_fw.bin"
+image = "super_7.img"
+member = "/firmware/novatek_ts_fw.bin"
+size = 253952
+sha256 = "cf56ed4a449e34e31415f3f739685cbc4b072022f142910bfd22b4a132a2ef02"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_gmu.bin"
+image = "super_7.img"
+member = "/firmware/gen80000_gmu.bin"
+size = 88896
+sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_sqe.fw"
+image = "super_7.img"
+member = "/firmware/gen80000_sqe.fw"
+size = 111892
+sha256 = "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_aqe.fw"
+image = "super_7.img"
+member = "/firmware/gen80000_aqe.fw"
+size = 25340
+sha256 = "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_zap.mbn"
+image = "super_7.img"
+member = "/firmware/gen80000_zap.mbn"
+size = 12088
+sha256 = "d1495cb14cdf8baa009803285282f9298f433fe306569480ed9870a8f39cd656"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "Sm8750Video/vpu35_4v.mbn"
+image = "super_7.img"
+member = "/firmware/vpu35_4v.mbn"
+size = 2409160
+sha256 = "38a2a23c137efc3d6a7b711983cd059d886c0c5f5cce080a95b31bd224473655"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "audio/aw882xx_acf.bin"
+image = "super_7.img"
+member = "/firmware/aw882xx_acf.bin"
+size = 5204
+sha256 = "d8904ab38a7913626ff7e5ee4ece3230176d0a9e95bb1bd320d5a2c539f7f36d"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"
+
+[[file]]
+path = "SecParti.cfg"
+image = "uefi.img"
+member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
+size = 4984
+sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+license = "LicenseRef-Lenovo-ZUXOS-Stock"

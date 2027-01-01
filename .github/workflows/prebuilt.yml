@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# foxshuoInstaller v2 — prebuilt pipeline for Lenovo TB378FC (zhiyu).
+#
+#   devkit-check (ubuntu)      lookup-only probe of the three private devkit caches
+#        │ missing any (or cache evicted after 7 days, or manual dispatch force_devkit)
+#        ▼
+#   devkit-extract (macos-26)  pinned iPhoneOS/MacOSX SDKs from the runner's Xcode + headers-only KDK
+#        │                     from secrets.KDK_URL -> actions/cache/save (private, never an artifact)
+#        ▼
+#   swift-apps (macos-26)      build our own Swift apps (foxshuoControl/Camera/osk)
+#   host-tools (matrix)        linux-x86_64 (ubuntu): mkapfs/apfsck/lzfse/lz4
+#                              darwin-arm64+x86_64 (macos-26): lzfse/lz4 -> out/host-tools/<platform>/
+#   build-prebuilt (ubuntu)    restore caches + host-tools -> cross-compile kernel, KEXT objects, userland, boot
+#        │                     -> zhiyu-prebuilt-{kernel,kexts,userland,boot}.tar.zst + manifest + SUMS
+#        │                     -> compliance gate (no Apple files, no stock firmware, no private paths)
+#        ▼
+#   build-installer (ubuntu)   installer-build/ -> installer.img (<= 96 MiB, boot v4 + AVB) with embedded SUMS
+#        │                     -> append to SUMS -> gate
+#        ▼
+#   stage-release (ubuntu)     release bundle: dist + install.sh/install.cmd + shared core + python-embed
+#        ▼
+#   release (tag v*)           gh release create/upload of the user-facing release bundle
+name: prebuilt
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "**/*.md"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      force_devkit:
+        description: "Re-extract SDK/KDK caches even if the cache lookup hits"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  devkit-check:
+    name: Probe private devkit caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      ios_key: ${{ steps.keys.outputs.ios_key }}
+      macos_key: ${{ steps.keys.outputs.macos_key }}
+      kdk_key: ${{ steps.keys.outputs.kdk_key }}
+      ios_dir: ${{ steps.keys.outputs.ios_dir }}
+      macos_dir: ${{ steps.keys.outputs.macos_dir }}
+      need_ios: ${{ steps.decide.outputs.need_ios }}
+      need_macos: ${{ steps.decide.outputs.need_macos }}
+      need_kdk: ${{ steps.decide.outputs.need_kdk }}
+      need_any: ${{ steps.decide.outputs.need_any }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute cache keys from pins/devkit.lock.toml
+        id: keys
+        run: python3 ci/keys.py --github-output
+      - name: Lookup iPhoneOS SDK cache
+        id: ios
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/${{ steps.keys.outputs.ios_dir }}
+          key: ${{ steps.keys.outputs.ios_key }}
+          lookup-only: true
+      - name: Lookup MacOSX SDK cache
+        id: mac
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/${{ steps.keys.outputs.macos_dir }}
+          key: ${{ steps.keys.outputs.macos_key }}
+          lookup-only: true
+      - name: Lookup KDK header cache
+        id: kdk
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/kdk
+          key: ${{ steps.keys.outputs.kdk_key }}
+          lookup-only: true
+      - name: Decide what must be extracted
+        id: decide
+        env:
+          HIT_IOS: ${{ steps.ios.outputs.cache-hit }}
+          HIT_MAC: ${{ steps.mac.outputs.cache-hit }}
+          HIT_KDK: ${{ steps.kdk.outputs.cache-hit }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_devkit || 'false' }}
+        run: |
+          set -euo pipefail
+          need() { if [ "$1" = "true" ] || [ "$FORCE" = "true" ]; then echo true; else echo false; fi; }
+          {
+            echo "need_ios=$(need "${HIT_IOS:-false}")"
+            echo "need_macos=$(need "${HIT_MAC:-false}")"
+            echo "need_kdk=$(need "${HIT_KDK:-false}")"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$(need "${HIT_IOS:-false}")" = true ] || [ "$(need "${HIT_MAC:-false}")" = true ] || [ "$(need "${HIT_KDK:-false}")" = true ]; then
+            echo "need_any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "need_any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  devkit-extract:
+    name: Extract SDK/KDK into private cache (macos-26)
+    needs: devkit-check
+    if: needs.devkit-check.outputs.need_any == 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate SDKs in the runner Xcode and fetch pinned KDK
+        env:
+          NEED_IOS: ${{ needs.devkit-check.outputs.need_ios }}
+          NEED_MACOS: ${{ needs.devkit-check.outputs.need_macos }}
+          NEED_KDK: ${{ needs.devkit-check.outputs.need_kdk }}
+          KDK_URL: ${{ secrets.KDK_URL }}
+          DEVKIT_ARCHIVE_URL: ${{ secrets.DEVKIT_ARCHIVE_URL }}
+        run: bash ci/devkit/extract-devkit.sh
+      - name: Save iPhoneOS SDK cache (private)
+        if: needs.devkit-check.outputs.need_ios == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.ios_dir }}
+          key: ${{ needs.devkit-check.outputs.ios_key }}
+      - name: Save MacOSX SDK cache (private)
+        if: needs.devkit-check.outputs.need_macos == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.macos_dir }}
+          key: ${{ needs.devkit-check.outputs.macos_key }}
+      - name: Save KDK header cache (private)
+        if: needs.devkit-check.outputs.need_kdk == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/kdk
+          key: ${{ needs.devkit-check.outputs.kdk_key }}
+      - name: Clean temporary Apple files from the runner
+        if: always()
+        run: rm -rf inputs
+
+  swift-apps:
+    name: Build Swift apps (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build foxshuoControl / foxshuoCamera / ErhaiTouchKeyboard
+        run: bash ci/build-swift-apps.sh
+      - name: Upload our Swift apps
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-apps
+          path: out/swift-apps
+          if-no-files-found: error
+          retention-days: 7
+
+  host-tools:
+    name: Build host tools (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: macos-26
+            platform: darwin-arm64
+          - os: macos-26
+            platform: darwin-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential git patch >/dev/null
+      - name: Build ${{ matrix.platform }} host tools
+        run: bash ci/build-host-tools.sh --platform "${{ matrix.platform }}"
+      - name: Self-check host tools manifest
+        run: python3 ci/host_tools.py verify-one "out/host-tools/${{ matrix.platform }}"
+      - name: Upload host tools artifact (public open-source binaries)
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-tools-${{ matrix.platform }}
+          # upload the parent so the artifact keeps the <platform>/ directory prefix
+          path: out/host-tools
+          if-no-files-found: error
+          retention-days: 7
+
+  build-prebuilt:
+    name: Cross-compile + package prebuilt tarballs (ubuntu-24.04)
+    needs: [devkit-check, devkit-extract, swift-apps, host-tools]
+    if: |
+      always() && !cancelled() &&
+      needs.swift-apps.result == 'success' &&
+      needs.host-tools.result == 'success' &&
+      (needs.devkit-extract.result == 'success' || needs.devkit-extract.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore iPhoneOS SDK (private cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.ios_dir }}
+          key: ${{ needs.devkit-check.outputs.ios_key }}
+          fail-on-cache-miss: true
+      - name: Restore MacOSX SDK (private cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/${{ needs.devkit-check.outputs.macos_dir }}
+          key: ${{ needs.devkit-check.outputs.macos_key }}
+          fail-on-cache-miss: true
+      - name: Restore KDK headers (private cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: inputs/kdk
+          key: ${{ needs.devkit-check.outputs.kdk_key }}
+          fail-on-cache-miss: true
+      - name: Install packaging tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: swift-apps
+          path: out/swift-apps
+      - name: Download host tools (linux-x86_64 + darwin-arm64 + darwin-x86_64)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: host-tools-*
+          path: out/host-tools
+          merge-multiple: true
+      - name: Verify host tools manifests (files, sha256, ELF/Mach-O arch)
+        run: python3 ci/host_tools.py verify out/host-tools
+      - name: Build kernel / KEXT objects / userland / boot artifacts
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: bash ci/build-prebuilt.sh
+      - name: Compliance gate (stage 3, standalone)
+        run: python3 ci/compliance_check.py out/dist
+      - name: Self-check manifest + SUMS
+        run: python3 ci/package_prebuilt.py selfcheck --dist out/dist
+      - name: Upload public prebuilt dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-dist
+          path: |
+            out/dist/zhiyu-prebuilt-kernel.tar.zst
+            out/dist/zhiyu-prebuilt-kexts.tar.zst
+            out/dist/zhiyu-prebuilt-userland.tar.zst
+            out/dist/zhiyu-prebuilt-boot.tar.zst
+            out/dist/prebuilt-manifest.json
+            out/dist/PREBUILT-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Clean Apple devkit from the runner
+        if: always()
+        run: rm -rf inputs
+
+  build-installer:
+    name: Build installer.img (<= 96 MiB) + final compliance
+    needs: build-prebuilt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-dist
+          path: out/dist
+      - name: Verify prebuilt dist before embedding
+        run: |
+          python3 ci/package_prebuilt.py selfcheck --dist out/dist
+          python3 ci/compliance_check.py out/dist
+      - name: Fetch private installer inputs (kernel image / DTB / stock boot_a)
+        env:
+          INSTALLER_KERNEL_URL: ${{ secrets.INSTALLER_KERNEL_URL }}
+          INSTALLER_DTB_URL: ${{ secrets.INSTALLER_DTB_URL }}
+          STOCK_BOOT_A_URL: ${{ secrets.STOCK_BOOT_A_URL }}
+          INSTALLER_KERNEL_SHA256: ${{ vars.INSTALLER_KERNEL_SHA256 }}
+          INSTALLER_DTB_SHA256: ${{ vars.INSTALLER_DTB_SHA256 }}
+          STOCK_BOOT_A_SHA256: ${{ vars.STOCK_BOOT_A_SHA256 }}
+        run: bash ci/fetch-installer-inputs.sh
+      - name: "Build installer.img (installer-build/: hybrid stock .278 kernel or mainline)"
+        env:
+          INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'hybrid' }}
+        run: bash ci/build-installer.sh
+      - name: Compliance gate (final dist)
+        run: python3 ci/compliance_check.py out/dist
+      - name: Self-check final SUMS (with installer.img)
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "ci")
+          import package_prebuilt
+          entries = dict((n, d) for d, n in package_prebuilt.parse_sums(__import__("pathlib").Path("out/dist/PREBUILT-SHA256SUMS")))
+          assert "installer.img" in entries, "installer.img missing from SUMS"
+          print("SUMS entries:", sorted(entries))
+          PY
+      - name: Upload release dist (prebuilt + installer.img)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: out/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  stage-release:
+    name: Assemble user release bundle (entries + shared core + python-embed)
+    needs: build-installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: out/dist
+      - name: Stage release bundle (install.sh, install.cmd, installer/foxshuo, python-embed)
+        run: bash ci/stage-release.sh out/dist out/release
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: out/release/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release (tags only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: stage-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release
+      - name: Publish public artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "foxshuoInstaller $TAG" --generate-notes
+          gh release upload "$TAG" release/* --clobber
+          echo "published: $(ls release | tr '\n' ' ')"

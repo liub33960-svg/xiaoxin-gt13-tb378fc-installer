@@ -1,0 +1,868 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Single source of truth for Lenovo Xiaoxin Pad Pro GT 13 (TB378FC / "zhiyu", Qualcomm SM8750P).
+# Hardware facts verified against tb378fc-ubuntu (Linux 7.4 mainline DTS/patches),
+# zhiyu-macos, xiaoxin-gt13-tb378fc-macos, and stock Lenovo TB378FC rawprogram0.xml / DTBO.
+
+[project]
+name = "XiaoxinPad-Pro-GT13-macOS"
+product_zh = "联想小新平板 Pro GT 13"
+
+[board]
+name = "zhiyu"
+model = "Lenovo TB378FC"
+soc = "SM8750P"
+msm_id = [0x27f, 0x20000]
+gpu_chip_id = 0xffff44050001 # Adreno 830v1 (qcom,adreno-gmu-830.1)
+
+# Mac17,11 identity for the mac17j collection (macOS 27.3.1 / 26C91); board hardware comes from zhiyu.dts.
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+# The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+# The volume group of the System and Data volumes (image/build_volumes.py UUID['Data'] and XNU_OWNER_DATA_VOLUME_UUID).
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "025049414e01"
+
+[adt.chosen.asmb.u64]
+lp-sip0 = 2
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+no-effaceable-storage = 1
+
+[adt.product.u32]
+udid-version = 2
+
+[adt.product.string]
+product-name = "Lenovo Xiaoxin Pad Pro GT 13"
+product-soc-name = "Snapdragon 8 Elite"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+
+[adt.product.audio.u32]
+# For MobileGestalt: optional "Hey Siri" in Settings and macOS dual-mic/speaker acoustic tuning (AID44).
+supports-always-listening = 1
+supports-barge-in = 1
+acoustic-id = 44
+
+[usb.repeater]
+# SM8750 eUSB2 repeater tuning (amplitude, disconnect threshold, squelch, pre-emphasis).
+tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
+
+[usb.gadget]
+# The development gadget's USB name, and the MAC addresses of its network but their last byte.
+name = "zhiyu"
+mac = "02:50:49:41:4e"
+
+[usb.host]
+# SBU and D+/D- switch (qcom,wcd9390-usbss) on i2c3 (qup1_se3: SDA gpio44, SCL gpio45), supplied by L15B.
+sbu_i2c_address = 0x0e
+sbu_i2c_pins = [44, 45]
+# PMIC orientation output, high for reverse (verified against TB378FC stock DTBO & Linux DTS).
+orientation_gpio = 61
+trace_sdam_offset = 0x72
+
+[display.panel]
+model = "CSOT NT36526"
+chromaticity = { red = [0.680, 0.320], green = [0.265, 0.690], blue = [0.150, 0.060], white = [0.3127, 0.3290] }
+# Verified 13.0-inch 16:10 panel dimensions from tb378fc-ubuntu panel-novatek-nt36526.c (280x175 mm).
+size_mm = [280, 175]
+active = [3504, 2190]
+links = 2
+mode = "video"
+# Verified from panel-novatek-nt36526.c: DSC 1.2, 10 bpc, 8 bpp, slice 876x30, 2 slices/link,
+# first_line_bpg_offset = 13, rc_range_0_max_qp = 8, PPS sent before sleep-out (0x11) / display-on (0x29).
+dsc = { version = [1, 2], bpc = 10, bpp = 8, slice = [876, 30], slices_per_link = 2, block_prediction = true, first_line_bpg_offset = 13, rc_range_0_max_qp = 8, send_pps_before_sleep_out = true }
+# LP mode DCS init sequence sent on dual-DSI sync before PPS + 0x11 + 0x29.
+on_commands = [
+    [0xff, 0x20], [0xfb, 0x01], [0x78, 0xd3],
+    [0xff, 0x26], [0xfb, 0x01], [0x93, 0xf4], [0x94, 0xee],
+    [0x9a, 0x26, 0x4c, 0x26, 0x26],
+    [0x9b, 0x0f, 0x0f, 0x0f, 0x0f],
+    [0x9c, 0xad, 0x2c, 0xad, 0xad],
+    [0x9d, 0x10, 0x0f, 0x10, 0x10],
+    [0x9e, 0x19, 0x98, 0x19, 0x19],
+    [0xff, 0x23], [0xfb, 0x01], [0x89, 0xa4],
+    [0xff, 0xe0], [0xfb, 0x01], [0xbb, 0x00],
+    [0xff, 0xf0], [0xfb, 0x01], [0xe6, 0x02],
+    [0xff, 0x27], [0xfb, 0x01], [0xd0, 0x33], [0xd1, 0x05], [0xde, 0x41], [0xdf, 0x00],
+    [0xff, 0x25], [0xfb, 0x01], [0x19, 0x1f], [0x1c, 0x10],
+    [0xff, 0x10], [0xfb, 0x01],
+    [0x3b, 0x03, 0xe0, 0x1a, 0x04, 0x04, 0x00, 0x80, 0x36, 0xa1],
+    [0x60, 0x00],
+    [0x90, 0x03, 0x00],
+    [0x91, 0xab, 0xa8, 0x00, 0x1e, 0xd2, 0x00, 0x00, 0x00, 0x03, 0x68, 0x00, 0x0c, 0x03, 0x97, 0x02, 0x17],
+    [0x92, 0x10, 0xf0],
+    [0xb2, 0x91, 0x80],
+    [0xb3, 0x40],
+]
+off_commands_hs = true # 0x28 + 20ms + 0x10 + 120ms MUST be sent in HS mode while video runs
+
+# 120 Hz MUST stay index 0 (UEFI default & NativeGopDisplay kModes[0]).
+# All 4 modes align to ~183 MHz compressed DSI link clock for glitch-free seamless DFPS.
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [77, 16, 64]
+vertical = [26, 4, 220]
+
+[[display.panel.modes]]
+hz = 144
+horizontal_per_link = [60, 16, 16]
+vertical = [26, 4, 50]
+
+[[display.panel.modes]]
+hz = 90
+horizontal_per_link = [84, 16, 288]
+vertical = [26, 4, 157]
+
+[[display.panel.modes]]
+hz = 60
+horizontal_per_link = [77, 16, 64]
+vertical = [2466, 4, 220]
+
+[display.panel.power]
+vddio = "ldob12"
+vsp_gpio = 72
+vsn_gpio = 73
+reset_gpio = 98
+# Up: vddio + 2ms, VSP (gpio72) + 8ms, VSN (gpio73) + 120ms, then RESET_N high 1ms, low 3ms, high 10ms.
+on_ms = [2, 8, 120]
+reset_ms = [1, 3, 10]
+off_ms = [2, 3, 2]
+sleep_out_ms = 120
+display_on_ms = 20
+display_off_ms = 20
+sleep_in_ms = 120
+
+[display.hidpi]
+# Five exact 16:10 (8:5) Retina scaled modes for 3504x2190 (200% default = 1752x1095 logical points at 2x).
+vendor_id = 0x610
+product_id = 0x8750
+# The display's identity in macOS's saved arrangements.
+uuid = "4E474F50-4449-5350-0000-000000008750"
+logical_sizes = [[2192, 1370], [1968, 1230], [1752, 1095], [1536, 960], [1312, 820]]
+
+[display.external]
+# USB-C DisplayPort output (supports up to 5K 60Hz / 4K 120Hz with widebus 2px/clk + DP0 Audio).
+mixers = [4, 5]
+
+[display.backlight]
+# Dual Awinic AW99706B controllers on Lenovo TB378FC:
+#   Master: QUP2 SE2 (i2c@888000, GPIO 8/9), addr 0x76, HWEN GPIO 88
+#   Slave:  QUP2 SE0 (i2c@880000, GPIO 0/1), addr 0x76, shares master HWEN
+controller = "aw99706"
+tlmm = 0x0f100000
+master_se_base = 0x00888000
+slave_se_base = 0x00880000
+i2c_pins = [[8, 9], [0, 1]]
+address = 0x76
+hwen_gpio = 88
+min_brightness = 41
+default_brightness = 100
+max_brightness = 4095
+
+[tlmm]
+# Verified from tb378fc-ubuntu sm8750-lenovo-tb378fc.dts: gpio-reserved-ranges = <36 4>, <74 1>.
+reserved_ranges = [[36, 4], [74, 1]]
+
+[wifi]
+chip = "WCN7860"
+wlan_en = 16
+sw_ctrl = 18
+perst = 102
+clkreq = 103
+wake = 104
+bt_en = [5, 3]
+# Default power-save off on TB378FC WCN7860 to prevent downlink stalls (runtime-overridable via boot-arg).
+default_power_save = 0
+
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l3f_1p8"
+resource = "ldof3"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l2f_1p2"
+resource = "ldof2"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s4d_0p85"
+resource = "smpd4"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1036
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s5f_0p85"
+resource = "smpf5"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7i_1p2"
+resource = "smpi7"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s3g_1p8"
+resource = "smpg3"
+initial_mode = "hpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l1f_0p88"
+resource = "ldof1"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l3g_1p2"
+resource = "ldog3"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1256
+
+# Stock Lenovo TB378FC ZUXOS 2.0.10.252 WCN7860 firmware digests (extracted locally from user device / ROM).
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6967360
+sha256 = "fec2c8d5354d4b3686ac5a6f06f96e29ec2f645bbc374d7bf3dce55e3ef8e476"
+sbl_sha256 = "b2e283d463ff79d42f9df8cac1a1307ae417678e689239dec61abb379bf34a8c"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 290816
+sha256 = "9ce44f8aca32e357d89cff23e8124e78fc34389574e8e788b2d36d9ffea6bdf7"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+size = 61440
+sha256 = "657eb8f5eaa37571c5926860e88555a4a28d2fbf9b88bb674bf1c65d2f8876d2"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"
+size = 125420
+sha256 = "6f4eb8ac8f9ab51e5c0e51db86abeda521f7426c8b34ab9c03ad7f8fa07b9d0b"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+size = 24278
+sha256 = "2975441aecd84713f79a66d821b214493d6fb17adf2a1772dabbdca07b02d1bb"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+
+[adsp]
+# Verified against TB378FC DTS (adspslpi size 0x3a80000, distinct from OnePlus 0x5080000).
+image_base = 0x9ee00000
+image_size = 0x03a80000
+dtb_base = 0x9ed80000
+dtb_size = 0x80000
+smem = 0x81d00000
+smem_size = 0x200000
+mutex = 0x01f43000
+ipcc = 0x00406000
+aoss = 0x0c300000
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): names the SoCCP image while it starts (between USB trace 0x72..0x74 and alarm_log 0x76).
+soccp_sdam_offset = 0x75
+
+[audio]
+# Quad Awinic AW88480 SmartPAs on GPIO-I2C / QUP1 SE5 (0xa94000, GPIO 52/53), 4-slot TDM0 (GPIO 121..124).
+amp = "aw88480"
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
+amp_i2c_base = 0x00a94000
+i2c_pins = [[52, 53]]
+amp_addresses = [0x35, 0x34, 0x36, 0x37]
+amp_reset_gpios = [128, 106, 120, 108]
+amp_channels = [[0, 1, 2, 3]]
+link_pins = [121, 122, 123, 124]
+link_slots = 4
+slot_width = 32
+sample_rate = 48000
+# 4-channel Q14 AudioReach MFC identity mixing table (1 rule, 4 out x 4 in, 56 bytes):
+#   out_ch_map = [FL(1), FR(2), LS(4), RS(5)], in_ch_map = [FL(1), FR(2), LS(4), RS(5)]
+#   matching ar_channel_map(4) in Sm8750AudioReach.c:146; diagonal Q14 unity (0x4000 = 1.0).
+speaker_mix = [
+    0x00000001, 0x00040004,
+    0x00020001, 0x00050004,
+    0x00020001, 0x00050004,
+    0x00004000, 0x00000000,
+    0x40000000, 0x00000000,
+    0x00000000, 0x00004000,
+    0x00000000, 0x40000000,
+]
+# Stereo source per playback PCM channel at CGDisplayRotation angle (0=left, 1=right)
+# matching tb378fc-ubuntu quad speaker rotation mapping.
+speaker_route = [
+    [0, 1, 0, 1],  # 0 degrees (landscape)
+    [1, 1, 0, 0],  # 90 degrees
+    [1, 0, 1, 0],  # 180 degrees
+    [0, 0, 1, 1],  # 270 degrees
+]
+
+[audio.capture]
+channels = 2
+tx_master = 0x07630000
+rx_master = 0x06ad0000
+tx_macro = 0x06ae0000
+rx_macro = 0x06ac0000
+va_macro = 0x07660000
+lpi = 0x07760000
+tx_clock_pin = 0
+tx_data_pins = [1, 2, 14]
+rx_clock_pin = 3
+rx_data_pins = [4, 5]
+reset_pin = 101
+tx_uid = 3
+rx_uid = 4
+manufacturer = 0x0217
+part = 0x010e
+tx_dout_ports = 1
+# Master DP2 (0x1224, SWR_MIC0..3) at 2.4 MHz PDM (interval=1, ADC_DEFAULT mode),
+# live-verified on TB378FC macOS with WCD9390 AMIC1->ADC1->DEC0 and AMIC4->ADC3->DEC1.
+tx_port_mapping = [2, 2, 3, 4]
+tx_sample_interval = [0, 1, 1, 3, 3]
+tx_offset1 = [0, 0, 0, 1, 1]
+tx_offset2 = [0, 0, 0, 0, 0]
+tx_lane = [255, 1, 2, 0, 0]
+micbias_mv = 1800
+adc_gain = 13
+decimator_gain_db = 24
+# Left: AMIC1 -> ADC1 -> MICBIAS1 -> DEC0; Right: AMIC4 -> ADC3 -> MICBIAS4 -> DEC1.
+paths = [[1, 1, 1, 0], [4, 3, 4, 1]]
+supply_names = ["bobb1", "ldob15", "ldoi2"]
+supply_mv = [0, 1800, 1200]
+ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+
+[power]
+# Standard SM8750 qcom_battmgr (Lenovo TB378FC): NO OnePlus SC8547A charge pump, NO CPS8601 pen charger.
+# Verified stock FirmwareChargeLimitUA = 9400000 uA (9.4 A) from live TB378FC ioreg telemetry.
+battery_layout = "lenovo-zhiyu"
+stock_charge_limit_ua = 9400000
+fixed_pd_mv = 9000
+fixed_pd_max_input_ua = 3000000
+pump_source_5v_input_ua = 2000000
+otg_boost_ma = 1250
+glink_channel = "PMIC_RTR_ADSP_APPS"
+ucsi_connector = 1
+
+[power.cell]
+# Single-cell 11803 mAh Li-ion pack (Lenovo TB378FC).
+series = 1
+capacity_mah = 11803
+temp_bounds = [-100, 0, 50, 120, 160, 350, 450, 530]
+fv_mv = [4480, 4480, 4480, 4480, 4480, 4480, 4450, 4130, 4130]
+full_mv = [4430, 4430, 4430, 4430, 4430, 4430, 4400, 4080, 4080]
+recharge_mv = [0, 4180, 4280, 4380, 4380, 4380, 4350, 4030, 0]
+full_ma = 590
+full_count = 5
+unqualified_fv_mv = 3980
+unqualified_full_mv = 3930
+unqualified_recharge_mv = 3680
+unqualified_ma = 500
+overvoltage_mv = 4600
+aged_cycles = [400, 800]
+aged_drop_mv = [20, 40]
+ffc_temp_bounds = [120, 210, 350, 440]
+ffc_skip_mv = 4475
+ffc_fv_mv = 4600
+ffc_ma = [1500, 1000]
+ffc_full_mv = [[4520, 4520, 4520], [4520, 4520, 4520]]
+ffc_full_ma = [1300, 900]
+
+[power.wired]
+# Standard PMIC wired charge-current table for PMIC-only/ADSP-managed charging (max 9.4 A).
+# Layout: fcc_ma[gear (0=Low,1=High)][charger (0=Other,1=Sdp,2=Cdp,3=Fast)][temp_region (0..8)].
+gear_mv = 4200
+gear_drop_mv = [50, 50, 50, 50, 50, 50, 50, 50, 50]
+fcc_ma = [
+    [
+        [0, 1500, 2000, 2000, 2000, 2000, 2000, 1500, 0],
+        [0,  500,  500,  500,  500,  500,  500,  500, 0],
+        [0, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 0],
+        [0, 1500, 3500, 6000, 9400, 9400, 6000, 2500, 0],
+    ],
+    [
+        [0, 1200, 1800, 2000, 2000, 2000, 1800, 1200, 0],
+        [0,  500,  500,  500,  500,  500,  500,  500, 0],
+        [0, 1200, 1500, 1500, 1500, 1500, 1500, 1200, 0],
+        [0, 1200, 2800, 4500, 7000, 7000, 4500, 1800, 0],
+    ],
+]
+
+[thermal]
+# Verified against TB378FC stock-runtime-fdt.dts vadc@9000 (pmih0108 SID 7).
+connectors = [
+    { name = "usb-connector", label = "pmih0108_usb1_conn_therm", reg = 0x747, gen = 4, decimation = 1360, settle_us = 200 },
+    { name = "battery-connector", label = "pmih0108_batt_pack_therm", reg = 0x744, gen = 4, decimation = 1360, settle_us = 200 },
+]
+
+[desktop]
+# Written to /Library/Preferences/com.apple.keyboardtype.plist ("<PID>-<VID>-0" = 40 ANSI):
+#   - Lenovo TB378FC Pogo Keyboard: VID 0x17ef (6127), PID 0x62b2 (25266)
+#   - UniXNU USB gadget keyboard:   VID 0x1af4 (6900), PID 0x5055 (20565)
+#   - VirtualKbdHID (zero-TCC OSK): VID 0x1af4 (6900), PID 0x4b42 (19266)
+keyboard_types = { "25266-6127-0" = 40, "20565-6900-0" = 40, "19266-6900-0" = 40 }
+
+[keyboard]
+# Lenovo TB378FC magnetic pogo keyboard & clickpad (tb378fc-ubuntu patches 0015/0018/0019):
+#   QUPv3 WRAP1 SE2 (serial@a88000, SPI 355), 921600 8N1, half-duplex tx-en GPIO 29 (450 us delay),
+#   power-en GPIO 81, plug-detect GPIO 31 (active-low), wake GPIO 87 (active-low).
+vid = 0x17ef
+pid = 0x62b2
+touchpad_x_max = 3211
+touchpad_y_max = 1879
+touchpad_counts_per_mm = 32
+uart = 0x00a88000
+wrapper = 0x00ac0000
+gcc = 0x00100000
+tlmm = 0x0f100000
+uart_spi = 355
+tx_pin = 42
+rx_pin = 43
+direction_pin = 29
+tx_en_delay_us = 450
+supply_pin = 81
+detect_pin = 31
+wake_pin = 87
+baud = 921600
+# GCC QUPv3 WRAP1 + SE2 clock controls (Linux drivers/clk/qcom/gcc-sm8750.c):
+#   vote_register 0x52008: bits 18..21 = wrap1 core_2x/core/m_ahb/s_ahb, bit 24 = wrap1_s2
+#   halt_regs: core 0x23148, s_ahb 0x23144, m_ahb 0x23140, core_2x 0x2315c, s2 0x1827c
+#   s2_clk_src: read-only post-divider 0x1828c fed by wrap1_qspi_ref_clk_src RCG 0x188c0
+vote_register = 0x52008
+wrapper_vote_shift = 18
+core_cbcr = 0x23148
+s_ahb_cbcr = 0x23144
+m_ahb_cbcr = 0x23140
+core_2x_cbcr = 0x2315c
+engine_cbcr = 0x1827c
+engine_vote_bit = 24
+engine_rcg = 0x188c0
+engine_postdiv_reg = 0x1828c
+smmu = 0x15000000
+smmu_size = 0x100000
+# Linux arch/arm64/boot/dts/qcom/sm8750.dtsi qupv3_1 (geniqup@ac0000): iommus = <&apps_smmu 0xa3 0x0>.
+wrapper_sid = 0x0a3
+
+[keyboard.layout]
+# Swap Windows-ordered Alt/GUI to Mac Command/Option on both sides of Space.
+modifiers = { 0xe2 = 0xe3, 0xe3 = 0xe2, 0xe6 = 0xe7, 0xe7 = 0xe6, 0xe4 = 0xe6 }
+fn_key = 0x72
+fn_keys = { 0x68 = 0x3c, 0x6b = 0x3d, 0x6c = 0x3d, 0x46 = 0x3e, 0x73 = 0x3f, 0x2a = 0x4c, 0x50 = 0x4a, 0x4f = 0x4d, 0x52 = 0x4b, 0x51 = 0x4e }
+fn_consumer = { 0x70 = 0x3a, 0x6f = 0x3b, 0x391 = 0x3c, 0x392 = 0x3d, 0x38e = 0x3f, 0xb6 = 0x40, 0xcd = 0x41, 0xb5 = 0x42, 0xe2 = 0x43, 0xea = 0x44, 0xe9 = 0x45 }
+consumer_keys = { 0x224 = 0x29 }
+# Lenovo TB378FC custom consumer usages (0x38e..0x39d) mapped to standard macOS HID Consumer usages.
+consumer_map = { 0x38e = 0x19e, 0x390 = 0x29d, 0x393 = 0x221, 0x394 = 0x29f }
+
+[input]
+# Inverted relative to OnePlus erhai: on TB378FC PON RESIN = VolDown, PM8550 GPIO6 = VolUp.
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_down_bit = 0x40
+pon_vol_up_bit = 0x00
+gpio_ppid = 0x18d
+gpio_vol_up_bit = 0x01
+gpio_vol_down_bit = 0x00
+# Power + VolDown (PON RESIN, HidReports.h kKeyVolumeDown = 0x04) triggers screenshot chord.
+near_volume_bit = 0x04
+
+[touch]
+# Novatek NT36526E-THP SPI touchscreen + AP501U 4096-level active stylus (QUP1 SE4, GPIO 48..51, IRQ 162).
+controller = "novatek,nt36526e-thp"
+tlmm = 0x0f100000
+spi_base = 0x00a90000
+spi_pins = [48, 49, 50, 51]
+irq = 162
+spi_max_hz = 9600000
+raw_x_max = 21900
+raw_y_max = 35040
+rotation = 3
+pen_support = true
+
+[sdhc]
+# Built-in microSD slot (SM8750 SDHC2 @ 0x08804000) routed via BayHub BH201 level-shifter/redriver.
+# CRITICAL: ONLY control ldob9 (vmmc 2.96V); NEVER touch ldob8 (reserved exclusively for rear camera OV13B10 AVDD).
+# Upgraded to TB378FC stock-speed 202.0 MHz SDR104 + 64-bit ADMA2 v3 (drivers/common/ramblock/EldenSdhc.h):
+# gcc_gpll4 (808 MHz, srcSel=5, hid=7), CMD11 1.8V switch, DLL lock bit 7 + CDR_EN, CMD19 tuning, SMMU SID 0x540 + dc civac.
+base = 0x08804000
+cd_gpio = 55
+cd_active_high = true
+vmmc_resource = "ldob9"
+vmmc_mv = 2960
+external_fb_clk = true
+drive_strength_ma = 4
+max_freq_hz = 202000000
+block_bytes = 262144
+skip_hs_cmd6 = false
+adma2_64bit = true
+smmu_sid = 0x540
+
+[rtc]
+# pmk8550_sdam_2 rtc-offset@60 (keeping 0x68..0x6f free for sleep forensics).
+sdam_offset = 0x60
+
+[reset]
+cause_record = true
+panic_record_offset = 0x20100
+
+[sleep]
+# Cover Hall sensor is on ADSP SSC (no AP-side Hall or PDC keyboard wake GPIO).
+sdam_poll_offset = 0x68
+
+[video]
+carveout_base = 0x9c300000
+carveout_size = 0x800000
+firmware_name = "qcom/sm8750/zhiyu/vpu35_4v.mbn"
+firmware_path = "Sm8750Video/vpu35_4v.mbn"
+
+[sensors]
+# Verified against tb378fc-ubuntu & zhiyu-macos (landscape-native TB378FC IMU orientation).
+mount_matrix = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]]
+light = "ambient_light"
+context_bank = 3
+stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
+esp_label = "macos_esp"
+esp_path = "EFI/DARWIN/zhiyu-sensors.pack"
+reserved = [
+    ["gunyah-hyp", 0x80000000, 0xe00000],
+    ["cpusys-vm-mem", 0x80e00000, 0x40000],
+    ["cpucp", 0x81200000, 0x200000],
+    ["xbl-dtlog", 0x81a00000, 0x40000],
+    ["aop-image", 0x81c00000, 0x60000],
+    ["aop-cmd-db", 0x81c60000, 0x20000],
+    ["aop-tme-uefi-merged", 0x81c80000, 0x74000],
+    ["smem", 0x81d00000, 0x200000],
+    ["pdp-ns-shared", 0x81f00000, 0x100000],
+    ["cpucp-scandump", 0x82000000, 0x380000],
+    ["adsp-mhi", 0x82380000, 0x20000],
+    ["soccp-sdi", 0x823a0000, 0x40000],
+    ["pmic-minii-dump", 0x823e0000, 0x80000],
+    ["pvmfw", 0x824a0000, 0x100000],
+    ["global-sync", 0x82600000, 0x100000],
+    ["tz-stat", 0x82700000, 0x100000],
+    ["qdss", 0x82800000, 0x2000000],
+    ["dsm-partition-1", 0x84a00000, 0x4900000],
+    ["dsm-partition-2", 0x89300000, 0xa80000],
+    ["mpss", 0x8ba00000, 0xf600000],
+    ["q6-mpss-dtb", 0x9b000000, 0x80000],
+    ["ipa-fw", 0x9b080000, 0x10000],
+    ["ipa-gsi", 0x9b090000, 0xa000],
+    ["gpu-micro-code", 0x9b09a000, 0x2000],
+    ["spss", 0x9b0a0000, 0x1e0000],
+    ["spu-tz-shared", 0x9b280000, 0x40000],
+    ["spu-modem-shared", 0x9b2c0000, 0x40000],
+    ["camera", 0x9b300000, 0x800000],
+    ["camera-2", 0x9bb00000, 0x800000],
+    ["video", 0x9c300000, 0x800000],
+    ["cvp", 0x9cb00000, 0x700000],
+    ["cdsp", 0x9d200000, 0x1900000],
+    ["q6-cdsp-dtb", 0x9eb00000, 0x80000],
+    ["soccp", 0x9ec00000, 0x180000],
+    ["q6-adsp-dtb", 0x9ed80000, 0x80000],
+    ["adspslpi", 0x9ee00000, 0x3a80000],
+    ["xbl-ramdump", 0xb8000000, 0x1c0000],
+    ["ramoops", 0xc2000000, 0x400000],
+    ["hwfence-shbuf", 0xd4e23000, 0x2dd000],
+    ["tz-merged", 0xd8000000, 0x600000],
+    ["trust-ui-vm", 0xf3800000, 0x4400000],
+    ["oem-vm", 0xf7c00000, 0x4c00000],
+    ["splash-region", 0xfc800000, 0x2b00000],
+    ["llcc-lpi", 0xff800000, 0x800000],
+]
+
+# PM8550 rear flash LED (tb378fc-ubuntu DTS: led-sources = <1>, <4> -> channel mask 0x09, 200 mA max).
+[adt.chosen.erhai-torch.u64]
+sid = 1
+base = 0xee00
+channel-mask = 0x09
+max-milliamps = 200
+spmi-core = 0x0c400000
+spmi-config = 0x0c42d000
+spmi-observer = 0x0c440000
+spmi-channels = 0x0c500000
+
+# Verified from tb378fc-ubuntu sm8750-lenovo-tb378fc-camera.dtsi:
+#   Rear:  OV13B10 (13MP, CCI0 bus0 @ 0x36, GPIO 113/114, MCLK3 GPIO92 @ 19.2MHz, RST GPIO11, CSIPHY5 @ 560MHz)
+#          + DW9807 VCM autofocus (@ 0x0c, ldob16 2.8V, focus range 0..400)
+#   Front: GC08A8  (8MP,  CCI1 bus0 @ 0x31, GPIO 117/118, MCLK4 GPIO93 @ 19.2MHz, RST GPIO7,  CSIPHY1 @ 336MHz)
+#   Pure Qualcomm SPMI PMIC regulators (NO external WL2868C); shared CSIPHY rails (ldog3/ldof1/ldoi3) are ON-only.
+[camera]
+chips = ["ZhiyuSensors.h"]
+
+[camera.rails]                   # cmd-db name = [SPMI SID, LDO number, minimum millivolts]
+ldob11 = [1, 11, 1200]
+ldob10 = [1, 10, 1800]
+ldob8 = [1, 8, 2800]
+ldoi1 = [8, 1, 1200]
+ldob7 = [1, 7, 2800]
+ldob16 = [1, 16, 2800]
+ldog3 = [6, 3, 1200]
+ldof1 = [5, 1, 880]
+ldoi3 = [8, 3, 880]
+
+[[camera.sensor]]
+position = "rear"
+chip = "OV13B10"
+bus = "cci"
+cci_master = 0
+address = 0x36
+sda = 113
+scl = 114
+mclk = 3
+mclk_gpio = 92
+reset_gpio = 11
+phy = 5
+mount = 0
+supplies = { dovdd = "ldob10", dvdd = "ldob11", avdd = "ldob8" }
+phy_supplies = ["ldoi3", "ldog3"]
+lens = { driver = "DW9807", address = 0x0c, eeprom = 0x50, supply = "ldob16" }
+
+[[camera.sensor]]
+position = "front"
+chip = "GC08A8"
+bus = "gpio"
+address = 0x31
+sda = 117
+scl = 118
+mclk = 4
+mclk_gpio = 93
+reset_gpio = 7
+phy = 1
+mount = 0
+supplies = { dovdd = "ldob10", dvdd = "ldoi1", avdd = "ldob7" }
+phy_supplies = ["ldof1", "ldog3"]
+
+[gpu]
+# Auto-scale total cap to 75% of physical RAM across 8 GB / 12 GB SKUs; reserve 1536 MiB for WindowServer.
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+
+# Stock Lenovo TB378FC LUN0 GPT layout (256 GB UFS 4.0, 4096 B sectors, verified from rawprogram0.xml & live device).
+# Entries 1..17 (LBA 6..6365607) are Lenovo protected partitions — NEVER overwrite them.
+# Dual/triple-boot partitions MUST be carved from userdata (>= LBA 6365608).
+[installer]
+disk = "/dev/disk/internal"
+sector_bytes = 4096
+disk_sectors = 61390848
+other_disk_sectors = [123871232] # 512 GB SKU headroom if released
+last_usable_lba = 61390842
+alignment_bytes = 8388608
+android_gib = 64
+linux_root_gib = 48
+macos_nvram_mib = 8
+macos_gib = 64
+usb_vendor = "0x1d6b"
+usb_product = "0x0104"
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 773
+name = "proinfo"
+type = "1DFD76D9-7E4F-434B-9DC6-28F9C983CD91"
+
+[[installer.protected]]
+number = 2
+first = 774
+last = 901
+name = "lenovolock"
+type = "CBFB84FE-2179-43E2-BCAF-49C5CD50F79B"
+
+[[installer.protected]]
+number = 3
+first = 902
+last = 77701
+name = "lenovocust"
+type = "AF02CEE5-F4E0-48EA-8009-0147B8979F92"
+
+[[installer.protected]]
+number = 4
+first = 77702
+last = 81797
+name = "lenovoraw"
+type = "5594C694-C871-4B5F-90B1-690A6F68E0F7"
+
+[[installer.protected]]
+number = 5
+first = 81798
+last = 81799
+name = "ssd"
+type = "2C86E742-745E-4FDD-BFD8-B6A7AC638772"
+
+[[installer.protected]]
+number = 6
+first = 81800
+last = 89991
+name = "persist"
+type = "6C95E238-E343-4BA8-B489-8681ED22AD0B"
+
+[[installer.protected]]
+number = 7
+first = 89992
+last = 90247
+name = "misc"
+type = "82ACC91F-357C-4A68-9C8F-689E1B1A23A1"
+
+[[installer.protected]]
+number = 8
+first = 90248
+last = 90375
+name = "keystore"
+type = "DE7D4029-0F5B-41C8-AE7E-F6C023A02B33"
+
+[[installer.protected]]
+number = 9
+first = 90376
+last = 90503
+name = "frp"
+type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
+
+[[installer.protected]]
+number = 10
+first = 90504
+last = 5988743
+name = "super"
+type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+[[installer.protected]]
+number = 11
+first = 5988744
+last = 5988759
+name = "vbmeta_system_a"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+
+[[installer.protected]]
+number = 12
+first = 5988760
+last = 5988775
+name = "vbmeta_system_b"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 13
+first = 5988776
+last = 6005159
+name = "metadata"
+type = "988A98C9-2910-4123-AAEC-1CF6B1BC28F9"
+
+[[installer.protected]]
+number = 14
+first = 6005160
+last = 6070695
+name = "rawdump"
+type = "66C9B323-F7FC-48B6-BF96-6F32E335A428"
+
+[[installer.protected]]
+number = 15
+first = 6070696
+last = 6103463
+name = "pstoredump"
+type = "71D24153-E4E2-4275-815C-08E10959803B"
+
+[[installer.protected]]
+number = 16
+first = 6103464
+last = 6234535
+name = "dataext_a"
+type = "A0F09A3A-2626-591D-9933-ED779B664CEF"
+
+[[installer.protected]]
+number = 17
+first = 6234536
+last = 6365607
+name = "dataext_b"
+type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+
+[[variants]]
+name = "tb378fc"
+product = "Lenovo Xiaoxin Pad Pro GT 13"
+project_ids = ["TB378FC", "zhiyu"]
+super_last_lba = 5988743
+
+[boot]
+unused_reservations = ["qdss", "dsm-partition-1", "dsm-partition-2", "mpss"]
+socs = [[0x27f, 0x10000], [0x27f, 0x20000], [0x100027f, 0x10000], [0x100027f, 0x20000]]
+
+[boot.stage0]
+mailbox_base = 0x9cb00000
+sdam_ppid = 0x071
+# Lenovo TB378FC XBL/ABL clears SDAM2 0x50..0x51 across EfiResetCold; 0x64..0x65 sits between
+# proven-persistent RTC (0x60..0x63) and sleep forensics (0x68..0x6f) and survives cold resets.
+sdam_offset = 0x64
+sdam_stage_offset = 0x70
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+kernel_load = 0x80008000
+initrd_top = 0xa0000000
+dtb_window = 0x00400000
+boot_bytes = 0x6000000
+charger_bootargs = ["androidboot.mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+
+[boot.firmware]
+base = 0xA7000000
+size = 0x2A8000
+# Verified 8GB/12GB-safe 4 MiB ramoops region from tb378fc-ubuntu DTS (ramoops@c2000000).
+ramoops_base = 0xC2000000
+console_offset = 0x0
+console_size = 0x1E0000
+secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+
+[boot.menu]
+reboot_reason_ppid = 0x071
+reboot_reason_offset = 0x48
+reboot_reason_shift = 1
+reboot_mode_bootloader = 0x02

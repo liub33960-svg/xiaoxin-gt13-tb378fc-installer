@@ -1,0 +1,733 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""CI tooling tests: devkit key helper, compliance gate, deterministic prebuilt packaging."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+V2 = HERE.parent
+CI = V2 / "ci"
+sys.path.insert(0, str(CI))
+
+import compliance_check as cc  # noqa: E402
+import host_tools as ht  # noqa: E402
+import package_prebuilt as pp  # noqa: E402
+
+HAVE_ZSTD = bool(shutil.which("zstd"))
+HAVE_LZ4 = bool(shutil.which("lz4"))
+
+
+def make_stage(root: Path) -> Path:
+    stage = root / "stage"
+    (stage / "kernel").mkdir(parents=True)
+    (stage / "kernel" / "kernel.macho").write_bytes(b"\xcf\xfa\xed\xfe" + b"K" * 128)
+    nk = stage / "kexts" / "native-kexts"
+    nk.mkdir(parents=True)
+    for name in ("KextA", "KextB", "KextC"):
+        (nk / name).write_bytes(b"O" * 64)          # object without extension (upstream layout)
+        (nk / (name + ".json")).write_text(json.dumps({"name": name}))
+    (nk / "KextB.o").write_bytes(b"O" * 64)          # alternative .o naming also accepted
+    (nk / "Unlinked.json").write_text("{}")           # descriptor without object -> reported, not counted
+    (stage / "userland" / "TurnipMetal").mkdir(parents=True)
+    (stage / "userland" / "TurnipMetal" / "libvulkan.dylib").write_bytes(b"V" * 32)
+    (stage / "userland" / "host-tools").mkdir()
+    (stage / "userland" / "host-tools" / "mkapfs").write_bytes(b"#!/bin/sh\n")
+    boot = stage / "boot"
+    boot.mkdir(parents=True)
+    for name, data in {
+        "stage0_bento_zhiyu.bin": b"\x00" * 32, "zhiyu-xnu-shim.bin": b"ARMd" + b"\x00" * 60,
+        "zhiyu.hw.dtb": b"\xd0\x0d\xfe\xed" + b"\x00" * 32, "avbtool.py": b"# avbtool\n",
+        "avb_testkey_rsa4096.pem": b"-----BEGIN PRIVATE KEY-----\n",
+        "menu_macos.rgb565": b"M" * 64, "menu_android.rgb565": b"A" * 64,
+    }.items():
+        (boot / name).write_bytes(data)
+    return stage
+
+
+class KeysTests(unittest.TestCase):
+    def test_keys_from_pins(self):
+        proc = subprocess.run([sys.executable, str(CI / "keys.py")], capture_output=True, text=True, check=True)
+        vals = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+        self.assertEqual(vals["ios_dir"], "iPhoneOS26.5.sdk")
+        self.assertEqual(vals["kdk_key"], "zhiyu-devkit-kdk-26.5.2-25F84-v1")
+        self.assertEqual(len(vals["kdk_sha"]), 64)
+        self.assertTrue(vals["ios_key"].startswith("zhiyu-devkit-ios-"))
+        proc = subprocess.run([sys.executable, str(CI / "keys.py"), "--get", "macos_dir"],
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(proc.stdout.strip(), "MacOSX26.1.sdk")
+
+
+class ComplianceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_ci_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_clean_stage_passes(self):
+        report = cc.scan_path(make_stage(self.tmp))
+        self.assertTrue(report["ok"], report["violations"])
+
+    def test_forbidden_names_by_rule(self):
+        cases = {
+            "lib/regdb.bin": "STOCK-FIRMWARE",
+            "lib/amss20.bin": "STOCK-FIRMWARE",
+            "lib/gen80000_zap.mbn": "STOCK-FIRMWARE",
+            "lib/vpu35_4v.mbn": "STOCK-FIRMWARE",
+            "lib/sm8750-sensors.pack": "STOCK-FIRMWARE",
+            "fw/adsp.mdt": "STOCK-FIRMWARE",
+            "icu/iPhoneOS26.5.sdk/SDKSettings.json": "APPLE-SDK-FILE",
+            "img/foo.dmg": "APPLE-OS-IMAGE",
+            "img/foo.ipsw": "APPLE-OS-IMAGE",
+            "img/kernelcache.release.mac17j": "KERNELCACHE",
+            "img/dyld_shared_cache_arm64e": "KERNELCACHE",
+            "id/IDENTITY.BIN": "IDENTITY",
+            "id/persist.img": "IDENTITY",
+        }
+        for name, rule in cases.items():
+            rules = [v["rule"] for v in cc.check_name(name)]
+            self.assertIn(rule, rules, f"{name}: {rules}")
+
+    def test_allowed_names(self):
+        for name in ("menu_macos.rgb565", "menu_android.rgb565", "avb_testkey_rsa4096.pem",
+                     "avbtool.py", "stage0_bento_zhiyu.bin", "kernel.macho", "native-kexts/ErhaiAdsp"):
+            self.assertEqual(cc.check_name(name), [], name)
+
+    def test_content_build_path_and_forbidden_text(self):
+        self.assertTrue(cc.check_content("x.bin", b"/Users/alice/projects/zhiyu/file"))
+        self.assertTrue(cc.check_content("x", b"prefix /home/runner/work/repo/x suffix"))
+        self.assertEqual(cc.check_content("x", b"/user/home/not-a-home-path"), [])
+        self.assertEqual(cc.check_content("x", b"/Users/"), [])  # no username after /Users/
+        hits = cc.check_content("x", b"my serial is SECRET123", forbidden_text=(b"SECRET123",))
+        self.assertEqual([v["rule"] for v in hits], ["FORBIDDEN-TEXT"])
+
+    def test_tree_scan_detects_nested_violation(self):
+        stage = make_stage(self.tmp)
+        (stage / "userland" / "wifi").mkdir()
+        (stage / "userland" / "wifi" / "bdwlan.elf").write_bytes(b"\x7fELF" + b"\x00" * 16)
+        report = cc.scan_path(stage)
+        self.assertFalse(report["ok"])
+        self.assertEqual({v["rule"] for v in report["violations"]}, {"STOCK-FIRMWARE"})
+
+    def test_dir_named_like_sdk_flagged(self):
+        (self.tmp / "MacOSX26.1.sdk").mkdir()
+        (self.tmp / "MacOSX26.1.sdk" / "x").write_bytes(b"1")
+        report = cc.scan_path(self.tmp)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any(v["rule"] == "APPLE-SDK-FILE" for v in report["violations"]))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_tar_and_tar_zst_scan(self):
+        stage = make_stage(self.tmp)
+        tar = self.tmp / "clean.tar"
+        with __import__("tarfile").open(tar, "w") as tf:
+            tf.add(stage / "kernel" / "kernel.macho", arcname="kernel.macho")
+        self.assertTrue(cc.scan_tar(tar)["ok"])
+        zst = self.tmp / "clean.tar.zst"
+        with open(tar, "rb") as src, open(zst, "wb") as dst:
+            subprocess.run(["zstd", "-q", "-T0", "-c"], stdin=src, stdout=dst, check=True)
+        self.assertTrue(cc.scan_tar(zst)["ok"], cc.scan_tar(zst)["violations"])
+        # a forbidden member inside the archive is caught without extracting
+        bad = self.tmp / "bad.tar"
+        with __import__("tarfile").open(bad, "w") as tf:
+            tf.add(stage / "kernel" / "kernel.macho", arcname="ok/kernel.macho")
+            info = __import__("tarfile").TarInfo("fw/regdb.bin")
+            info.size = 4
+            tf.addfile(info, __import__("io").BytesIO(b"data"))
+        report = cc.scan_tar(bad)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["violations"][0]["rule"], "STOCK-FIRMWARE")
+
+    def test_pycache_and_pyc_are_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            # a .pyc embeds the build host's absolute source path -> must NOT trip BUILD-PATH
+            (cache / "mod.cpython-313.pyc").write_bytes(b"\xcb\r\r\n" + b"/Users/someone/proj/mod.py\x00")
+            (root / "loose.pyc").write_bytes(b"/Users/someone/proj/other.py")
+            res = cc.scan_tree(root)
+            self.assertTrue(res["ok"], res["violations"])
+            self.assertEqual(res["files"], 0)
+            # the same text in a real file is still a violation
+            (root / "notes.txt").write_text("built in /Users/someone/proj\n")
+            res = cc.scan_tree(root)
+            self.assertFalse(res["ok"])
+            self.assertEqual([v["rule"] for v in res["violations"]], ["BUILD-PATH"])
+
+    def test_pycache_inside_tar_is_ignored(self):
+        import io as _io, tarfile as _tarfile
+        with tempfile.TemporaryDirectory() as td:
+            tar_path = Path(td) / "pkg.tar"
+            with _tarfile.open(tar_path, "w") as tf:
+                for name, data in (("pkg/__pycache__/x.pyc", b"/Users/me/x.py"), ("pkg/mod.py", b"print(1)\n")):
+                    info = _tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, _io.BytesIO(data))
+            res = cc.scan_path(tar_path)
+            self.assertTrue(res["ok"], res["violations"])
+            self.assertEqual(res["files"], 1)
+
+    def test_real_files_pass(self):
+        # our own tooling / key / board resources are clean
+        for rel in ("resources", "ci", "pins", "installer-build", "src"):
+            report = cc.scan_path(V2 / rel)
+            self.assertTrue(report["ok"], f"{rel}: {report['violations'][:3]}")
+
+    def test_cli_exit_codes(self):
+        stage = make_stage(self.tmp)
+        proc = subprocess.run([sys.executable, str(CI / "compliance_check.py"), str(stage)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        (stage / "userland" / "x.mbn").write_bytes(b"1")
+        proc = subprocess.run([sys.executable, str(CI / "compliance_check.py"), "--json", str(stage)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_pkg_test_"))
+        self.stage = make_stage(self.tmp)
+        self.dist = self.tmp / "dist"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_package_manifest_sums_and_kext_autocount(self):
+        manifest = pp.package(self.stage, self.dist, version="1.2.3", commit="deadbeef")
+        self.assertEqual(manifest["kext_count"], 3)  # KextA, KextB, KextC (Unlinked has no object)
+        self.assertEqual(manifest["kext_names"], ["KextA", "KextB", "KextC"])
+        self.assertEqual(manifest["kext_unlinked_json"], ["Unlinked"])
+        self.assertEqual(manifest["kext_descriptors"], 4)
+        self.assertEqual(manifest["version"], "1.2.3")
+        self.assertEqual(manifest["macos_build"], "26C91")
+        for key, name in (("kernel", "zhiyu-prebuilt-kernel.tar.zst"), ("kexts", "zhiyu-prebuilt-kexts.tar.zst"),
+                          ("userland", "zhiyu-prebuilt-userland.tar.zst"), ("boot", "zhiyu-prebuilt-boot.tar.zst")):
+            p = self.dist / name
+            self.assertTrue(p.is_file(), name)
+            self.assertEqual(manifest["packages"][key]["file"], name)
+            self.assertEqual(manifest["packages"][key]["sha256"], hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual(manifest["packages"][key]["bytes"], p.stat().st_size)
+        entries = dict((n, d) for d, n in pp.parse_sums(self.dist / "PREBUILT-SHA256SUMS"))
+        self.assertEqual(set(entries), {m["file"] for m in manifest["packages"].values()} |
+                         {"prebuilt-manifest.json"})
+        self.assertTrue(pp.selfcheck(self.dist)["ok"])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_deterministic_rebuild(self):
+        pp.package(self.stage, self.dist, version="1.2.3", commit="deadbeef")
+        dist2 = self.tmp / "dist2"
+        pp.package(self.stage, dist2, version="1.2.3", commit="deadbeef")
+        for name in ("zhiyu-prebuilt-kernel.tar.zst", "zhiyu-prebuilt-kexts.tar.zst",
+                     "zhiyu-prebuilt-userland.tar.zst", "zhiyu-prebuilt-boot.tar.zst",
+                     "prebuilt-manifest.json", "PREBUILT-SHA256SUMS"):
+            self.assertEqual((self.dist / name).read_bytes(), (dist2 / name).read_bytes(), name)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_archive_contents_and_mtime(self):
+        pp.package(self.stage, self.dist, version="1.2.3", commit="x")
+        import tarfile
+        with tempfile.TemporaryDirectory() as td:
+            tar = Path(td) / "k.tar"
+            with open(self.dist / "zhiyu-prebuilt-kexts.tar.zst", "rb") as src, open(tar, "wb") as dst:
+                subprocess.run(["zstd", "-dc"], stdin=src, stdout=dst, check=True)
+            with tarfile.open(tar) as tf:
+                names = tf.getnames()
+                self.assertIn("native-kexts/KextA", names)
+                self.assertIn("native-kexts/KextA.json", names)
+                member = tf.getmember("native-kexts/KextA")
+                self.assertEqual(member.mtime, pp.DEFAULT_EPOCH)
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_compliance_blocks_forbidden_stage_file(self):
+        (self.stage / "userland" / "wifi").mkdir()
+        (self.stage / "userland" / "wifi" / "regdb.bin").write_bytes(b"firmware")
+        with self.assertRaises(pp.PackageError) as ctx:
+            pp.package(self.stage, self.dist, version="1.2.3")
+        self.assertIn("STOCK-FIRMWARE", str(ctx.exception))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_missing_required_entry_rejected(self):
+        (self.stage / "boot" / "stage0_bento_zhiyu.bin").unlink()
+        with self.assertRaises(pp.PackageError):
+            pp.package(self.stage, self.dist, version="1.2.3")
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_append_installer_and_selfcheck_tamper(self):
+        pp.package(self.stage, self.dist, version="1.2.3")
+        embedded = pp.embed_sums_text(self.dist)
+        self.assertNotIn("installer.img", embedded)
+        (self.dist / "installer.img").write_bytes(b"I" * 4096)
+        pp.append_installer(self.dist, self.dist / "installer.img")
+        pp.append_installer(self.dist, self.dist / "installer.img")  # idempotent
+        entries = pp.parse_sums(self.dist / "PREBUILT-SHA256SUMS")
+        self.assertEqual([n for _d, n in entries].count("installer.img"), 1)
+        self.assertTrue(pp.selfcheck(self.dist)["ok"])
+        self.assertEqual(pp.embed_sums_text(self.dist), embedded)  # installer line stays out of embeds
+        # tampering with an archive is detected by selfcheck
+        with open(self.dist / "zhiyu-prebuilt-boot.tar.zst", "ab") as fh:
+            fh.write(b"\x00")
+        report = pp.selfcheck(self.dist)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("sha256 mismatch" in p for p in report["problems"]))
+
+
+class PythonEmbedTests(unittest.TestCase):
+    """Windows zero-install route: pinned official python-embed + release staging."""
+
+    def test_lock_is_well_formed(self):
+        import tomllib
+        lock = tomllib.loads((V2 / "pins" / "python-embed.lock.toml").read_text(encoding="utf-8"))
+        pe = lock["python_embed"]
+        self.assertRegex(pe["version"], r"^3\.\d+\.\d+$")
+        self.assertTrue(pe["url"].endswith("/" + pe["filename"]))
+        self.assertEqual(len(pe["sha256"]), 64)
+        int(pe["sha256"], 16)
+        self.assertGreater(pe["size"], 5_000_000)
+        self.assertIn("..\\installer", pe["pth"])
+        self.assertTrue(pe["filename"].endswith("-embed-amd64.zip"))
+
+    def test_scripts_syntax_and_contract(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        fetch = CI / "fetch-python-embed.sh"
+        stage = CI / "stage-release.sh"
+        for script in (fetch, stage):
+            proc = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"{script.name}: {proc.stderr}")
+        fetch_text = fetch.read_text(encoding="utf-8")
+        for needle in ("pins/python-embed.lock.toml", "sha256 mismatch", "python312._pth", "python.exe"):
+            self.assertIn(needle, fetch_text)
+        self.assertNotIn("unzip", fetch_text.replace("unpack", ""))  # pure python zip extraction
+        stage_text = stage.read_text(encoding="utf-8")
+        for needle in ("install.sh", "install.cmd", "installer/foxshuo", "fetch-python-embed.sh",
+                       "compliance_check.py", "python312._pth"):
+            self.assertIn(needle, stage_text)
+        # the release bundle must never ship a flash command
+        self.assertNotIn("fastboot flash", stage_text)
+
+    def test_fetch_rejects_tampered_archive_without_network(self):
+        """Verify the size/SHA-256 gate trips before anything is written to the release dir."""
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / "cache"
+            cache.mkdir()
+            (cache / "python-3.12.7-embed-amd64.zip").write_bytes(b"not the real archive")
+            rel = Path(td) / "rel"
+            env = dict(__import__("os").environ, CACHE_DIR=str(cache), RELEASE_DIR=str(rel))
+            proc = subprocess.run([bash, str(CI / "fetch-python-embed.sh"), str(rel)],
+                                  capture_output=True, text=True, env=env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("mismatch", (proc.stdout + proc.stderr).lower())
+            self.assertFalse((rel / "python-embed").exists(), "nothing may be unpacked from a bad archive")
+
+
+class WorkflowYamlTests(unittest.TestCase):
+    def test_workflows_parse_and_expected_jobs_exist(self):
+        try:
+            import yaml  # type: ignore
+        except Exception:
+            self.skipTest("PyYAML not installed")
+        for name, jobs in (("prebuilt.yml", {"devkit-check", "devkit-extract", "swift-apps", "host-tools",
+                                             "build-prebuilt", "build-installer", "stage-release", "release"}),
+                           ("installer.yml", {"unit-tests", "host-dry-run", "windows-entry-check"})):
+            data = yaml.safe_load((V2 / ".github" / "workflows" / name).read_text())
+            self.assertTrue(jobs.issubset(set(data["jobs"])), f"{name}: {sorted(data['jobs'])}")
+        # the private devkit cache must never be uploaded as an artifact
+        text = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text()
+        self.assertNotIn("upload-artifact", text.split("devkit-extract:")[1].split("swift-apps:")[0])
+
+
+def _fake_elf() -> bytes:
+    data = bytearray(64)
+    data[0:4] = b"\x7fELF"
+    data[4] = 2   # ELFCLASS64
+    data[5] = 1   # little endian
+    data[18:20] = (0x3E).to_bytes(2, "little")  # EM_X86_64
+    return bytes(data)
+
+
+def _fake_macho(cpu: int) -> bytes:
+    return b"\xcf\xfa\xed\xfe" + cpu.to_bytes(4, "little") + b"\x00" * 56
+
+
+def _populate_platform(stage: Path, platform: str) -> None:
+    stage.mkdir(parents=True, exist_ok=True)
+    if platform == "linux-x86_64":
+        for name in ("mkapfs", "apfsck", "lzfse", "lz4"):
+            (stage / name).write_bytes(_fake_elf())
+    elif platform == "darwin-arm64":
+        for name in ("lzfse", "lz4"):
+            (stage / name).write_bytes(_fake_macho(0x0100000C))
+    else:
+        for name in ("lzfse", "lz4"):
+            (stage / name).write_bytes(_fake_macho(0x01000007))
+    (stage / "liblzfse.a").write_bytes(b"!<arch>\n\n")
+    (stage / "lzfse.h").write_text("size_t lzfse_decode_buffer(void *, size_t);\n", encoding="utf-8")
+
+
+def _fake_host_tools_repo(root: Path) -> Path:
+    (root / "pins").mkdir(parents=True)
+    (root / "pins" / "host-tools.lock.toml").write_text(
+        (V2 / "pins" / "host-tools.lock.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    for rel in ("image/patches/apfsprogs-root-owner.patch",
+                "image/patches/apfsprogs-volume-limit.patch",
+                "image/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch"):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("--- a/x\n+++ b/x\n", encoding="utf-8")
+    return root
+
+
+class HostToolsTests(unittest.TestCase):
+    """pins/host-tools.lock.toml + ci/host_tools.py + ci/build-host-tools.sh + prebuilt.yml wiring."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_hosttools_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_lock_is_well_formed(self):
+        import tomllib
+        lock = tomllib.loads((V2 / "pins" / "host-tools.lock.toml").read_text(encoding="utf-8"))
+        for section in ("apfsprogs", "lzfse", "lz4"):
+            entry = lock[section]
+            self.assertTrue(entry["git"].startswith("https://github.com/"), section)
+            self.assertRegex(entry["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(len(lock["apfsprogs"]["patches"]), 3)
+        # the apfsprogs commit must match the upstream image-tools pin when that tree is available
+        upstream_lock = V2.parent / "voiddel_26c91" / "pins" / "image-tools.lock.toml"
+        if upstream_lock.is_file():
+            upstream = tomllib.loads(upstream_lock.read_text(encoding="utf-8"))
+            self.assertEqual(lock["apfsprogs"]["commit"], upstream["apfsprogs"]["commit"])
+
+    def test_manifest_verify_and_tamper(self):
+        repo = _fake_host_tools_repo(self.tmp / "repo")
+        out = self.tmp / "out"
+        for platform in ht.PLATFORMS:
+            _populate_platform(out / platform, platform)
+            manifest = ht.build_manifest(out / platform, platform, repo_root=repo)
+            self.assertEqual(manifest["platform"], platform)
+            self.assertEqual(set(manifest["files"]), set(ht.REQUIRED[platform]))
+            self.assertIn("lzfse", manifest["pins"])
+            if platform == "linux-x86_64":
+                self.assertIn("apfsprogs", manifest["pins"])
+                self.assertEqual(len(manifest["pins"]["apfsprogs"]["patches"]), 3)
+        report = ht.verify(out)
+        self.assertTrue(report["ok"], report["problems"])
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "verify", str(out)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("HOST-TOOLS OK", proc.stdout)
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "verify-one",
+                               str(out / "darwin-arm64")], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # tampered bytes -> sha256/size mismatch
+        target = out / "darwin-arm64" / "lz4"
+        original = target.read_bytes()
+        target.write_bytes(original + b"\x00")
+        report = ht.verify(out)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("darwin-arm64/lz4" in p and ("sha256" in p or "size" in p) for p in report["problems"]))
+        target.write_bytes(original)
+        self.assertTrue(ht.verify(out)["ok"])
+
+        # wrong architecture in a platform dir is rejected
+        target.write_bytes(_fake_elf())
+        report = ht.verify(out)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("expected macho-arm64" in p for p in report["problems"]))
+        target.write_bytes(original)
+        self.assertTrue(ht.verify(out)["ok"])
+
+        # an unlisted extra file is flagged
+        (out / "linux-x86_64" / "surprise.bin").write_bytes(b"x")
+        report = ht.verify(out)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("unlisted file" in p for p in report["problems"]))
+        (out / "linux-x86_64" / "surprise.bin").unlink()
+        self.assertTrue(ht.verify(out)["ok"])
+
+        # missing required tool -> verify fails and manifest refuses to be written
+        (out / "linux-x86_64" / "apfsck").unlink()
+        self.assertFalse(ht.verify(out)["ok"])
+        with self.assertRaises(ht.HostToolsError):
+            ht.build_manifest(out / "linux-x86_64", "linux-x86_64", repo_root=repo)
+
+    def test_lock_cli_helpers(self):
+        lock = V2 / "pins" / "host-tools.lock.toml"
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "get", str(lock), "lz4", "tag"],
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(proc.stdout.strip(), "v1.10.0")
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "patches", str(lock), "apfsprogs"],
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 3)
+        repo = _fake_host_tools_repo(self.tmp / "repo")
+        proc = subprocess.run([sys.executable, str(CI / "host_tools.py"), "identity", str(lock), "apfsprogs",
+                               str(repo)], capture_output=True, text=True, check=True)
+        self.assertRegex(proc.stdout.strip(), r"^[0-9a-f]{64}$")
+        with self.assertRaises(ht.HostToolsError):
+            ht.lock_value(lock, "lz4", "nope")
+
+    def test_scripts_syntax_and_workflow_wiring(self):
+        bash = shutil.which("bash")
+        if bash:
+            for script in ("build-host-tools.sh", "assemble-publish-repo.sh"):
+                proc = subprocess.run([bash, "-n", str(CI / script)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
+        text = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
+        for needle in ("\n  host-tools:\n",
+                       "platform: linux-x86_64", "platform: darwin-arm64", "platform: darwin-x86_64",
+                       "bash ci/build-host-tools.sh --platform",
+                       "name: host-tools-${{ matrix.platform }}",
+                       "needs: [devkit-check, devkit-extract, swift-apps, host-tools]",
+                       "needs.host-tools.result == 'success'",
+                       "pattern: host-tools-*",
+                       "merge-multiple: true",
+                       "python3 ci/host_tools.py verify out/host-tools"):
+            self.assertIn(needle, text, needle)
+        prebuilt = (CI / "build-prebuilt.sh").read_text(encoding="utf-8")
+        self.assertIn("out/host-tools", prebuilt)
+        self.assertIn('$HOST_TOOLS_DIR/linux-x86_64', prebuilt)
+        installer = (V2 / ".github" / "workflows" / "installer.yml").read_text(encoding="utf-8")
+        self.assertIn("ci/build-host-tools.sh ci/assemble-publish-repo.sh", installer)
+
+
+def _write(path: Path, text: str = "x\n", mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+
+
+def _make_fake_source(root: Path) -> Path:
+    src = root / "voiddel_26c91"
+    files = {
+        "tools/build": "#!/usr/bin/env python3\n",
+        "tools/installer-build/legacy.py": "# replaced by installer-build/\n",
+        "boot/adt/board.dtb": "dtb\n",
+        "drivers/board/zhiyu/StockFirmware.h": "// clean header\n",
+        "image/patches/apfsprogs-root-owner.patch": "--- a/x\n+++ b/x\n",
+        "image/patches/apfsprogs-volume-limit.patch": "--- a/x\n+++ b/x\n",
+        "image/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch": "--- a/x\n+++ b/x\n",
+        "userland/firmware-loader/org.unixnu.adreno-firmware.plist": "<plist/>\n",
+        "boards/zhiyu/board.toml": "x = 1\n",
+        "pins/upstream.lock.toml": "x = 1\n",
+        "LICENSES/MIT.txt": "MIT\n",
+        "LICENSE": "license\n",
+        "NOTICE": "notice\n",
+        "kernel/config/desktop-kc-keep.txt": "symbol\n",
+        "VERSION": "1.2.0\n",
+        "firmware/vendor/zhiyu/README.md": "# vendor firmware placeholder\n",
+        # vendor firmware binaries that must NEVER be copied into the publish repo:
+        "firmware/vendor/zhiyu/Adreno830/gen80000_zap.mbn": "BINARY",
+        "firmware/vendor/zhiyu/WCN7860/regdb.bin": "BINARY",
+    }
+    for rel, text in files.items():
+        _write(src / rel, text)
+    return src
+
+
+def _make_fake_overlay(root: Path) -> Path:
+    ov = root / "overlay"
+    _write(ov / "src/scripts/install.sh", "#!/bin/sh\n", 0o755)
+    _write(ov / "src/installer/foxshuo/__init__.py", '__version__ = "9.8.7"\n')
+    (ov / "ci").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(CI / "compliance_check.py", ov / "ci" / "compliance_check.py")
+    _write(ov / "ci/build-host-tools.sh", "#!/usr/bin/env bash\nset -euo pipefail\n", 0o755)
+    _write(ov / "ci/host_tools.py", "# stub\n")
+    _write(ov / "installer-build/init", "#!/bin/sh\n", 0o755)
+    _write(ov / "resources/boards/tb378fc.toml", "schema = 1\n")
+    _write(ov / "pins/devkit.lock.toml", "schema = 1\n")
+    _write(ov / "pins/host-tools.lock.toml", "schema = 1\n")
+    _write(ov / "tests/test_placeholder.py", "# placeholder\n")
+    _write(ov / "docs/README.md", "# docs\n")
+    _write(ov / ".github/workflows/prebuilt.yml",
+           "name: prebuilt\njobs:\n  host-tools:\n    runs-on: ubuntu-24.04\n")
+    return ov
+
+
+def _make_fake_apps(root: Path, *, include_keyboard: bool = True) -> Path:
+    apps = root / "apps-src"
+    _write(apps / "foxshuoControl/build_foxshuo_control.sh", "#!/bin/sh\necho ok\n", 0o755)
+    _write(apps / "foxshuoControl/foxshuoControl.swift", "// swift\n")
+    _write(apps / "foxshuoControl/build/artifact.o", "obj")
+    _write(apps / "foxshuoControl/foxshuoControl.app.zip", "zip")
+    _write(apps / "foxshuoCamera/build.sh", "#!/bin/sh\necho ok\n", 0o755)
+    _write(apps / "foxshuoCamera/main.swift", "// swift\n")
+    if include_keyboard:
+        _write(apps / "ErhaiTouchKeyboard/build_local.sh", "#!/bin/sh\necho ok\n", 0o755)
+        _write(apps / "ErhaiTouchKeyboard/src/osk.c", "// c\n")
+    _write(apps / "EldenIcon.swift", "// icon\n")
+    return apps
+
+
+def _make_bento(root: Path) -> Path:
+    bento = root / "bento"
+    _write(bento / "menu_macos.rgb565", "M" * 32)
+    _write(bento / "menu_android.rgb565", "A" * 32)
+    return bento
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+class AssemblePublishRepoTests(unittest.TestCase):
+    """ci/assemble-publish-repo.sh: overlay v2 onto the upstream working tree without leaking firmware."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_assemble_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run(self, *args):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available")
+        return subprocess.run([bash, str(CI / "assemble-publish-repo.sh"), *map(str, args)],
+                              capture_output=True, text=True, timeout=120)
+
+    def test_assembles_clean_repo_and_preserves_sources(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        before_src = _snapshot(src)
+        before_ov = _snapshot(ov)
+        out = self.tmp / "publish"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("status: READY", proc.stdout)
+        self.assertEqual(_snapshot(src), before_src, "source tree must stay read-only")
+        self.assertEqual(_snapshot(ov), before_ov, "overlay tree must stay read-only")
+        # allow-listed upstream content
+        for rel in ("tools/build", "boot/adt/board.dtb", "drivers/board/zhiyu/StockFirmware.h",
+                    "image/patches/apfsprogs-root-owner.patch", "userland/firmware-loader/org.unixnu.adreno-firmware.plist",
+                    "boards/zhiyu/board.toml", "pins/upstream.lock.toml", "LICENSE", "LICENSES/MIT.txt",
+                    "NOTICE", "kernel/config/desktop-kc-keep.txt", "firmware/vendor/zhiyu/README.md"):
+            self.assertTrue((out / rel).is_file(), rel)
+        self.assertFalse((out / "tools" / "installer-build").exists(), "old upstream installer-build must be dropped")
+        # vendor firmware binaries must never be copied
+        fw_files = sorted(p.relative_to(out).as_posix() for p in (out / "firmware").rglob("*") if p.is_file())
+        self.assertEqual(fw_files, ["firmware/vendor/zhiyu/README.md"])
+        self.assertEqual(list(out.rglob("*.mbn")), [])
+        self.assertEqual(list(out.rglob("regdb.bin")), [])
+        # overlay + version + bento + apps
+        self.assertTrue((out / "src/scripts/install.sh").is_file())
+        self.assertTrue((out / ".github/workflows/prebuilt.yml").is_file())
+        self.assertTrue((out / "pins/devkit.lock.toml").is_file())
+        self.assertTrue((out / "pins/host-tools.lock.toml").is_file())
+        self.assertEqual((out / "VERSION").read_text(encoding="utf-8"), "9.8.7\n")
+        self.assertEqual((out / "boot/bento/menu_macos.rgb565").read_bytes(), b"M" * 32)
+        self.assertEqual((out / "boot/bento/menu_android.rgb565").read_bytes(), b"A" * 32)
+        for rel in ("apps/foxshuoControl/build_foxshuo_control.sh", "apps/foxshuoCamera/build.sh",
+                    "apps/ErhaiTouchKeyboard/build_local.sh", "apps/EldenIcon.swift"):
+            self.assertTrue((out / rel).is_file(), rel)
+        self.assertFalse((out / "apps/foxshuoControl/build").exists(), "app build outputs must be excluded")
+        self.assertFalse((out / "apps/foxshuoControl/foxshuoControl.app.zip").exists())
+        # no python bytecode caches in the assembled tree
+        self.assertEqual(list(out.rglob("__pycache__")), [])
+
+    def test_reports_missing_inputs_and_hardcoded_paths(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp, include_keyboard=False)
+        _write(apps / "foxshuoControl/build_foxshuo_control.sh",
+               "#!/bin/bash\nBASE=\"/Users/someone/secret-path\"\n", 0o755)
+        bento = self.tmp / "empty-bento"
+        bento.mkdir()
+        out = self.tmp / "publish-missing"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        text = proc.stdout + proc.stderr
+        self.assertIn("boot/bento/menu_macos.rgb565", text)
+        self.assertIn("boot/bento/menu_android.rgb565", text)
+        self.assertIn("apps/ErhaiTouchKeyboard", text)
+        self.assertIn("hard-codes a local home path", text)
+        self.assertIn("NOT READY", text)
+        # the repo is still written for inspection, with VERSION set
+        self.assertEqual((out / "VERSION").read_text(encoding="utf-8"), "9.8.7\n")
+
+    def test_missing_elden_icon_is_a_blocker(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        (apps / "EldenIcon.swift").unlink()
+        _write(apps / "foxshuoControl/build_foxshuo_control.sh",
+               "#!/bin/sh\nICON_SCRIPT=\"$SCRIPT_DIR/../EldenIcon.swift\"\n", 0o755)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-icon"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("apps/EldenIcon.swift missing", proc.stdout + proc.stderr)
+
+    def test_flags_upstream_local_home_path(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        _write(src / "image/apfs_mac.py",
+               'import os\nDEFAULT = "/Users/someone/stage4/build_26c91/apfsprogs"\n')
+        out = self.tmp / "publish-home"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        text = proc.stdout + proc.stderr
+        self.assertIn("local home path in image/apfs_mac.py:2", text)
+        self.assertIn("NOT READY", text)
+
+    def test_refuses_non_empty_out_and_never_touches_it(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-existing"
+        out.mkdir()
+        (out / "keep.txt").write_text("keep\n", encoding="utf-8")
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("refusing to overwrite", proc.stderr)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["keep.txt"])
+        self.assertEqual((out / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+
+    def test_restores_deleted_firmware_readme_from_git_head(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git not available")
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        subprocess.run([git, "-C", str(src), "init", "-q"], check=True)
+        subprocess.run([git, "-C", str(src), "add", "-A"], check=True)
+        subprocess.run([git, "-C", str(src), "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+                        "commit", "-q", "-m", "fixture"], check=True)
+        (src / "firmware/vendor/zhiyu/README.md").unlink()
+        out = self.tmp / "publish-git"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((out / "firmware/vendor/zhiyu/README.md").read_text(encoding="utf-8"),
+                         "# vendor firmware placeholder\n")
+        self.assertIn("restored from git HEAD", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

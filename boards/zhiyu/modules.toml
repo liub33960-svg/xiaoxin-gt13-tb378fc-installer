@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Board manifest for Lenovo Xiaoxin Pad Pro GT 13 (TB378FC / zhiyu).
+# Strictly excludes OnePlus-only modules (ErhaiPump / SC8547A, ErhaiPenCharger / CPS8601)
+# and binds TB378FC's dual AW99706 backlight, NT36526E touch + AP501U stylus + VirtualKbdHID,
+# and Lenovo magnetic Pogo keyboard & clickpad.
+drivers = "../../drivers/board/zhiyu"
+firmware = "../../firmware/vendor/zhiyu"
+pins = "../../pins"
+
+# Kernel collection driver modules in link order.
+modules = [
+    "ARMPlatformStandIn", "Sm8750Gpu", "Sm8750Thermal", "NativeUfs", "NativeRamBlock", "NativeGopDisplay", "SoftwareAES",
+    "ErhaiBootMailbox", "Sm8750Video", "Sm8750Dpu", "ErhaiButtons", "ZhiyuTouch", "Sm8750Policy",
+    "Sm8750Dwc3", "Sm8750Wifi", "Sm8750WifiEthernet", "Sm8750AirLink", "Sm8750Bluetooth", "ErhaiAdsp", "Sm8750Sensors",
+    "ErhaiAudio", "ErhaiAudioOutput", "ErhaiPower", "Sm8750UsbHost", "Sm8750Dp", "ZhiyuBacklight",
+    "ZhiyuKeyboard", "Sm8750UsbHostStackA2", "Sm8750XhciHost", "Sm8750Torch", "Sm8750Gunyah", "Sm8750Camera",
+]
+
+[group.backlight]
+modules = ["ZhiyuBacklight"]
+
+[group.touch]
+modules = ["ZhiyuTouch"]
+uses = ["drivers/common/touch"]
+firmware = ["novatek/novatek_ts_fw.bin"]
+
+[group.keyboard]
+modules = ["ZhiyuKeyboard"]
+uses = ["pins/keyboard.lock.toml", "drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h"]

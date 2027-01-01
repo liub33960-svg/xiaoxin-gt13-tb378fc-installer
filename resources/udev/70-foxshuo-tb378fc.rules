@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# foxshuoInstaller v2 — TB378FC (zhiyu) USB serial installer gadget.
+# Grants the desktop user access to the installer's CDC-ACM port and keeps ModemManager from
+# typing AT commands into the installer shell.  Install once on Linux:
+#   sudo install -m 644 70-foxshuo-tb378fc.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# TODO(hardware): pin ATTRS{idVendor}/ATTRS{idProduct} once the installer gadget descriptors are fixed.
+SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*", DRIVER=="cdc_acm", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="0660", GROUP="dialout"

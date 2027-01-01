@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build installer.img (<= 96 MiB, Android boot v4 for `fastboot boot`, zero flash) with the
+# PREBUILT-SHA256SUMS of the current prebuilt dist embedded, then append it to the SUMS and re-run
+# the compliance gate.
+#
+# The builder lives in installer-build/ (build_installer.py + boot_v4.py + init):
+#   * "hybrid"   (default): kernel taken from the stock .278 boot_a (--stock-boot-a), our slim
+#                initramfs; needs the TB378FC DTB (INSTALLER_DTB) unless INSTALLER_ALLOW_NO_DTB=1.
+#   * "mainline": INSTALLER_KERNEL_IMAGE (arm64 Image, plain or gzip) + TB378FC DTB.
+#
+# Environment: REPO_ROOT, DIST, INSTALLER_OUT, INSTALLER_KERNEL (hybrid|mainline),
+#              INSTALLER_SYSROOT, INSTALLER_KERNEL_IMAGE, INSTALLER_DTB, STOCK_BOOT_A,
+#              INSTALLER_ALLOW_NO_DTB, VERSION
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+DIST="${DIST:-$REPO_ROOT/out/dist}"
+INSTALLER_OUT="${INSTALLER_OUT:-$REPO_ROOT/out/installer}"
+INSTALLER_KERNEL="${INSTALLER_KERNEL:-hybrid}"
+SYSROOT="${INSTALLER_SYSROOT:-$REPO_ROOT/out/installer-sysroot}"
+VERSION="${VERSION:-$(cat "$REPO_ROOT/VERSION" 2>/dev/null || echo 0.0.0-dev)}"
+MAX_BYTES=$((96 * 1024 * 1024))
+
+log()  { printf '\n==> %s\n' "$*"; }
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+cd "$REPO_ROOT"
+
+[ -f "$DIST/PREBUILT-SHA256SUMS" ] || fail "missing $DIST/PREBUILT-SHA256SUMS (run build-prebuilt.sh first)"
+[ -f installer-build/build_installer.py ] || fail "installer-build/build_installer.py not found in $REPO_ROOT"
+mkdir -p "$INSTALLER_OUT"
+
+# SUMS without an installer.img line is what gets embedded into the initramfs.
+python3 - "$DIST" "$INSTALLER_OUT/prebuilt.sha256" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path("ci").resolve()))
+import package_prebuilt
+Path(sys.argv[2]).write_text(package_prebuilt.embed_sums_text(Path(sys.argv[1])), encoding="utf-8")
+PY
+
+log "prepare Ubuntu arm64 installer sysroot"
+if [ ! -f "$SYSROOT/usr/bin/busybox" ] && [ -z "${INSTALLER_SYSROOT:-}" ]; then
+  bash ci/fetch-installer-sysroot.sh "$SYSROOT"
+fi
+[ -x "$SYSROOT/usr/bin/busybox" ] || fail "installer sysroot at $SYSROOT is missing usr/bin/busybox (run ci/fetch-installer-sysroot.sh or set INSTALLER_SYSROOT to a prepared sysroot)"
+
+ARGS=(--sysroot "$SYSROOT" --out "$INSTALLER_OUT" --version "$VERSION"
+      --kernel-source "$INSTALLER_KERNEL" --prebuilt-sums "$INSTALLER_OUT/prebuilt.sha256")
+[ -n "${INSTALLER_DTB:-}" ] && ARGS+=(--dtb "$INSTALLER_DTB")
+if [ "$INSTALLER_KERNEL" = "hybrid" ]; then
+  [ -n "${STOCK_BOOT_A:-}" ] || fail "hybrid route needs STOCK_BOOT_A=<stock .278 boot_a image> (never committed; see docs/GITHUB_CI_FIRST_RUN.md)"
+  ARGS+=(--stock-boot-a "$STOCK_BOOT_A")
+elif [ "$INSTALLER_KERNEL" = "mainline" ]; then
+  [ -n "${INSTALLER_KERNEL_IMAGE:-}" ] || fail "mainline route needs INSTALLER_KERNEL_IMAGE=<arm64 Linux Image>"
+  ARGS+=(--kernel "$INSTALLER_KERNEL_IMAGE")
+else
+  fail "unknown INSTALLER_KERNEL=$INSTALLER_KERNEL (hybrid|mainline)"
+fi
+[ -n "${INSTALLER_ALLOW_NO_DTB:-}" ] && ARGS+=(--allow-no-dtb)
+
+log "build installer.img with installer-build/ (kernel mode: $INSTALLER_KERNEL)"
+python3 installer-build/build_installer.py "${ARGS[@]}"
+
+IMG="$INSTALLER_OUT/installer.img"
+[ -f "$IMG" ] || fail "installer-build did not produce $IMG"
+size=$(wc -c < "$IMG" | tr -d ' ')
+log "installer.img size: $size bytes ($(awk -v s="$size" 'BEGIN{printf "%.2f", s/1048576}') MiB, limit 96.00 MiB)"
+[ "$size" -le "$MAX_BYTES" ] || fail "installer.img exceeds the 96 MiB budget ($size > $MAX_BYTES)"
+
+# The embedded SUMS recorded in build.json must be exactly the dist SUMS (minus installer.img).
+python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" <<'PY'
+import hashlib, json, sys
+meta = json.load(open(sys.argv[1]))
+want = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
+got = meta.get("embedded_sums_sha256")
+if got != want:
+    raise SystemExit(f"embedded SUMS mismatch: image has {got}, expected {want}")
+print(f"embedded SUMS verified (sha256={got[:16]}...)")
+PY
+
+cp "$IMG" "$DIST/installer.img"
+# Append installer.img (its own hash covers the image that embeds the other hashes).
+if ! grep -q "  installer.img$" "$DIST/PREBUILT-SHA256SUMS"; then
+  h=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$DIST/installer.img")
+  printf '%s  installer.img\n' "$h" >> "$DIST/PREBUILT-SHA256SUMS"
+fi
+cp "$INSTALLER_OUT/build.json" "$DIST/installer-build.json"
+
+log "compliance gate on final dist"
+python3 ci/compliance_check.py "$DIST"
+python3 ci/package_prebuilt.py selfcheck --dist "$DIST"
+log "installer.img + dist ready in $DIST"

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Pinned official Python embeddable distribution bundled into the Windows release (no installer,
+# no registry, no system Python).  Three platforms share the same pure-stdlib foxshuo core:
+#   Windows : <release>\python-embed\python.exe -m foxshuo host-run ...
+#   macOS/Linux : python3 -m foxshuo host-run ...
+# Measured 2027-01-01 directly from python.org (size 11,062,583 bytes).
+
+[python_embed]
+version = "3.12.7"
+url = "https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip"
+filename = "python-3.12.7-embed-amd64.zip"
+size = 11062583
+sha256 = "0d57bb6cb078b74d23dbfe91f77d6780d45bed328911609f1f7ee2ba1606bf44"
+license = "PSF-2.0 (LICENSE.txt inside the archive)"
+# python312._pth written into python-embed/: stdlib zip, the runtime directory, and the shared core.
+# `..\installer` holds foxshuo/ (the same tree macOS/Linux import through PYTHONPATH).
+pth = ["python312.zip", ".", "..\\installer"]

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Lenovo Xiaoxin Pad Pro GT 13 (TB378FC / "zhiyu", Qualcomm SM8750P).
+// Verified against tb378fc-ubuntu Linux 7.4 DTS and stock ABL reserved-memory map (8GB/12GB safe).
+/dts-v1/;
+/include/ "sm8750.dtsi"
+
+/ {
+    model = "Lenovo Xiaoxin Pad Pro GT 13";
+    compatible = "lenovo,zhiyu", "lenovo,tb378fc", "qcom,sm8750";
+
+    memory@0 {
+        device_type = "memory";
+        // Placeholder: DarwinLoader takes actual RAM banks from ABL's live device tree at boot.
+        /* XNU_RAM_REG */
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        /* 8GB/12GB-safe 4 MiB ramoops region in unreserved 0xb81c0000..0xd4e23000 gap. */
+        ramoops@c2000000 { compatible = "ramoops"; reg = <0 0xc2000000 0 0x400000>; no-map; };
+        framebuffer@fc800000 { reg = <0 0xfc800000 0 0x2b00000>; no-map; };
+        gunyah-hyp@80000000 { reg = <0 0x80000000 0 0x1200000>; no-map; };
+        /* Stock no-map regions absent from mainline dtsi that ABL marks as RAM. */
+        lost-reg-mem@9b09c000 { reg = <0 0x9b09c000 0 0x4000>; no-map; };
+        lost-reg-mem2@9eb80000 { reg = <0 0x9eb80000 0 0x80000>; no-map; };
+    };
+};
+
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "E"; };
+&cpu5 { unixnu,cluster-type = "E"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };

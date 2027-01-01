@@ -1,0 +1,126 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# foxshuoInstaller v2 — TB378FC installer.img /init (busybox ash, runs as PID 1 in the RAM env)
+#
+#   1. mounts proc/sys/devtmpfs/tmpfs, loads modules shipped in /lib/modules
+#   2. brings up the USB CDC-ACM gadget through configfs -> /dev/ttyGS0
+#   3. probes block devices read-only (foxshuo device-probe) -> /run/board.env
+#   4. execs `python3 -m foxshuo agent-serve --product TB378FC` with the FSW1 wire on /dev/ttyGS0
+#
+# Nothing here writes to any partition: the agent refuses writes until the host has acknowledged
+# a complete backup of GPT + boot_a (+ boot_b) (see foxshuo/agent.py).
+set -u
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PYTHONPATH=/opt/foxshuo/src
+export PYTHONDONTWRITEBYTECODE=1
+PY=/usr/bin/python3.12
+KMSG=/dev/kmsg
+
+say() {
+  printf 'foxshuo-init: %s\n' "$*" > "$KMSG" 2>/dev/null || true
+  printf 'foxshuo-init: %s\n' "$*"
+}
+
+die() {
+  say "FATAL: $*"
+  sync 2>/dev/null || true
+  # stay alive long enough for `dmesg`/serial capture, then drop to a rescue shell if one exists
+  sleep 30
+  if [ -x /bin/sh ]; then exec /bin/sh; fi
+  while :; do sleep 3600; done
+}
+
+# --- 1. pseudo filesystems -------------------------------------------------------------------
+mount -t proc proc /proc 2>/dev/null || say "warning: /proc mount failed"
+mount -t sysfs sysfs /sys 2>/dev/null || say "warning: /sys mount failed"
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || say "warning: devtmpfs mount failed"
+mkdir -p /dev/pts /dev/block /run /tmp /mnt
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+
+for ko in /lib/modules/*.ko; do
+  [ -f "$ko" ] || continue
+  say "loading module $ko"
+  insmod "$ko" 2>/dev/null || say "warning: insmod $ko failed"
+done
+
+# --- 2. USB CDC-ACM gadget (configfs) -> /dev/ttyGS0 ----------------------------------------
+start_gadget() {
+  if [ ! -d /sys/kernel/config/usb_gadget ]; then
+    mount -t configfs none /sys/kernel/config 2>/dev/null || return 1
+  fi
+  [ -d /sys/kernel/config/usb_gadget ] || return 1
+  G=/sys/kernel/config/usb_gadget/foxshuo
+  mkdir -p "$G" || return 1
+  printf '%s' "${FOXSHUO_USB_VENDOR:-0x18d1}" > "$G/idVendor"
+  printf '%s' "${FOXSHUO_USB_PRODUCT:-0x4ee7}" > "$G/idProduct"
+  mkdir -p "$G/strings/0x409"
+  printf '%s' "${FOXSHUO_SERIAL:-TB378FC0000}" > "$G/strings/0x409/serialnumber"
+  printf 'foxshuo' > "$G/strings/0x409/manufacturer"
+  printf 'TB378FC installer' > "$G/strings/0x409/product"
+  mkdir -p "$G/configs/c.1/strings/0x409"
+  printf 'ACM serial' > "$G/configs/c.1/strings/0x409/configuration"
+  mkdir -p "$G/functions/acm.usb0" || return 1
+  [ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
+  udc="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
+  [ -n "$udc" ] || { say "warning: no UDC in /sys/class/udc"; return 1; }
+  printf '%s' "$udc" > "$G/UDC" || return 1
+  say "USB CDC-ACM gadget bound to $udc"
+  return 0
+}
+
+start_gadget || say "warning: CDC-ACM gadget setup failed; waiting for an existing /dev/ttyGS0"
+
+i=0
+while [ ! -e /dev/ttyGS0 ] && [ "$i" -lt 100 ]; do
+  sleep 0.1 2>/dev/null || sleep 1
+  i=$((i + 1))
+done
+if [ ! -e /dev/ttyGS0 ]; then
+  say "warning: /dev/ttyGS0 not present; agent diagnostics will go to the console only"
+fi
+
+# --- 3. read-only block device probe --------------------------------------------------------
+DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; MODEM_IMAGE=""; VENDOR_IMAGE=""
+if $PY -m foxshuo device-probe --env-file /run/board.env 2>/run/probe.err; then
+  # shellcheck disable=SC1091
+  [ -f /run/board.env ] && . /run/board.env
+else
+  say "device probe reported problems:"
+  while IFS= read -r line; do say "  $line"; done < /run/probe.err
+  [ -f /run/board.env ] && . /run/board.env
+fi
+
+if [ -z "${DISK:-}" ] || [ -z "${BOOT_A:-}" ]; then
+  while IFS= read -r line; do say "  $line"; done < /run/probe.err 2>/dev/null || true
+  die "board probe incomplete: DISK='${DISK:-}' BOOT_A='${BOOT_A:-}' (expected GPT disk with userdata + boot_a partitions)"
+fi
+
+say "board: DISK=$DISK BOOT_A=$BOOT_A BOOT_B=${BOOT_B:-none} USERDATA=${USERDATA_NODE:-auto}"
+[ -n "${MODEM_IMAGE:-}" ] && say "modem image: $MODEM_IMAGE"
+[ -n "${VENDOR_IMAGE:-}" ] && say "vendor image: $VENDOR_IMAGE"
+
+# --- 4. hand over to the transaction agent --------------------------------------------------
+set -- "$PY" -m foxshuo agent-serve --disk "$DISK" --boot-a "$BOOT_A" --product TB378FC
+[ -n "${BOOT_B:-}" ] && set -- "$@" --boot-b "$BOOT_B"
+[ -n "${USERDATA_NODE:-}" ] && set -- "$@" --userdata-node "$USERDATA_NODE"
+[ -n "${SERIAL:-}" ] && set -- "$@" --serial "$SERIAL"
+
+say "starting: $*"
+if [ -e /dev/ttyGS0 ]; then
+  if ! { exec 3<> /dev/ttyGS0; } 2>/dev/null; then
+    die "cannot open /dev/ttyGS0 for the wire channel"
+  fi
+  # Raw line discipline BEFORE Python starts: a CDC-ACM tty defaults to echo + CR/LF translation +
+  # ICANON + ISIG, which corrupts or kills FSW1 binary frames.  cmd_agent_serve also enforces raw
+  # mode on tty stdio; this `stty` call is the busybox-level fallback (ignored if stty is absent).
+  stty raw -echo <&3 2>/dev/null || true
+  # stdout carries FSW1 frames: stderr MUST NOT go to the tty; send diagnostics to the kernel log.
+  if [ -w "$KMSG" ]; then
+    exec "$@" <&3 >&3 2> "$KMSG"
+  fi
+  exec "$@" <&3 >&3 2> /run/agent.err
+fi
+exec "$@" 2> "$KMSG"

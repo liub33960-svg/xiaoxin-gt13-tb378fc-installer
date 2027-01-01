@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Pinned open-source host-side helper tools packaged in zhiyu-prebuilt-userland.tar.zst under
+# host-tools/<platform>/ by ci/build-host-tools.sh (see ci/host_tools.py and prebuilt.yml).
+# None of these are Apple SDK files, Apple OS images or vendor firmware.
+schema = 1
+
+[apfsprogs]
+git = "https://github.com/linux-apfs/apfsprogs"
+commit = "1bd1c1c2140d13d1b6d2e03379316572bee70aa3"
+# Applied in order from the published repository root (the upstream image/ tree is copied as-is).
+patches = [
+  "image/patches/apfsprogs-root-owner.patch",
+  "image/patches/apfsprogs-volume-limit.patch",
+  "image/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch",
+]
+
+[lzfse]
+git = "https://github.com/lzfse/lzfse"
+tag = "lzfse-1.0"
+commit = "88e2d2788b4021d0b2eb9fe2d97352ae9190f128"
+
+[lz4]
+git = "https://github.com/lz4/lz4"
+tag = "v1.10.0"
+commit = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
