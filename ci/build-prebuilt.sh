@@ -16,7 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 INPUTS="${INPUTS:-$REPO_ROOT/inputs}"
-BUILD="${BUILD:-$REPO_ROOT/out/build}"
+BUILD="${BUILD:-${RUNNER_TEMP:-/tmp}/foxshuo-build}"
 STAGE="${STAGE:-$REPO_ROOT/out/stage}"
 DIST="${DIST:-$REPO_ROOT/out/dist}"
 VERSION="${VERSION:-$(cat "$REPO_ROOT/VERSION" 2>/dev/null || echo 0.0.0-dev)}"
