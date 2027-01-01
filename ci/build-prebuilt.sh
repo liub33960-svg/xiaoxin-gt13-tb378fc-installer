@@ -208,18 +208,22 @@ require "$BUILD/graphics/erhai-metal-probe"
 require "$BUILD/utilities/install"
 require "$BUILD/wifi/install"
 require "$BUILD/rotate/install"
-require "$BUILD/krunkit/install"
 mkdir -p "$STAGE/userland/graphics" "$STAGE/userland/utilities/install" \
-         "$STAGE/userland/wifi/install" "$STAGE/userland/rotate/install" "$STAGE/userland/krunkit/install"
+         "$STAGE/userland/wifi/install" "$STAGE/userland/rotate/install"
 cp -R "$BUILD/graphics/TurnipMetal.bundle" "$STAGE/userland/graphics/TurnipMetal.bundle"
 cp "$BUILD/graphics/adreno-firmware" "$STAGE/userland/graphics/adreno-firmware"
 cp "$BUILD/graphics/erhai-metal-probe" "$STAGE/userland/graphics/erhai-metal-probe"
 cp -R "$BUILD/utilities/install"/. "$STAGE/userland/utilities/install/"
+rm -f "$STAGE/userland/utilities/install/usr/local/bin/erhai-bt-probe" \
+      "$STAGE/userland/utilities/install/usr/local/bin/erhai-abi-probe"
 cp -R "$BUILD/wifi/install"/. "$STAGE/userland/wifi/install/"
 # pack() skips wifi/install/Library/Firmware/** (stock WCN7860 blobs, never in a public archive)
 rm -rf "$STAGE/userland/wifi/install/Library/Firmware"
 cp -R "$BUILD/rotate/install"/. "$STAGE/userland/rotate/install/"
-cp -R "$BUILD/krunkit/install"/. "$STAGE/userland/krunkit/install/"
+if [ -d "$BUILD/krunkit/install" ]; then
+  mkdir -p "$STAGE/userland/krunkit/install"
+  cp -R "$BUILD/krunkit/install"/. "$STAGE/userland/krunkit/install/"
+fi
 cp -R "$SWIFT_APPS_DIR"/. "$STAGE/userland/"
 # Host tools for Linux (apfsprogs, liblzfse, lz4) are REQUIRED from the ubuntu host-tools job
 # (ci/build-host-tools.sh --platform linux-x86_64 -> artifact host-tools-linux-x86_64).
