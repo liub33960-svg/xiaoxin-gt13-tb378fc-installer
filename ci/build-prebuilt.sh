@@ -114,17 +114,19 @@ else
   [ -f "$INPUTS/apple/$KC_REL" ] || fail "Apple desktop_collection input missing: $INPUTS/apple/$KC_REL (staged from secrets.BUILD_EXTRAS_URL; build the archive locally with bash ci/pack-build-extras.sh)"
   [ -n "$(find "$REPO_ROOT/firmware/vendor/zhiyu" -type f ! -name README.md -print -quit 2>/dev/null || true)" ] \
     || fail "vendor firmware missing under $REPO_ROOT/firmware/vendor/zhiyu (staged from secrets.BUILD_EXTRAS_URL; build the archive locally with bash ci/pack-build-extras.sh)"
-  log "tools/build prebuilt (kernel + KEXT objects + graphics/utilities/wifi/rotate/krunkit + boot parts)"
+  log "tools/build prebuilt (zhiyu sources: kernel + KEXT objects + graphics/utilities/wifi/rotate)"
   rm -rf "${BUILD:?}" "${UPSTREAM_DIST:?}"
   mkdir -p "$BUILD" "$UPSTREAM_DIST"
-  python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"
+  FOXSHUO_ZHIYU_SOURCES_ONLY=1 python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"
 fi
 
 require "$UPSTREAM_DIST/prebuilt-manifest.json"
-for archive in erhai-prebuilt-kernel.tar.zst erhai-prebuilt-userland.tar.zst \
-               erhai-prebuilt-boot.tar.zst erhai-prebuilt-host-tools.tar.zst; do
-  require "$UPSTREAM_DIST/$archive"
-done
+if [ "${PREBUILT_SKIP_BUILD:-0}" = "1" ]; then
+  for archive in erhai-prebuilt-kernel.tar.zst erhai-prebuilt-userland.tar.zst \
+                 erhai-prebuilt-boot.tar.zst erhai-prebuilt-host-tools.tar.zst; do
+    require "$UPSTREAM_DIST/$archive"
+  done
+fi
 
 # ---------------------------------------------------------------------------------------------
 # 2. Our bento Stage 0: compile boot/bento/stage0_bento_zhiyu.c for aarch64-none-elf and keep the

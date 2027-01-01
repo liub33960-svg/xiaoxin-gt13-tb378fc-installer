@@ -345,6 +345,12 @@ def _ensure_source_products(output, inputs, build):
         build['update_kernel'](output, inputs)
     versions = build['driver_versions']()
     build['ensure_driver_groups'](output, inputs, versions, versions, persistent=True)
+    if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':
+        build['graphics'](output, inputs)
+        runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['artifacts'](output, inputs, build, development=False)
+        runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))['artifacts'](output, inputs, build)
+        runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))['artifacts'](output, inputs, build)
+        return
     build['firmware'](output, inputs, esp=True)
     build['stage0'](output, inputs)
     boot_inputs = output / 'boot-inputs'
@@ -365,6 +371,10 @@ def pack(output, inputs, dist, build, *, build_missing=True):
     output, inputs, dist = Path(output).resolve(), Path(inputs).resolve(), Path(dist).resolve()
     if build_missing:
         _ensure_source_products(output, inputs, build)
+    if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / MANIFEST_NAME).write_text(json.dumps({'mode': 'zhiyu-sources-only'}, indent=2) + '\n')
+        return
     dist.mkdir(parents=True, exist_ok=True)
     components = expected_components(build)
 
