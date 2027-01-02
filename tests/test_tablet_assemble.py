@@ -651,6 +651,302 @@ class TabletAssembleUnitTests(unittest.TestCase):
             self.assertTrue((env_root / "zhiyuDsp/zhiyu-dsp.conf").is_file())
             self.assertTrue((env_root / "zhiyuDsp/org.foxshuo.zhiyu-dsp.plist").is_file())
 
+    def test_mode_c_scratch_uses_ram_tmpfs_and_leaves_disk_untouched(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_mode_c_scratch_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            from foxshuo import gpt as gpt_mod
+            from foxshuo.agent import TabletAgent
+            from foxshuo.disk import FileDisk
+            from test_session import MemDisk
+
+            disk = FileDisk(disk_path, writable=True)
+            try:
+                table = gpt_mod.read_table(disk, sector=BOARD.sector_bytes)
+                _, macos_entry = table.find("macos")
+                part_base = macos_entry.first * BOARD.sector_bytes
+                part_size = macos_entry.size_bytes(BOARD.sector_bytes)
+                geom = store_mod.StoreGeometry(part_size)
+                # Populate valid SHNGDATA header + one page so verify_store passes before Mode C scratch_prepare
+                disk.write(part_base + geom.first_page_block * store_mod.PAGE, b"APFS_HDR" + b"\x00" * 4088)
+                tablet_assemble.seal_store_inplace(
+                    disk, macos_entry.first, geom, scan_limit_byte=4096, extra_pages=set(),
+                    sector=BOARD.sector_bytes,
+                )
+                before_macos = disk.read(part_base, min(part_size, 16 * 1024 * 1024))
+
+                agent = TabletAgent(disk, BOARD, boot_a=MemDisk(BOOT_BYTES), boot_b=MemDisk(BOOT_BYTES))
+                agent.scratch_dir_override = tmp / "ram_scratch_c"
+                agent.op_hello({}, b"")
+                agent.op_plan({"mode": "C"}, b"")
+                binfo = agent.op_backup_info({}, b"")
+                agent.op_backup_ack({"entries": {e["name"]: e["sha256"] for e in binfo["items"]}}, b"")
+                res = agent.op_scratch_prepare({"mode": "C"}, b"")
+                self.assertTrue(res["preserve_data"])
+                self.assertEqual(res["state"], "override")
+                self.assertTrue(agent.scratch_dir_override.is_dir())
+                # Verify scratch_open/chunk/finish writes into tmpfs dir and disk stays bit-for-bit untouched
+                sha_hello = hashlib.sha256(b"hello").hexdigest()
+                agent.op_scratch_open({"name": "prebuilt/test.bin", "size": 5, "sha256": sha_hello}, b"")
+                agent.op_scratch_chunk({"name": "prebuilt/test.bin", "offset": 0}, b"hello")
+                agent.op_scratch_finish({"name": "prebuilt/test.bin"}, b"")
+                self.assertEqual((agent.scratch_dir_override / "prebuilt/test.bin").read_bytes(), b"hello")
+                agent._detach_scratch()
+                self.assertIsNone(agent._scratch_root)
+                self.assertEqual(disk.read(part_base, min(part_size, 16 * 1024 * 1024)), before_macos)
+            finally:
+                disk.close()
+
+    def test_assemble_boot_preserve_data_uses_readonly_and_skips_data(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_mode_c_assemble_") as td:
+            tmp = Path(td)
+            scratch = tmp / "scratch"
+            scratch.mkdir()
+            (scratch / "apple").mkdir()
+            (scratch / "prebuilt").mkdir()
+            fw_dir = tmp / "firmware"
+            fw_dir.mkdir()
+            boot_out = tmp / "boot_out"
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            for tool in ("mkapfs", "apfsck", "macho-inventory"):
+                (bin_dir / tool).write_bytes(b"ELF")
+            apfs_ko = tmp / "apfs.ko"
+            apfs_ko.write_bytes(b"KO")
+            upstream = tmp / "upstream"
+            (upstream / "image").mkdir(parents=True)
+            (upstream / "tools/build-support").mkdir(parents=True)
+            for mod_name, body in (
+                ("image/apfs_vm.py",
+                 "class Local:\n"
+                 "    def __init__(self, w, m, p): self.work = w / 'tools'; self.work.mkdir(parents=True, exist_ok=True)\n"),
+                ("image/apple_trust.py",
+                 "def apple_bundle(cache, members): return b'BASETRUST'\n"),
+                ("image/build_volumes.py",
+                 "UUID = {'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}\n"
+                 "def system(tools, dev, logical, fn, recipe, in_system=False, tmp=None, grown=None):\n"
+                 "    return {'main': {'offset': 0, 'size': grown, 'volumes': []}}\n"
+                 "def project_size_mib(recipe): return 64\n"
+                 "def empty(p, sz): p.write_bytes(b'\\x00' * 4096)\n"
+                 "def project(tools, img, tmp, recipe): assert tmp.is_dir()\n"),
+                ("image/packed_ramdisk.py",
+                 "def pack(src, dst): dst.write_bytes(b'DBRDISK1')\n"),
+                ("image/system_disk.py",
+                 "ISC_BYTES = 1024\n"
+                 "def empty_seed(p, logical): p.write_bytes(b'SEED')\n"
+                 "def finish(dev, mkapfs): return set()\n"),
+                ("image/trust_gate.py",
+                 "class _V: pass\n"
+                 "apfs_vm = _V()\n"
+                 "def make_trust(records, base): return b'FINALTRUST'\n"),
+                ("tools/build-support/desktop.py",
+                 "def desktop_recipe(b, r, w, development=False):\n"
+                 "    p = w / 'desktop.toml'\n"
+                 "    p.write_text('[settings]\\nuser = \"fox\"\\n', encoding='utf-8')\n"
+                 "    return p\n"),
+            ):
+                (upstream / mod_name).write_text(body, encoding="utf-8")
+
+            from foxshuo import disk as disk_mod
+            disk_path = tmp / "disk.img"
+            part_bytes = 64 * 1024 * 1024
+            geom = store_mod.StoreGeometry(part_bytes)
+            with open(disk_path, "wb") as f:
+                f.truncate(part_bytes)
+            saved_path = sys.path[:]
+            for _m in ("apfs_vm", "apple_trust", "build_volumes", "packed_ramdisk", "system_disk", "trust_gate"):
+                sys.modules.pop(_m, None)
+            try:
+                disk = disk_mod.FileDisk(disk_path, writable=True)
+                try:
+                    disk.write(geom.first_page_block * store_mod.PAGE, b"APFS_HDR" + b"\x00" * 4088)
+                    tablet_assemble.seal_store_inplace(disk, 0, geom, scan_limit_byte=4096, extra_pages=set(), sector=4096)
+                    before_bytes = disk_path.read_bytes()
+
+                    prebuilt_boot = tmp / "pb_boot"
+                    prebuilt_boot.mkdir()
+                    (prebuilt_boot / "zhiyu.hw.dtb").write_bytes(b"DTB")
+                    for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
+                        (prebuilt_boot / Path(rel).name).write_bytes(b"X")
+                    prebuilt_dirs = {
+                        "boot": prebuilt_boot, "kernel": tmp / "pb_kern",
+                        "kexts": tmp / "pb_kexts", "userland": tmp / "pb_ul",
+                    }
+                    for p in prebuilt_dirs.values():
+                        p.mkdir(exist_ok=True)
+
+                    attach_readonly_flags = []
+                    def fake_attach(path, *, offset=None, size=None, readonly=False):
+                        attach_readonly_flags.append(readonly)
+                        return "/dev/loop98"
+
+                    fake_layout = {"main": {"volumes": [
+                        {"role": 0x1, "index": 0, "uuid": "AAAAAAAA-BBBB-4CCC-8DDD-111111111111"},
+                        {"role": 0x10, "index": 1, "uuid": "AAAAAAAA-BBBB-4CCC-8DDD-222222222222"},
+                        {"role": 0x40, "index": 2, "uuid": "AAAAAAAA-BBBB-4CCC-8DDD-333333333333"},
+                    ]}}
+                    fake_boot = b"ANDROID!" + b"\x00" * (bp.PARTITION_BYTES - 8)
+                    from unittest import mock
+                    with mock.patch.object(tablet_assemble, "verify_and_unpack_prebuilts", return_value=({"revision": "abc"}, prebuilt_dirs)), \
+                         mock.patch.object(tablet_assemble, "prepare_apple_inputs", return_value={"KernelCache": tmp / "kc"}) as prep_apple_mock, \
+                         mock.patch.object(tablet_assemble, "prepare_upstream_workspace", return_value={
+                             "repo_dir": upstream, "build_dir": tmp / "bld", "boot_dir": prebuilt_boot, "foxshuo_slim": True,
+                         }), \
+                         mock.patch.object(tablet_assemble, "ensure_apfs_module"), \
+                         mock.patch.object(tablet_assemble, "_read_only_volumes", return_value=fake_layout), \
+                         mock.patch.object(tablet_assemble, "_attach_loop", side_effect=fake_attach), \
+                         mock.patch.object(tablet_assemble, "_detach_loop"), \
+                         mock.patch.object(tablet_assemble, "scan_inventory_native", return_value={"records": []}) as scan_mock, \
+                         mock.patch.object(tablet_assemble.apple_fetch, "load_apple_members", return_value=(None, [])), \
+                         mock.patch.object(tablet_assemble, "link_kernel_collection", side_effect=lambda r, b, kz, ks, **k: (kz.write_bytes(b"KC"), ks.write_text("4"))), \
+                         mock.patch.object(tablet_assemble, "build_board_adt", side_effect=lambda r, d, u, out, **k: out.write_bytes(b"ADT")), \
+                         mock.patch.object(tablet_assemble.boot_parts, "load_parts", return_value={}), \
+                         mock.patch.object(tablet_assemble.boot_parts, "build_payload", return_value=b"PAY"), \
+                         mock.patch.object(tablet_assemble.boot_parts, "assemble_boot_a", return_value=fake_boot), \
+                         mock.patch.object(tablet_assemble.boot_parts, "verify_boot_a", return_value={"ok": True, "problems": []}), \
+                         mock.patch.object(tablet_assemble.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                         mock.patch.object(tablet_assemble, "seal_store_inplace") as seal_mock:
+                        res = tablet_assemble.assemble_boot_preserve_data(
+                            disk=disk,
+                            macos_first_sector=0,
+                            macos_partition_bytes=part_bytes,
+                            scratch_dir=scratch,
+                            firmware_dir=fw_dir,
+                            stock_boot_a=b"STOCK",
+                            sector=4096,
+                            boot_out_dir=boot_out,
+                            upstream_src=upstream,
+                            bin_dir=bin_dir,
+                            apfs_ko=apfs_ko,
+                        )
+                    self.assertEqual(disk_path.read_bytes(), before_bytes)
+                finally:
+                    disk.close()
+            finally:
+                sys.path[:] = saved_path
+                for _m in ("apfs_vm", "apple_trust", "build_volumes", "packed_ramdisk", "system_disk", "trust_gate"):
+                    sys.modules.pop(_m, None)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["preserve_data"])
+            self.assertEqual(res["system_uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-111111111111")
+            self.assertEqual(attach_readonly_flags, [True])
+            self.assertEqual(prep_apple_mock.call_args.kwargs["components"], apple_fetch.BOOT_COMPONENTS)
+            self.assertFalse(scan_mock.call_args.kwargs["include_data"])
+            seal_mock.assert_not_called()
+
+    def test_host_session_mode_c_preserve_data_on_tablet_assembly(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_mode_c_e2e_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            stock_boot = tbp.synth_stock_boot()
+            boot_a = tmp / "boot_a.bin"
+            boot_a.write_bytes(stock_boot + bytes(BOOT_BYTES - len(stock_boot)))
+            boot_b = tmp / "boot_b.bin"
+            boot_b.write_bytes(stock_boot + bytes(BOOT_BYTES - len(stock_boot)))
+            prebuilt_dir = _make_fake_prebuilt_dir(tmp / "dist")
+
+            from test_apple_fetch import _make_fake_zip, _write_lock
+            entries = [(comp, f"apple-{comp}".encode() * 8, 0) for comp in apple_fetch.COMPONENTS]
+            blob, members = _make_fake_zip(entries)
+            lock_path = tmp / "apple.lock.toml"
+            _write_lock(lock_path, blob, members, "https://updates.cdn-apple.com/test/package.bin")
+            # Mode C mirror ONLY contains the 2 BOOT_COMPONENTS (not OS / Cryptex)!
+            boot_mirror = tmp / "boot_mirror"
+            boot_mirror.mkdir()
+            for m, (_, plain, _) in zip(members, entries):
+                if m["component"] in apple_fetch.BOOT_COMPONENTS:
+                    (boot_mirror / m["file"]).write_bytes(plain)
+
+            parts = synth_parts()
+            expected_boot = boot_parts.assemble_boot_a(parts, stock_boot, system_uuid=UUID_A)
+            boot_sha = hashlib.sha256(expected_boot).hexdigest()
+
+            from foxshuo import gpt as gpt_mod
+            from foxshuo.disk import FileDisk
+            with FileDisk(disk_path, writable=True) as fd_init:
+                _, macos_entry = gpt_mod.read_table(fd_init, sector=BOARD.sector_bytes).find("macos")
+                part_base = macos_entry.first * BOARD.sector_bytes
+                part_size = macos_entry.size_bytes(BOARD.sector_bytes)
+                geom = store_mod.StoreGeometry(part_size)
+                fd_init.write(part_base + geom.first_page_block * store_mod.PAGE, b"APFS_HDR" + b"\x00" * 4088)
+                tablet_assemble.seal_store_inplace(
+                    fd_init, macos_entry.first, geom, scan_limit_byte=4096, extra_pages=set(),
+                    sector=BOARD.sector_bytes,
+                )
+                macos_before = fd_init.read(part_base, min(part_size, 16 * 1024 * 1024))
+
+            calls = []
+            def fake_preserve_assembler(*, disk, macos_first_sector, macos_partition_bytes,
+                                        scratch_dir, firmware_dir, stock_boot_a, build, system_uuid,
+                                        debug, account, detach_scratch, boot_out_dir, **_kw):
+                calls.append(dict(
+                    macos_first_sector=macos_first_sector,
+                    macos_partition_bytes=macos_partition_bytes,
+                    apple_files=sorted(p.name for p in (scratch_dir / "apple").glob("*.bin")),
+                    has_prebuilt=(scratch_dir / "prebuilt/PREBUILT-SHA256SUMS").is_file(),
+                    has_fw=(firmware_dir / "FIRMWARE.json").is_file(),
+                ))
+                detach_scratch()
+                boot_out_dir.mkdir(parents=True, exist_ok=True)
+                out_boot = boot_out_dir / "boot_a.img"
+                out_boot.write_bytes(expected_boot)
+                return dict(
+                    ok=True,
+                    preserve_data=True,
+                    system_uuid=UUID_A,
+                    boot_a_path=str(out_boot),
+                    boot_a_sha256=boot_sha,
+                    boot_a_bytes=len(expected_boot),
+                    store_verify={"valid": True},
+                    foxshuo_slim=True,
+                )
+
+            from test_session import MemDisk
+            boot_a_disk = MemDisk(BOOT_BYTES)
+            boot_a_disk.write(0, boot_a.read_bytes())
+            boot_b_disk = MemDisk(BOOT_BYTES)
+            boot_b_disk.write(0, boot_b.read_bytes())
+
+            rig = Rig(disk_path, boot_a=boot_a_disk, boot_b=boot_b_disk, workdir=tmp / "work")
+            rig.agent.scratch_dir_override = tmp / "ram_scratch_c"
+            rig.agent.work_root = str(tmp / "agent_work")
+            rig.agent.preserve_assembler = fake_preserve_assembler
+            fw_dir = Path(rig.agent.work_root) / "firmware"
+            fw_dir.mkdir(parents=True)
+            (fw_dir / "FIRMWARE.json").write_text("{}\n", encoding="utf-8")
+
+            from unittest import mock
+            orig_load = apple_fetch.load_apple_members
+            try:
+                with mock.patch.object(apple_fetch, "load_apple_members",
+                                       side_effect=lambda b="26C91", lp=None, components=apple_fetch.COMPONENTS: orig_load(b, lock_path, components=components)):
+                    before_boot = boot_a_disk.read(0, 128)
+                    res1 = rig.session.run(
+                        "C",
+                        system_uuid=UUID_A,
+                        apple_mirror=boot_mirror,
+                        prebuilt_dir=prebuilt_dir,
+                        flash_boot=False,
+                    )
+                self.assertTrue(res1["pending_boot"])
+                self.assertEqual(res1["boot_a_sha256"], boot_sha)
+                self.assertTrue(Path(res1["boot_a_pending_path"]).is_file())
+                self.assertEqual(boot_a_disk.read(0, 128), before_boot)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(calls[0]["apple_files"]), len(apple_fetch.BOOT_COMPONENTS))
+                self.assertTrue(calls[0]["has_prebuilt"] and calls[0]["has_fw"])
+
+                with FileDisk(disk_path, writable=False) as fd_check:
+                    self.assertEqual(fd_check.read(part_base, min(part_size, 16 * 1024 * 1024)), macos_before)
+
+                fin = rig.session.flash_boot(Path(res1["boot_a_pending_path"]).read_bytes())
+                self.assertTrue(fin["boot"]["verified"])
+                self.assertEqual(boot_a_disk.read(0, 8), bp.BOOT_MAGIC)
+            finally:
+                rig.close()
+
 
 if __name__ == "__main__":
     unittest.main()

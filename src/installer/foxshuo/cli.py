@@ -450,10 +450,6 @@ def cmd_host_run(args):
         print("error: --flash-only needs --boot-image FILE (or boot_a-pending.img in --work-dir)",
               file=sys.stderr)
         return 2
-    if boot_image is None and mode == "C" and not args.dry_run:
-        print("error: mode C needs --boot-image FILE or --parts DIR --stock FILE "
-              "(modes A/B synthesise boot_a on the tablet)", file=sys.stderr)
-        return 2
     try:
         channel = open_channel(args.port, timeout=args.timeout, wait=args.wait)
     except SerialError as exc:
@@ -725,7 +721,7 @@ def build_parser():
     s = sub.add_parser("host-run", help="run a mode against the tablet agent over a real USB serial port")
     s.add_argument("--port", help="serial device (default: auto-detect /dev/cu.usbmodem* or /dev/ttyACM*)")
     s.add_argument("--mode", required=True, help="A, B or C")
-    s.add_argument("--boot-image", help="verified 96 MiB boot_a image to upload (mode C / --flash-only)")
+    s.add_argument("--boot-image", help="optional 96 MiB boot_a image to upload directly (mode C / --flash-only)")
     s.add_argument("--parts", help="parts directory: assemble boot_a locally from it")
     s.add_argument("--stock", help="stock boot_a image providing the kernel region (with --parts)")
     s.add_argument("--work-dir", help="host work directory (backup + backup.json go to <work-dir>/backup)")

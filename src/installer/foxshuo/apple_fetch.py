@@ -33,6 +33,12 @@ COMPONENTS = (
     "Cryptex1,AppTrustCache",
     "KernelCache",
 )
+BOOT_COMPONENTS = (
+    "StaticTrustCache",
+    "Cryptex1,SystemTrustCache",
+    "Cryptex1,AppTrustCache",
+    "KernelCache",
+)
 CHUNK = 32 << 20
 READ = 256 << 10
 
@@ -41,16 +47,17 @@ class FetchError(RuntimeError):
     pass
 
 
-def load_apple_members(build: str = DEFAULT_BUILD, lock_path: Path | None = None) -> tuple[dict, list[dict]]:
+def load_apple_members(build: str = DEFAULT_BUILD, lock_path: Path | None = None,
+                       components: tuple[str, ...] = COMPONENTS) -> tuple[dict, list[dict]]:
     path = lock_path or (PINS / "apple.lock.toml")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     source = data["source"][build]
-    members = [m for m in data["member"] if m.get("source") == build and m.get("component") in COMPONENTS]
+    members = [m for m in data["member"] if m.get("source") == build and m.get("component") in components]
     by_comp = {m["component"]: m for m in members}
-    missing = [c for c in COMPONENTS if c not in by_comp]
+    missing = [c for c in components if c not in by_comp]
     if missing:
         raise FetchError(f"apple.lock.toml ({build}) missing components: {', '.join(missing)}")
-    return source, [by_comp[c] for c in COMPONENTS]
+    return source, [by_comp[c] for c in components]
 
 
 def sha256_file(path: Path) -> str:
@@ -293,9 +300,14 @@ def _resolve_build_dir(base_dir: Path, members: list[dict], build: str) -> Path:
     return base / build
 
 
-def inspect_apple_dir(directory: str | Path, *, build: str = DEFAULT_BUILD, lock_path: Path | None = None) -> dict:
+def inspect_apple_dir(directory: str | Path, *, build: str = DEFAULT_BUILD, lock_path: Path | None = None,
+                      components: tuple[str, ...] = COMPONENTS) -> dict:
     """Inspect a local directory for complete, SHA-verified Apple IPSW members without network calls."""
-    _source, members = load_apple_members(build, lock_path)
+    _source, members = (
+        load_apple_members(build, lock_path)
+        if components == COMPONENTS
+        else load_apple_members(build, lock_path, components=components)
+    )
     base = Path(directory).expanduser()
     cand = base / build if (base / build).is_dir() else base
     if not cand.is_dir():
@@ -332,11 +344,20 @@ def inspect_apple_dir(directory: str | Path, *, build: str = DEFAULT_BUILD, lock
                 missing=missing, bytes_done=bytes_done, bytes_total=bytes_total)
 
 
+def inspect_apple_boot_dir(directory: str | Path, *, build: str = DEFAULT_BUILD, lock_path: Path | None = None) -> dict:
+    """Inspect local directory for the 4 lightweight (~32 MiB) Apple boot/TrustCache members."""
+    return inspect_apple_dir(directory, build=build, lock_path=lock_path, components=BOOT_COMPONENTS)
+
+
 def fetch_apple_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: Path | None = None,
                        lock_path: Path | None = None, jobs: int = 4, progress=None,
-                       stop=None, opener=None) -> dict[str, Path]:
-    """Download/verify the 7 Apple members + FCS keys; returns {relative_scratch_name: host_path}."""
-    source, members = load_apple_members(build, lock_path)
+                       stop=None, opener=None, components: tuple[str, ...] = COMPONENTS) -> dict[str, Path]:
+    """Download/verify Apple members + FCS keys; returns {relative_scratch_name: host_path}."""
+    source, members = (
+        load_apple_members(build, lock_path)
+        if components == COMPONENTS
+        else load_apple_members(build, lock_path, components=components)
+    )
     out_dir = _resolve_build_dir(Path(cache_dir), members, build)
     out_dir.mkdir(parents=True, exist_ok=True)
     keys_dir = out_dir / "keys"
@@ -378,3 +399,11 @@ def fetch_apple_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: P
         if key_path is not None:
             staged[f"apple/keys/{member['file']}.fcs.pem"] = key_path
     return staged
+
+
+def fetch_apple_boot_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: Path | None = None,
+                            lock_path: Path | None = None, jobs: int = 4, progress=None,
+                            stop=None, opener=None) -> dict[str, Path]:
+    """Fetch only the 4 lightweight (~32 MiB) TrustCache + KernelCache files needed for preserve-data upgrades."""
+    return fetch_apple_inputs(cache_dir, build=build, mirror=mirror, lock_path=lock_path, jobs=jobs,
+                              progress=progress, stop=stop, opener=opener, components=BOOT_COMPONENTS)

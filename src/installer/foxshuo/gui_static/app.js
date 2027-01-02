@@ -99,7 +99,9 @@
       sel.innerHTML = "";
       const empty = document.createElement("option");
       empty.value = "";
-      empty.textContent = candidates.length ? "选择一个已扫描到的引导镜像…" : "未扫描到现有镜像（可手动填入路径）";
+      empty.textContent = candidates.length
+        ? "不选（留空即自动就地更新），或选用已扫描到的引导镜像…"
+        : "默认留空（自动平板就地更新）；未扫描到现有 .img";
       sel.appendChild(empty);
       candidates.forEach((c) => {
         const opt = document.createElement("option");

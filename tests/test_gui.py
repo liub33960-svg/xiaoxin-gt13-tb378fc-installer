@@ -502,15 +502,20 @@ class RealPathTests(GuiServerBase):
         self.assertIsNone(kwargs["boot_image"])
         self.assertTrue(kwargs["dry_run"])
 
-    def test_real_mode_c_write_still_requires_boot_image(self):
-        body = {"mode": "C", "options": {"readonly_check": False, "verify_first": False},
+    def test_real_mode_c_write_without_boot_image_uses_preserve_data_upgrade(self):
+        body = {"mode": "C", "options": {"readonly_check": False, "verify_first": True,
+                                         "prebuilt_dir": "/srv/prebuilt"},
                 "ack_write": True}
-        job, recorded, channel = self._run_real(body, "real C missing image")
-        self.assertEqual(job["status"], "error")
-        self.assertEqual(job["error"]["title"], "还缺少引导镜像")
-        self.assertIn("模式 C", job["error"]["hint"])
-        self.assertEqual(recorded, [])
-        self.assertFalse(channel.closed)
+        job, recorded, channel = self._run_real(body, "real C preserve-data", pending_boot=True)
+        self.assertEqual(job["status"], "paused", job.get("error"))
+        self.assertEqual(job["pending"], "confirm_flash")
+        self.assertTrue(channel.closed)
+        mode, kwargs = recorded[0]
+        self.assertEqual(mode, "C")
+        self.assertIsNone(kwargs["boot_image"])
+        self.assertEqual(kwargs["prebuilt_dir"], "/srv/prebuilt")
+        self.assertFalse(kwargs["dry_run"])
+        self.assertFalse(kwargs["flash_boot"])
 
     def test_real_missing_boot_image_file_is_friendly(self):
         body = {"mode": "C", "options": {"readonly_check": False, "verify_first": False,
@@ -660,11 +665,15 @@ class CliHostRunTests(unittest.TestCase):
         self.assertEqual(kw["prebuilt_dir"], "/data/prebuilt")
         self.assertIn("HOST-RUN OK", out)
 
-    def test_host_run_mode_c_still_requires_boot_image(self):
-        rc, recorded, out, err = self._run_cli(["host-run", "--mode", "C"])
-        self.assertEqual(rc, 2)
-        self.assertEqual(recorded, [])
-        self.assertIn("mode C needs --boot-image", err)
+    def test_host_run_mode_c_without_boot_image_is_open(self):
+        rc, recorded, out, err = self._run_cli(["host-run", "--mode", "C", "--prebuilt-dir", "/data/prebuilt"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(recorded), 1)
+        mode, kw = recorded[0]
+        self.assertEqual(mode, "C")
+        self.assertIsNone(kw["boot_image"])
+        self.assertEqual(kw["prebuilt_dir"], "/data/prebuilt")
+        self.assertIn("HOST-RUN OK", out)
 
     def test_host_run_flash_only_requires_boot_image(self):
         rc, recorded, out, err = self._run_cli(["host-run", "--mode", "B", "--flash-only"])
@@ -723,8 +732,9 @@ class SafetyRedLineTests(unittest.TestCase):
         self.assertEqual(gui.ALLOWED_MODES, ("A", "B", "C"))
         self.assertNotIn("skip_backup", gui.OPTION_KEYS)
         self.assertNotIn("set_active", gui.TOP_KEYS)
-        # modes A/B real entry is open now (no leftover refusal) but C still needs boot_image
+        # modes A/B/C real entry are all open without mandatory boot_image
         self.assertNotIn("real_ab_unsupported", source)
+        self.assertNotIn('boot_image_missing", "还缺少引导镜像', source)
         self.assertIn("apple_mirror", gui.OPTION_KEYS)
         self.assertIn("prebuilt_dir", gui.OPTION_KEYS)
         self.assertIn("安卓数据和分区表完全不动", source)

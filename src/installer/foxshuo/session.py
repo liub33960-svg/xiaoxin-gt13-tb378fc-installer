@@ -431,7 +431,7 @@ class HostSession:
         if mode not in ("A", "B", "C"):
             raise SessionError(f"mode must be A, B or C (got {mode!r})")
         emit = progress or (lambda *_a, **_k: None)
-        on_tablet_assemble = (mode in ("A", "B") and store is None and boot_image is None and not dry_run)
+        on_tablet_assemble = (store is None and boot_image is None and not dry_run)
         staged_uploads: dict[str, Path] | None = None
 
         self.log(f"== mode {mode} ==")
@@ -465,12 +465,19 @@ class HostSession:
             mirror_path = Path(apple_mirror).expanduser() if apple_mirror else None
             if apple_dir is not None:
                 cache_dir = Path(apple_dir).expanduser()
-            elif mirror_path is not None and apple_fetch.inspect_apple_dir(mirror_path)["ready"]:
+            elif mirror_path is not None and (
+                apple_fetch.inspect_apple_boot_dir(mirror_path)["ready"]
+                if mode == "C" else apple_fetch.inspect_apple_dir(mirror_path)["ready"]
+            ):
                 cache_dir = mirror_path
             else:
                 cache_dir = DEFAULT_APPLE_CACHE
-            emit("apple_download", 0.0, "正在准备 Apple macOS 镜像输入")
-            apple_files = apple_fetch.fetch_apple_inputs(cache_dir, mirror=mirror_path, progress=progress)
+            if mode == "C":
+                emit("apple_download", 0.0, "正在准备轻量化 Apple 引导校验输入（约 32 MiB）")
+                apple_files = apple_fetch.fetch_apple_boot_inputs(cache_dir, mirror=mirror_path, progress=progress)
+            else:
+                emit("apple_download", 0.0, "正在准备 Apple macOS 镜像输入")
+                apple_files = apple_fetch.fetch_apple_inputs(cache_dir, mirror=mirror_path, progress=progress)
             staged_uploads = {**apple_files, **prebuilt_files}
         if not on_tablet_assemble and boot_image is None:
             raise SessionError(f"mode {mode} needs a boot_a image")
@@ -494,9 +501,13 @@ class HostSession:
             emit("gpt", 1.0, "分区表保持不变")
         if on_tablet_assemble:
             assert staged_uploads is not None
-            emit("transfer", 0.0, "正在向平板暂存区传输系统资源（支持断点续传）")
+            msg_tx = ("正在向平板暂存区传输保资料增量升级包（约 45 MiB）" if mode == "C"
+                      else "正在向平板暂存区传输系统资源（支持断点续传）")
+            emit("transfer", 0.0, msg_tx)
             transfer = self.upload_scratch_files(staged_uploads, progress=progress)
-            emit("assemble", 0.0, "正在平板端就地组装 macOS 系统盘与引导")
+            msg_asm = ("正在平板端保资料增量升级驱动与引导（macOS 数据盘保持不动）" if mode == "C"
+                       else "正在平板端就地组装 macOS 系统盘与引导")
+            emit("assemble", 0.0, msg_asm)
             with self._long_rpc_timeout(3600.0):
                 asm = self.call("assemble_install", {
                     "build": apple_fetch.DEFAULT_BUILD,

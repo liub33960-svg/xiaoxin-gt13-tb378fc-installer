@@ -321,8 +321,8 @@ def summarize_plan(mode: str, plan: dict, *, erase_userdata: bool = False) -> li
             lines.append("安卓数据和分区表完全不动")
             lines.append("仅重写 macOS 系统盘并更新引导")
         else:
-            lines.append("分区表、macOS 系统盘与所有数据都不会改动")
-            lines.append("只更新引导（boot）与驱动参数")
+            lines.append("分区表、macOS 系统盘与所有个人数据都不会改动")
+            lines.append("原地增量更新驱动、App、内核与启动引导（保留 macOS 资料与设置）")
     except Exception:
         pass
     return lines
@@ -962,9 +962,9 @@ class GuiController:
             dict(id="B", name="升级 macOS", tagline="重写 macOS 系统与最新驱动",
                  desc="安卓数据与分区表完全不动，只把 macOS 系统盘和引导升级成最新版（预置驱动与软件一起更新）。",
                  risks=["已有双系统时选这个", "安卓数据与分区表完全不动"]),
-            dict(id="C", name="仅更新引导", tagline="十几秒更新引导，留着以后升级用",
-                 desc="不动系统盘和任何数据，只更新 96 MiB 引导镜像（内核 / kext 驱动 / 启动参数）。",
-                 risks=["十几秒完成", "需要指定 96 MiB .img 引导文件"]),
+            dict(id="C", name="仅更新引导", tagline="保资料增量更新（推荐日常升级驱动 / App / 内核）",
+                 desc="不重装 macOS，也不动分区表和所有个人数据，原地更新硬件驱动、控制中心与启动引导；如有现成 96 MiB .img 也可手动指定直刷。",
+                 risks=["macOS 资料与应用全保留", "无需重传 13 GB 系统镜像（约 45 MiB）"]),
         ]
 
     # ------------------------------------------------------------------------------ run control
@@ -1386,11 +1386,8 @@ class GuiController:
         channel = None
         try:
             boot_image = self._read_boot_image(opts.get("boot_image") or "")
-            # Modes A/B synthesise boot_a on the tablet itself, so no local --boot-image is
-            # required.  Mode C only updates the boot partition and still needs a verified image.
-            if write and req["mode"] == "C" and boot_image is None:
-                raise BadRequest("boot_image_missing", "还缺少引导镜像",
-                                 "模式 C 需要上传 96 MiB 引导镜像：请展开“高级选项”，在“引导镜像”里选择 .img 文件。")
+            # Modes A/B/C all support on-tablet boot_a assembly when --boot-image is omitted
+            # (Mode C only transmits ~45 MiB of prebuilt + Apple boot components and preserves macOS Data).
             channel, session = self._open_real_session(req, job, work_mode=req["mode"] if write else None)
             workdir = session.workdir
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)

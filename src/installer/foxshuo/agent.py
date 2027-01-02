@@ -61,7 +61,7 @@ class TabletAgent:
                  vendor_extents=None, metadata_node: str | None = None,
                  persist_node: str | None = None, probe_problems=None,
                  work_root: str | None = None, scratch_dir: str | Path | None = None,
-                 assembler=None, version: str = AGENT_VERSION, rebooter=None):
+                 assembler=None, preserve_assembler=None, version: str = AGENT_VERSION, rebooter=None):
         self.disk = disk
         self.board = board or load_board()
         self.boot_targets = {"boot_a": boot_a, "boot_b": boot_b}
@@ -78,6 +78,7 @@ class TabletAgent:
         self.work_root = work_root or "/run/foxshuo-work"
         self.scratch_dir_override = Path(scratch_dir) if scratch_dir else None
         self.assembler = assembler
+        self.preserve_assembler = preserve_assembler
         self.version = version
         self.rebooter = rebooter
         self.progress_cb = None
@@ -690,7 +691,7 @@ class TabletAgent:
 
     def op_scratch_prepare(self, params: dict, blob: bytes) -> dict:
         self._require_not_done()
-        self._require_mode("A", "B")
+        self._require_mode("A", "B", "C")
         self._require_backup()
         if self.mode == "A" and not self._gpt_applied:
             raise AgentError("state_error", "mode A: partition table must be written before scratch")
@@ -700,6 +701,21 @@ class TabletAgent:
         build = str(params.get("build") or "26C91")
         if self._scratch_root is not None:
             return dict(self._scratch_meta, reused=True)
+        if self.mode == "C":
+            v_store = verify_store(self.disk, self.macos_first, self.geometry.partition_bytes,
+                                   sector=self.board.sector_bytes)
+            if not v_store["valid"]:
+                raise AgentError("store_verify_failed",
+                                 "existing macos SHNGDATA store is invalid (use Mode B to reinstall): "
+                                 + "; ".join(v_store["errors"]))
+            mount_dir = self.scratch_dir_override if self.scratch_dir_override is not None else Path("/run/foxshuo-scratch-c")
+            mount_dir.mkdir(parents=True, exist_ok=True)
+            state = "override" if self.scratch_dir_override is not None else "ram_tmpfs"
+            self._scratch_root = mount_dir
+            self._scratch_meta = dict(mount=str(mount_dir), state=state, preserve_data=True,
+                                      first_byte=0, workspace_bytes=0, scratch_bytes=0, build=build)
+            self._note(f"scratch_prepare: mode C {state} at {mount_dir} (macos partition untouched)")
+            return dict(self._scratch_meta)
         # Clear store header block 0 before touching workspace/scratch so incomplete stores stay closed.
         part_base = self.macos_first * self.board.sector_bytes
         self.disk.write(part_base, bytes(self.geometry.page))
@@ -882,6 +898,8 @@ class TabletAgent:
                     if res2.returncode != 0 and os.path.ismount(self._scratch_root):
                         raise AgentError("scratch_busy",
                                          f"failed to unmount {self._scratch_root}: {res2.stderr.strip()}")
+            elif self._scratch_meta and self._scratch_meta.get("preserve_data"):
+                shutil.rmtree(self._scratch_root, ignore_errors=True)
         if self._scratch_loop is not None:
             lp = self._scratch_loop
             self._scratch_loop = None
@@ -892,7 +910,7 @@ class TabletAgent:
 
     def op_assemble_install(self, params: dict, blob: bytes) -> dict:
         self._require_not_done()
-        self._require_mode("A", "B")
+        self._require_mode("A", "B", "C")
         self._require_backup()
         if self.mode == "A" and not self._gpt_applied:
             raise AgentError("state_error", "mode A: partition table must be written before assemble_install")
@@ -925,11 +943,17 @@ class TabletAgent:
         account = params.get("account")
         flash_boot = bool(params.get("flash_boot", True))
         boot_out_dir = Path(params.get("boot_out_dir") or (Path(self.work_root) / "boot"))
-        assemble_fn = self.assembler or tablet_assemble.assemble_on_tablet
+        preserve_data = (self.mode == "C")
+        if preserve_data:
+            assemble_fn = self.preserve_assembler or tablet_assemble.assemble_boot_preserve_data
+        else:
+            assemble_fn = self.assembler or tablet_assemble.assemble_on_tablet
 
         try:
             import inspect
             extra_kw = {"allow_unlisted_firmware": True} if bool(params.get("allow_unlisted_firmware", False)) else {}
+            if not preserve_data:
+                extra_kw["workspace_bytes"] = workspace_bytes
             try:
                 sig = inspect.signature(assemble_fn)
                 if "progress" in sig.parameters or any(
@@ -942,7 +966,6 @@ class TabletAgent:
                 disk=self.disk,
                 macos_first_sector=self.macos_first,
                 macos_partition_bytes=self.geometry.partition_bytes,
-                workspace_bytes=workspace_bytes,
                 scratch_dir=self._scratch_root,
                 firmware_dir=fw_dir,
                 stock_boot_a=stock_boot_a,

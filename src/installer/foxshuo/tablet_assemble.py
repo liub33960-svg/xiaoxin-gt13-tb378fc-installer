@@ -175,10 +175,11 @@ def verify_and_unpack_prebuilts(prebuilt_dir: Path, unpack_dir: Path, *,
 # ---------------------------------------------------------------------------------------------
 
 def prepare_apple_inputs(apple_dir: Path, *, build: str = "26C91", lock_path: Path | None = None,
-                         unlink_encrypted: bool = True, progress=None) -> dict[str, Path]:
-    """Verify the 7 pinned Apple members and decrypt .aea archives in-place."""
+                         unlink_encrypted: bool = True, components: tuple[str, ...] = apple_fetch.COMPONENTS,
+                         progress=None) -> dict[str, Path]:
+    """Verify pinned Apple members and decrypt .aea archives in-place."""
     apple_dir = Path(apple_dir)
-    _source, members = apple_fetch.load_apple_members(build, lock_path)
+    _source, members = apple_fetch.load_apple_members(build, lock_path, components=components)
     out: dict[str, Path] = {}
     keys_dir = apple_dir / "keys"
     for idx, m in enumerate(members, 1):
@@ -457,7 +458,7 @@ def make_native_local_job(apfs_ko: Path = APFS_KO):
 
 def scan_inventory_native(root_disk: Path, layout: dict, data_seed: Path, work_dir: Path,
                           scanner: Path, *, project_image: Path | None = None,
-                          apfs_ko: Path = APFS_KO) -> dict:
+                          include_data: bool = True, apfs_ko: Path = APFS_KO) -> dict:
     """Native-Linux replacement for trust_gate.scan (mounts volumes read-only cleanly, zero QEMU)."""
     ensure_apfs_module(apfs_ko)
     work_dir = Path(work_dir)
@@ -465,8 +466,9 @@ def scan_inventory_native(root_disk: Path, layout: dict, data_seed: Path, work_d
     main = layout["main"]
     roles = {v["role"]: v["index"] for v in main["volumes"]}
     vol_specs = [("OS", roles[0x1], main["offset"], main["size"]),
-                 ("Preboot", roles[0x10], main["offset"], main["size"]),
-                 ("Data", roles[0x40], main["offset"], main["size"])]
+                 ("Preboot", roles[0x10], main["offset"], main["size"])]
+    if include_data:
+        vol_specs.append(("Data", roles[0x40], main["offset"], main["size"]))
     targets: list[tuple[str, Path, int | None, int | None, str]] = [
         (label, root_disk, off, sz, f"ro,vol={idx}") for label, idx, off, sz in vol_specs
     ]
@@ -651,6 +653,244 @@ def seal_store_inplace(disk: Disk, macos_first_sector: int, geometry: store_mod.
     return dict(pages=geometry.pages, present_pages=present, logical_bytes=geometry.logical_bytes)
 
 
+def _read_only_volumes(disk_path: Path, base_offset: int, logical: int, mkapfs: Path,
+                       system_disk_mod, repo_dir: Path) -> dict:
+    """Parse APFS containers and volume layout strictly read-only (zero writes to macos partition)."""
+    import uuid
+    tools = system_disk_mod.volume_tools(mkapfs)
+    grow_mod = getattr(tools, "grow", None)
+    if grow_mod is None:
+        spec = importlib.util.spec_from_file_location(
+            "grow_data_store", repo_dir / "image/apfs-tools/scripts/grow-data-store.py"
+        )
+        assert spec and spec.loader
+        grow_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(grow_mod)
+    fletcher64 = grow_mod.fletcher64
+
+    class _ReadOnlyImage:
+        def __init__(self, offset: int, length: int):
+            self.handle = open(disk_path, "rb")
+            self.fd = self.handle.fileno()
+            self.offset = base_offset + offset
+            self.length = length
+            self.changed: set[int] = set()
+
+        def block(self, number: int, kind: int | None = None) -> bytearray:
+            if number < 0 or (number + 1) * PAGE > self.length:
+                raise AssembleError(f"APFS block {number} out of range (length={self.length})")
+            data = bytearray(os.pread(self.fd, PAGE, self.offset + number * PAGE))
+            if len(data) != PAGE:
+                raise AssembleError(f"APFS short read at block {number}: got {len(data)} B")
+            if fletcher64(data[8:]) != data[:8]:
+                raise AssembleError(f"APFS checksum mismatch at block {number}")
+            if kind is not None and struct.unpack_from("<I", data, 24)[0] & 0xFFFF != kind:
+                raise AssembleError(f"APFS block {number}: unexpected object type {kind:#x}")
+            return data
+
+        def close(self) -> None:
+            self.handle.close()
+
+    result = {}
+    for name, (offset, size) in zip(("isc", "main"), system_disk_mod.geometry(logical)):
+        ro_img = _ReadOnlyImage(offset, size)
+        try:
+            entries = []
+            for index, _, _, apsb in tools.Container(ro_img).volumes():
+                role, = struct.unpack_from("<H", apsb, tools.APSB_ROLE)
+                entries.append(dict(
+                    index=index,
+                    name=bytes(apsb[tools.APSB_NAME:tools.APSB_NAME + 256]).split(b"\0")[0].decode("utf-8", "replace"),
+                    role=role,
+                    uuid=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_UUID:tools.APSB_UUID + 16]))).upper(),
+                    group=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_GROUP:tools.APSB_GROUP + 16]))).upper(),
+                    features=tools.u64(apsb, tools.APSB_FEATURES),
+                ))
+            result[name] = dict(offset=offset, size=size, volumes=entries)
+        finally:
+            ro_img.close()
+    return result
+
+
+def _prepare_assemble_context(*, scratch_dir: Path, firmware_dir: Path, upstream_src: Path, bin_dir: Path,
+                              apfs_ko: Path, build: str, account: dict | None,
+                              apple_components: tuple[str, ...], prebuilt_sums_pin: Path | None,
+                              allow_unlisted_firmware: bool, emit) -> dict:
+    """Verify prebuilts + Apple inputs, build upstream workspace and desktop recipe."""
+    scratch_dir = Path(scratch_dir)
+    prebuilt_dir = scratch_dir / "prebuilt"
+    apple_dir = scratch_dir / "apple"
+    work_dir = scratch_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    mkapfs = bin_dir / "mkapfs"
+    apfsck = bin_dir / "apfsck"
+    scanner = bin_dir / "macho-inventory"
+    for tool in (mkapfs, apfsck, scanner):
+        if not tool.is_file():
+            raise AssembleError(f"missing on-tablet binary: {tool}")
+
+    emit("verify", 0.0, "校验并解包预编译系统组件")
+    manifest, prebuilt_dirs = verify_and_unpack_prebuilts(
+        prebuilt_dir, work_dir / "prebuilts", expected_sums_file=prebuilt_sums_pin,
+    )
+
+    emit("decrypt", 0.0, "校验并准备 Apple macOS 镜像输入")
+    apple_files = prepare_apple_inputs(
+        apple_dir, build=build, unlink_encrypted=True, components=apple_components, progress=emit,
+    )
+
+    revision = (manifest.get("commit") or "unknown")[:12]
+    epoch = str(manifest.get("source_date_epoch") or 1794009600)
+    env_extra = {
+        "PROJECT_REVISION": revision,
+        "SOURCE_DATE_EPOCH": epoch,
+        "APFS_PREBUILT_DIR": str(bin_dir),
+    }
+
+    emit("prepare", 0.2, "准备工作目录与驱动配置")
+    ws = prepare_upstream_workspace(upstream_src, firmware_dir, prebuilt_dirs, work_dir / "up",
+                                    kernelcache_im4p=apple_files["KernelCache"])
+    repo_dir, build_dir, boot_dir = ws["repo_dir"], ws["build_dir"], ws["boot_dir"]
+    if ws["foxshuo_slim"]:
+        env_extra["FOXSHUO_SLIM"] = "1"
+    if allow_unlisted_firmware:
+        env_extra["FOXSHUO_ALLOW_UNLISTED_FIRMWARE"] = "1"
+
+    img_dir = str(repo_dir / "image")
+    if img_dir not in sys.path:
+        sys.path.insert(0, img_dir)
+    import apfs_vm  # type: ignore
+    import apple_trust  # type: ignore
+    import build_volumes  # type: ignore
+    import packed_ramdisk  # type: ignore
+    import system_disk  # type: ignore
+    import trust_gate  # type: ignore
+
+    native_job = make_native_local_job(apfs_ko)
+    apfs_vm.job = native_job
+    build_volumes.job = native_job
+    trust_gate.apfs_vm.job = native_job
+
+    tools = apfs_vm.Local(work_dir / "apfs-work", apfs_ko, bin_dir)
+    desktop_mod = runpy.run_path(str(repo_dir / "tools/build-support/desktop.py"))
+    recipe_work = work_dir / "recipe"
+    recipe_work.mkdir(parents=True, exist_ok=True)
+    prev_env = os.environ.copy()
+    try:
+        os.environ.update(env_extra)
+        recipe_in: Path | None = None
+        if account:
+            recipe_in = recipe_work / "account.toml"
+            lines = ["[settings]"]
+            for k, v in account.items():
+                lines.append(f"{json.dumps(k)} = {json.dumps(v, ensure_ascii=False)}")
+            recipe_in.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        recipe_toml = desktop_mod["desktop_recipe"](build_dir, recipe_in, recipe_work, development=False)
+    finally:
+        os.environ.clear()
+        os.environ.update(prev_env)
+    recipe = tomllib.loads(recipe_toml.read_text(encoding="utf-8"))
+    recipe["base"] = recipe_toml.parent
+
+    return dict(
+        scratch_dir=scratch_dir, apple_dir=apple_dir, work_dir=work_dir,
+        mkapfs=mkapfs, apfsck=apfsck, scanner=scanner, manifest=manifest,
+        env_extra=env_extra, repo_dir=repo_dir, build_dir=build_dir, boot_dir=boot_dir,
+        foxshuo_slim=ws["foxshuo_slim"], apfs_vm=apfs_vm, apple_trust=apple_trust,
+        build_volumes=build_volumes, packed_ramdisk=packed_ramdisk,
+        system_disk=system_disk, trust_gate=trust_gate, tools=tools,
+        apple_files=apple_files, recipe=recipe,
+    )
+
+
+def _build_boot_from_layout(*, ctx: dict, window_dev: Path, layout: dict, logical: int,
+                            stock_boot_a: bytes, build: str, system_uuid: str | None,
+                            debug: bool, boot_out_dir: Path, apple_components: tuple[str, ...],
+                            apfs_ko: Path, include_data: bool, emit) -> tuple[str, Path, bytes]:
+    """Build Project volume, TrustCache, KC, ADT and assemble/verify 96 MiB `boot_a.img`."""
+    work_dir = ctx["work_dir"]
+    mkapfs = ctx["mkapfs"]
+    scanner = ctx["scanner"]
+    build_volumes = ctx["build_volumes"]
+    packed_ramdisk = ctx["packed_ramdisk"]
+    system_disk = ctx["system_disk"]
+    apple_trust = ctx["apple_trust"]
+    trust_gate = ctx["trust_gate"]
+    tools = ctx["tools"]
+    repo_dir = ctx["repo_dir"]
+    build_dir = ctx["build_dir"]
+    boot_dir = ctx["boot_dir"]
+    env_extra = ctx["env_extra"]
+    recipe = ctx["recipe"]
+
+    sys_vol = next((v for v in layout["main"]["volumes"] if v["role"] == 0x1), None)
+    if sys_vol is None:
+        raise AssembleError("APFS main container missing System (OS) volume")
+    if system_uuid and bp.canonical_uuid(system_uuid) != sys_vol["uuid"]:
+        raise AssembleError(f"built System UUID {sys_vol['uuid']} != requested {system_uuid}")
+    chosen_uuid = sys_vol["uuid"]
+
+    emit("project", 0.65, "构建只读项目卷并计算 TrustCache 签名")
+    proj_work = work_dir / "proj-work"
+    shutil.rmtree(proj_work, ignore_errors=True)
+    proj_work.mkdir(parents=True, exist_ok=True)
+    proj_img = proj_work / "project.img"
+    proj_mib = build_volumes.project_size_mib(recipe)
+    build_volumes.empty(proj_img, proj_mib << 20)
+    subprocess.run([str(mkapfs), "-L", "Project", "-u", build_volumes.UUID["Project"], str(proj_img)],
+                   check=True, stdout=subprocess.DEVNULL)
+    build_volumes.project(tools, proj_img, proj_work, recipe)
+    proj_packed = proj_work / "scratch-project.img"
+    packed_ramdisk.pack(proj_img, proj_packed)
+    disk_seed = proj_work / "scratch-disk.img"
+    system_disk.empty_seed(disk_seed, logical)
+
+    (work_dir / "disk.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
+    trust_scan = work_dir / "trust-scan"
+    shutil.rmtree(trust_scan, ignore_errors=True)
+    inv = scan_inventory_native(window_dev, layout, disk_seed, trust_scan,
+                                scanner, project_image=proj_packed,
+                                include_data=include_data, apfs_ko=apfs_ko)
+    apple_cache_link = work_dir / "apple-links"
+    apple_cache_link.mkdir(parents=True, exist_ok=True)
+    _, apple_members = apple_fetch.load_apple_members(build, components=apple_components)
+    base_trust = apple_trust.apple_bundle(ctx["apple_dir"], apple_members)
+    final_trust = trust_gate.make_trust(inv["records"], base_trust)
+
+    emit("kc_adt", 0.8, "链接 KernelCollection 并生成设备树")
+    boot_out_dir = Path(boot_out_dir)
+    parts_dir = boot_out_dir / "parts"
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    for sub in ("boot", "kernel"):
+        (parts_dir / sub).mkdir(parents=True, exist_ok=True)
+    link_kernel_collection(repo_dir, build_dir, parts_dir / boot_parts.KC_LZ4,
+                           parts_dir / boot_parts.KC_RAW_SIZE, env_extra=env_extra)
+    build_board_adt(repo_dir, boot_dir / "zhiyu.hw.dtb", chosen_uuid, parts_dir / boot_parts.ADT,
+                    debug=debug, env_extra=env_extra)
+
+    for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
+        fname = Path(rel).name
+        shutil.copy2(boot_dir / fname, parts_dir / rel)
+    key_src = boot_dir / "avb_testkey_rsa4096.pem"
+    if key_src.is_file():
+        shutil.copy2(key_src, parts_dir / boot_parts.KEY)
+    (parts_dir / boot_parts.SEED).write_bytes(disk_seed.read_bytes() + proj_packed.read_bytes())
+    (parts_dir / boot_parts.TRUST).write_bytes(final_trust)
+    loaded_parts = boot_parts.load_parts(parts_dir)
+    key_pem = loaded_parts.get(boot_parts.KEY) or boot_parts.DEFAULT_KEY_PATH.read_text(encoding="utf-8")
+    payload = boot_parts.build_payload(loaded_parts, debug=debug)
+    boot_image = boot_parts.assemble_boot_a(
+        loaded_parts, stock_boot_a, debug=debug, system_uuid=chosen_uuid, key_pem=key_pem, payload=payload,
+    )
+    v_boot = boot_parts.verify_boot_a(boot_image, key_pem=key_pem, debug=debug, system_uuid=chosen_uuid)
+    if not v_boot["ok"]:
+        raise AssembleError("assembled boot_a self-check failed: " + "; ".join(v_boot["problems"]))
+    boot_out = boot_out_dir / "boot_a.img"
+    boot_out.write_bytes(boot_image)
+    return chosen_uuid, boot_out, boot_image
+
+
 def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
                        workspace_bytes: int, scratch_dir: Path, firmware_dir: Path,
                        stock_boot_a: bytes, sector: int = 4096, build: str = "26C91",
@@ -677,6 +917,100 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
         raise AssembleError(f"upstream helper aborted cleanly (SystemExit {exc.code})") from exc
 
 
+def assemble_boot_preserve_data(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
+                                scratch_dir: Path, firmware_dir: Path, stock_boot_a: bytes,
+                                sector: int = 4096, build: str = "26C91",
+                                system_uuid: str | None = None, debug: bool = False,
+                                account: dict | None = None, detach_scratch=None,
+                                boot_out_dir: Path = Path("/run/foxshuo-boot"),
+                                upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
+                                apfs_ko: Path = APFS_KO, prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
+                                allow_unlisted_firmware: bool = False,
+                                progress=None) -> dict:
+    """Preserve existing macOS System/Data/Preboot partition untouched and rebuild 96 MiB `boot_a`."""
+    try:
+        return _assemble_boot_preserve_data_impl(
+            disk=disk, macos_first_sector=macos_first_sector,
+            macos_partition_bytes=macos_partition_bytes, scratch_dir=scratch_dir,
+            firmware_dir=firmware_dir, stock_boot_a=stock_boot_a, sector=sector,
+            build=build, system_uuid=system_uuid, debug=debug, account=account,
+            detach_scratch=detach_scratch, boot_out_dir=boot_out_dir,
+            upstream_src=upstream_src, bin_dir=bin_dir, apfs_ko=apfs_ko,
+            prebuilt_sums_pin=prebuilt_sums_pin,
+            allow_unlisted_firmware=allow_unlisted_firmware,
+            progress=progress,
+        )
+    except SystemExit as exc:
+        raise AssembleError(f"upstream helper aborted cleanly (SystemExit {exc.code})") from exc
+
+
+def _assemble_boot_preserve_data_impl(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
+                                      scratch_dir: Path, firmware_dir: Path, stock_boot_a: bytes,
+                                      sector: int = 4096, build: str = "26C91",
+                                      system_uuid: str | None = None, debug: bool = False,
+                                      account: dict | None = None, detach_scratch=None,
+                                      boot_out_dir: Path = Path("/run/foxshuo-boot"),
+                                      upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
+                                      apfs_ko: Path = APFS_KO,
+                                      prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
+                                      allow_unlisted_firmware: bool = False,
+                                      progress=None) -> dict:
+    if sector <= 0 or sector % 512:
+        raise AssembleError(f"invalid sector size: {sector}")
+    emit = progress or (lambda *_a, **_k: None)
+    v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes, sector=sector)
+    if not v_store["valid"]:
+        raise AssembleError("existing macos SHNGDATA store is invalid (use Mode B to reinstall): "
+                            + "; ".join(v_store["errors"]))
+
+    ctx = _prepare_assemble_context(
+        scratch_dir=scratch_dir, firmware_dir=firmware_dir, upstream_src=upstream_src,
+        bin_dir=bin_dir, apfs_ko=apfs_ko, build=build, account=account,
+        apple_components=apple_fetch.BOOT_COMPONENTS,
+        prebuilt_sums_pin=prebuilt_sums_pin,
+        allow_unlisted_firmware=allow_unlisted_firmware,
+        emit=emit,
+    )
+    geometry = store_mod.StoreGeometry(macos_partition_bytes)
+    part_base = macos_first_sector * sector
+    first_byte = geometry.first_page_block * PAGE
+    logical = geometry.logical_bytes
+
+    ensure_apfs_module(apfs_ko)
+    emit("system_disk", 0.2, "正在只读扫描现有 macOS 系统卷（完全不动个人数据）")
+    layout = _read_only_volumes(Path(disk.path), part_base + first_byte, logical,
+                                ctx["mkapfs"], ctx["system_disk"], ctx["repo_dir"])
+    roles_present = {v["role"] for v in layout["main"]["volumes"]}
+    for need_role, label in ((0x1, "OS"), (0x10, "Preboot"), (0x40, "Data")):
+        if need_role not in roles_present:
+            raise AssembleError(f"existing macOS container missing {label} volume (use Mode B to reinstall)")
+
+    window_dev = Path(_attach_loop(Path(disk.path), offset=part_base + first_byte, size=logical, readonly=True))
+    try:
+        chosen_uuid, boot_out, boot_image = _build_boot_from_layout(
+            ctx=ctx, window_dev=window_dev, layout=layout, logical=logical,
+            stock_boot_a=stock_boot_a, build=build, system_uuid=system_uuid,
+            debug=debug, boot_out_dir=boot_out_dir,
+            apple_components=apple_fetch.BOOT_COMPONENTS,
+            apfs_ko=apfs_ko, include_data=False, emit=emit,
+        )
+    finally:
+        _detach_loop(str(window_dev))
+    if detach_scratch is not None:
+        detach_scratch()
+    emit("seal", 1.0, "保资料增量引导构建与自检全部通过（macOS 盘 0 字节写入）")
+    return dict(
+        ok=True,
+        preserve_data=True,
+        system_uuid=chosen_uuid,
+        boot_a_path=str(boot_out),
+        boot_a_sha256=hashlib.sha256(boot_image).hexdigest(),
+        boot_a_bytes=len(boot_image),
+        store_verify=v_store,
+        foxshuo_slim=ctx["foxshuo_slim"],
+    )
+
+
 def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
                              workspace_bytes: int, scratch_dir: Path, firmware_dir: Path,
                              stock_boot_a: bytes, sector: int = 4096, build: str = "26C91",
@@ -691,61 +1025,23 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
     if sector <= 0 or sector % 512:
         raise AssembleError(f"invalid sector size: {sector}")
     emit = progress or (lambda *_a, **_k: None)
-    scratch_dir = Path(scratch_dir)
-    prebuilt_dir = scratch_dir / "prebuilt"
-    apple_dir = scratch_dir / "apple"
-    work_dir = scratch_dir / "work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-
-    mkapfs = bin_dir / "mkapfs"
-    apfsck = bin_dir / "apfsck"
-    scanner = bin_dir / "macho-inventory"
-    for tool in (mkapfs, apfsck, scanner):
-        if not tool.is_file():
-            raise AssembleError(f"missing on-tablet binary: {tool}")
-
-    emit("verify", 0.0, "校验并解包预编译系统组件")
-    manifest, prebuilt_dirs = verify_and_unpack_prebuilts(
-        prebuilt_dir, work_dir / "prebuilts", expected_sums_file=prebuilt_sums_pin,
+    ctx = _prepare_assemble_context(
+        scratch_dir=scratch_dir, firmware_dir=firmware_dir, upstream_src=upstream_src,
+        bin_dir=bin_dir, apfs_ko=apfs_ko, build=build, account=account,
+        apple_components=apple_fetch.COMPONENTS,
+        prebuilt_sums_pin=prebuilt_sums_pin,
+        allow_unlisted_firmware=allow_unlisted_firmware,
+        emit=emit,
     )
+    work_dir = ctx["work_dir"]
+    mkapfs = ctx["mkapfs"]
+    apfsck = ctx["apfsck"]
+    apple_files = ctx["apple_files"]
+    build_volumes = ctx["build_volumes"]
+    system_disk = ctx["system_disk"]
+    tools = ctx["tools"]
+    recipe = ctx["recipe"]
 
-    emit("decrypt", 0.0, "校验并解密 Apple macOS 镜像")
-    apple_files = prepare_apple_inputs(apple_dir, build=build, unlink_encrypted=True, progress=emit)
-
-    revision = (manifest.get("commit") or "unknown")[:12]
-    epoch = str(manifest.get("source_date_epoch") or 1794009600)
-    env_extra = {
-        "PROJECT_REVISION": revision,
-        "SOURCE_DATE_EPOCH": epoch,
-        "APFS_PREBUILT_DIR": str(bin_dir),
-    }
-
-    emit("prepare", 0.2, "准备工作目录与驱动配置")
-    ws = prepare_upstream_workspace(upstream_src, firmware_dir, prebuilt_dirs, work_dir / "up",
-                                    kernelcache_im4p=apple_files["KernelCache"])
-    repo_dir, build_dir, boot_dir = ws["repo_dir"], ws["build_dir"], ws["boot_dir"]
-    if ws["foxshuo_slim"]:
-        env_extra["FOXSHUO_SLIM"] = "1"
-    if allow_unlisted_firmware:
-        env_extra["FOXSHUO_ALLOW_UNLISTED_FIRMWARE"] = "1"
-
-    # Import upstream image modules cleanly inside sys.path
-    img_dir = str(repo_dir / "image")
-    sys.path.insert(0, img_dir)
-    import apfs_vm  # type: ignore
-    import apple_trust  # type: ignore
-    import build_volumes  # type: ignore
-    import packed_ramdisk  # type: ignore
-    import system_disk  # type: ignore
-    import trust_gate  # type: ignore
-
-    # Route apfs_vm.job directly to native Linux loop mounts without QEMU
-    native_job = make_native_local_job(apfs_ko)
-    apfs_vm.job = native_job
-    build_volumes.job = native_job
-    trust_gate.apfs_vm.job = native_job
-
-    tools = apfs_vm.Local(work_dir / "apfs-work", apfs_ko, bin_dir)
     geometry = store_mod.StoreGeometry(macos_partition_bytes)
     part_base = macos_first_sector * sector
     first_byte = geometry.first_page_block * PAGE
@@ -756,27 +1052,6 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
     container_bytes = (container_bytes // MIB) * MIB
     if container_bytes < 20 * GIB:
         raise AssembleError(f"workspace {workspace_bytes >> 30} GiB too small for initial APFS container")
-
-    # Save previous env before running upstream desktop.py helpers
-    desktop_mod = runpy.run_path(str(repo_dir / "tools/build-support/desktop.py"))
-    recipe_work = work_dir / "recipe"
-    recipe_work.mkdir(parents=True, exist_ok=True)
-    prev_env = os.environ.copy()
-    try:
-        os.environ.update(env_extra)
-        recipe_in: Path | None = None
-        if account:
-            recipe_in = recipe_work / "account.toml"
-            lines = ["[settings]"]
-            for k, v in account.items():
-                lines.append(f"{json.dumps(k)} = {json.dumps(v, ensure_ascii=False)}")
-            recipe_in.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        recipe_toml = desktop_mod["desktop_recipe"](build_dir, recipe_in, recipe_work, development=False)
-    finally:
-        os.environ.clear()
-        os.environ.update(prev_env)
-    recipe = tomllib.loads(recipe_toml.read_text(encoding="utf-8"))
-    recipe["base"] = recipe_toml.parent
 
     # Clear block 0 before writing anything inside workspace
     disk.write(part_base, bytes(PAGE))
@@ -794,69 +1069,13 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
             tools, window_dev, logical, lambda name: apple_files[name], recipe,
             in_system=False, tmp=vol_tmp, grown=container_bytes,
         )
-        sys_vol = next(v for v in layout["main"]["volumes"] if v["role"] == 0x1)
-        if system_uuid and bp.canonical_uuid(system_uuid) != sys_vol["uuid"]:
-            raise AssembleError(f"built System UUID {sys_vol['uuid']} != requested {system_uuid}")
-        chosen_uuid = sys_vol["uuid"]
-
-        emit("project", 0.65, "构建只读项目卷并计算 TrustCache 签名")
-        proj_work = work_dir / "proj-work"
-        shutil.rmtree(proj_work, ignore_errors=True)
-        proj_work.mkdir(parents=True, exist_ok=True)
-        proj_img = proj_work / "project.img"
-        proj_mib = build_volumes.project_size_mib(recipe)
-        build_volumes.empty(proj_img, proj_mib << 20)
-        subprocess.run([str(mkapfs), "-L", "Project", "-u", build_volumes.UUID["Project"], str(proj_img)],
-                       check=True, stdout=subprocess.DEVNULL)
-        build_volumes.project(tools, proj_img, proj_work, recipe)
-        proj_packed = proj_work / "scratch-project.img"
-        packed_ramdisk.pack(proj_img, proj_packed)
-        disk_seed = proj_work / "scratch-disk.img"
-        system_disk.empty_seed(disk_seed, logical)
-
-        # TrustCache inventory across OS + Preboot + Data + Project
-        (work_dir / "disk.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
-        trust_scan = work_dir / "trust-scan"
-        shutil.rmtree(trust_scan, ignore_errors=True)
-        inv = scan_inventory_native(window_dev, layout, disk_seed, trust_scan,
-                                    scanner, project_image=proj_packed, apfs_ko=apfs_ko)
-        apple_cache_link = work_dir / "apple-links"
-        apple_cache_link.mkdir(parents=True, exist_ok=True)
-        _, apple_members = apple_fetch.load_apple_members(build)
-        base_trust = apple_trust.apple_bundle(apple_dir, apple_members)
-        final_trust = trust_gate.make_trust(inv["records"], base_trust)
-
-        emit("kc_adt", 0.8, "链接 KernelCollection 并生成设备树")
-        boot_out_dir = Path(boot_out_dir)
-        parts_dir = boot_out_dir / "parts"
-        shutil.rmtree(parts_dir, ignore_errors=True)
-        for sub in ("boot", "kernel"):
-            (parts_dir / sub).mkdir(parents=True, exist_ok=True)
-        link_kernel_collection(repo_dir, build_dir, parts_dir / boot_parts.KC_LZ4,
-                               parts_dir / boot_parts.KC_RAW_SIZE, env_extra=env_extra)
-        build_board_adt(repo_dir, boot_dir / "zhiyu.hw.dtb", chosen_uuid, parts_dir / boot_parts.ADT,
-                        debug=debug, env_extra=env_extra)
-
-        # Copy all small boot_a parts into RAM tmpfs BEFORE detaching scratch
-        for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
-            fname = Path(rel).name
-            shutil.copy2(boot_dir / fname, parts_dir / rel)
-        key_src = boot_dir / "avb_testkey_rsa4096.pem"
-        if key_src.is_file():
-            shutil.copy2(key_src, parts_dir / boot_parts.KEY)
-        (parts_dir / boot_parts.SEED).write_bytes(disk_seed.read_bytes() + proj_packed.read_bytes())
-        (parts_dir / boot_parts.TRUST).write_bytes(final_trust)
-        loaded_parts = boot_parts.load_parts(parts_dir)
-        key_pem = loaded_parts.get(boot_parts.KEY) or boot_parts.DEFAULT_KEY_PATH.read_text(encoding="utf-8")
-        payload = boot_parts.build_payload(loaded_parts, debug=debug)
-        boot_image = boot_parts.assemble_boot_a(
-            loaded_parts, stock_boot_a, debug=debug, system_uuid=chosen_uuid, key_pem=key_pem, payload=payload,
+        chosen_uuid, boot_out, boot_image = _build_boot_from_layout(
+            ctx=ctx, window_dev=window_dev, layout=layout, logical=logical,
+            stock_boot_a=stock_boot_a, build=build, system_uuid=system_uuid,
+            debug=debug, boot_out_dir=boot_out_dir,
+            apple_components=apple_fetch.COMPONENTS,
+            apfs_ko=apfs_ko, include_data=True, emit=emit,
         )
-        v_boot = boot_parts.verify_boot_a(boot_image, key_pem=key_pem, debug=debug, system_uuid=chosen_uuid)
-        if not v_boot["ok"]:
-            raise AssembleError("assembled boot_a self-check failed: " + "; ".join(v_boot["problems"]))
-        boot_out = boot_out_dir / "boot_a.img"
-        boot_out.write_bytes(boot_image)
 
         # Preload apfs-add-volumes + grow-data-store BEFORE detaching scratch, since system_disk
         # lives under <scratch>/work/up/env/repo/image which vanishes once scratch unmounts.
@@ -903,5 +1122,5 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
         boot_a_bytes=len(boot_image),
         store=seal_info,
         store_verify=v_store,
-        foxshuo_slim=ws["foxshuo_slim"],
+        foxshuo_slim=ctx["foxshuo_slim"],
     )

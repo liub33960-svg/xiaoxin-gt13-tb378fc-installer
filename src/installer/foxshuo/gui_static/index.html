@@ -99,11 +99,11 @@
           <div class="mode-body">
             <span class="mode-kicker">模式 C</span>
             <h3>仅更新引导</h3>
-            <p class="mode-tagline">十几秒完成，留作后续更新</p>
-            <p class="mode-desc">不动系统盘与任何数据，只更新 96 MiB 引导镜像（内核 / 驱动）。需要指定现成的 .img 文件。</p>
+            <p class="mode-tagline">保资料增量更新（驱动 / App / 内核）</p>
+            <p class="mode-desc">不重装 macOS，不动分区表与个人数据，约 45 MiB 增量升级最新驱动、控制中心与引导；也可选用现成 .img 直刷。</p>
             <div class="mode-tags">
-              <span class="tag good">十几秒完成</span>
-              <span class="tag neutral">需选择 .img 引导文件</span>
+              <span class="tag good">保留全部资料与应用</span>
+              <span class="tag neutral">免重传 13 GB 系统</span>
             </div>
           </div>
         </button>
@@ -149,19 +149,19 @@
     <section class="card size-card" id="mode-c-boot" hidden aria-labelledby="boot-card-title">
       <div class="size-head">
         <div>
-          <h3 id="boot-card-title">选择要写入的引导镜像（模式 C）</h3>
-          <p class="subtle">可从下方自动扫描到的 96 MiB 引导镜像中直接选用，或手动粘贴 .img 文件路径。</p>
+          <h3 id="boot-card-title">模式 C：可选本地引导镜像（留空即保资料自动升级）</h3>
+          <p class="subtle">直接点下方“开始”即可不重装系统、原地升级最新驱动与引导；只有手头已有现成 96 MiB .img 镜像想直刷时再填路径。</p>
         </div>
-        <span class="tag neutral">仅模式 C</span>
+        <span class="tag neutral">可选 · 留空自动升级</span>
       </div>
       <div class="adv-grid" style="margin-top: 8px;">
         <label class="field">
-          <span>已发现的本地引导镜像</span>
-          <select id="boot-candidate-select"><option value="">请先扫描或手动填入下方路径</option></select>
+          <span>已发现的本地引导镜像（可选）</span>
+          <select id="boot-candidate-select"><option value="">默认：留空（自动平板就地更新，不选 .img）</option></select>
         </label>
         <label class="field">
-          <span>引导镜像路径（96 MiB `.img`）</span>
-          <input type="text" id="mode-c-boot-input" placeholder="粘贴 96 MiB boot_a 镜像完整路径" autocomplete="off" spellcheck="false">
+          <span>引导镜像路径（可选，96 MiB `.img`）</span>
+          <input type="text" id="mode-c-boot-input" placeholder="留空即自动就地升级驱动与引导；或粘贴 .img 路径" autocomplete="off" spellcheck="false">
         </label>
       </div>
     </section>
@@ -169,8 +169,8 @@
     <section class="card apple-card" id="apple-panel" aria-labelledby="apple-title">
       <div class="apple-head">
         <div>
-          <h3 id="apple-title">macOS 26C91 系统包（独立下载 / 本地选用）</h3>
-          <p class="subtle">可提前单独下载保存到任意文件夹；安装时直接选用，不用和刷机过程绑在一起，也不会重复下载。</p>
+          <h3 id="apple-title">macOS 26C91 系统包（模式 A/B 完整包 · 模式 C 仅需 ~32 MiB 启动校验组件）</h3>
+          <p class="subtle">模式 A/B 可提前单独下载完整系统包；仅做日常驱动/App 升级请直接用模式 C（不下载 13 GB 系统包，本地有缓存也会直接复用）。</p>
         </div>
         <span class="badge" id="apple-badge"><i></i><span id="apple-badge-text">检查中…</span></span>
       </div>
