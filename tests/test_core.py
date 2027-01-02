@@ -115,6 +115,46 @@ class GptTests(TempDirCase):
             t = read_table(disk, sector=4096)
             self.assertEqual(t.source, "backup")
 
+    def test_qualcomm_32_entry_16kib_reserved_gpt(self):
+        b = load_board()
+        base = stock_table(b)
+        table = PartitionTable(
+            sector=4096,
+            total_sectors=base.total_sectors,
+            disk_guid=base.disk_guid,
+            first_usable=6,
+            last_usable=base.total_sectors - 6,
+            entries=list(base.entries[:32]),
+            entries_count=32,
+            entry_size=128,
+        )
+        path = self.tmp / "qcom32.img"
+        with open(path, "wb") as fh:
+            fh.truncate(base.total_sectors * 4096)
+        from foxshuo.gpt import GPTError, protective_mbr  # noqa: E402
+        with FileDisk(path, writable=True) as disk:
+            disk.write(0, protective_mbr(base.total_sectors))
+            write_table(disk, table)
+        with FileDisk(path) as disk:
+            parsed = read_table(disk, sector=4096)
+            self.assertEqual(parsed.entries_count, 32)
+            self.assertEqual(parsed.first_usable, 6)
+            self.assertEqual(parsed.last_usable, base.total_sectors - 6)
+            self.assertEqual(parsed.problems, [])
+            info = inspect_table(parsed, b)
+            self.assertTrue(info.ok, info.problems)
+        # Overlapping usable bounds inside header/entries must still be rejected
+        bad = PartitionTable(
+            sector=4096, total_sectors=base.total_sectors, disk_guid=base.disk_guid,
+            first_usable=2, last_usable=base.total_sectors - 6,
+            entries=list(base.entries[:32]), entries_count=32, entry_size=128,
+        )
+        with FileDisk(path, writable=True) as disk:
+            write_table(disk, bad)
+        with FileDisk(path) as disk:
+            with self.assertRaises(GPTError):
+                read_table(disk, sector=4096, allow_backup_fallback=False)
+
 
 class PlanTests(TempDirCase):
     def setUp(self):

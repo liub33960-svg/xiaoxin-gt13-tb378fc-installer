@@ -38,13 +38,50 @@ class ProbeError(RuntimeError):
     """A probe helper could not complete (bad arguments, unreadable super)."""
 
 
-def _lookup(dev_root: Path, names: tuple[str, ...]) -> str | None:
+def _sysfs_partname_map(dev_root: Path, sys_root: Path) -> dict[str, str]:
+    """Scan /sys/class/block/*/uevent for PARTNAME=<label> when by-name/by-partlabel symlinks are absent."""
+    block_dir = sys_root / "class" / "block"
+    if not block_dir.is_dir():
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        entries = sorted(block_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        uevent = entry / "uevent"
+        try:
+            text = uevent.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        partname = ""
+        devname = ""
+        for line in text.splitlines():
+            if line.startswith("PARTNAME="):
+                partname = line[9:].strip()
+            elif line.startswith("DEVNAME="):
+                devname = line[8:].strip()
+        if not partname or partname in mapping:
+            continue
+        devname = devname or entry.name
+        for cand in (dev_root / devname, dev_root / "block" / devname):
+            if cand.exists() or cand.is_symlink():
+                resolved = os.path.realpath(cand) if cand.is_symlink() else str(cand)
+                mapping[partname] = resolved or str(cand)
+                break
+    return mapping
+
+
+def _lookup(dev_root: Path, names: tuple[str, ...], *,
+            part_map: dict[str, str] | None = None) -> str | None:
     for name in names:
         for parts in LOOKUP_DIRS:
             node = dev_root.joinpath(*parts, name)
             if node.exists() or node.is_symlink():
                 resolved = os.path.realpath(node) if node.is_symlink() else str(node)
                 return resolved or str(node)
+        if part_map and name in part_map:
+            return part_map[name]
     return None
 
 
@@ -135,15 +172,16 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
     problems: list[str] = result["problems"]
     warnings: list[str] = result["warnings"]
 
-    boot_a = _lookup(dev, ("boot_a",))
+    part_map = _sysfs_partname_map(dev, sysdir)
+    boot_a = _lookup(dev, ("boot_a",), part_map=part_map)
     result["boot_a"] = boot_a
     if not boot_a:
         problems.append("boot_a partition not found (looked for block/by-name/boot_a and disk/by-partlabel/boot_a)")
-    boot_b = _lookup(dev, ("boot_b",))
+    boot_b = _lookup(dev, ("boot_b",), part_map=part_map)
     result["boot_b"] = boot_b
     if boot_a and not boot_b:
         warnings.append("boot_b not found; backups will cover GPT + boot_a only")
-    userdata = _lookup(dev, ("userdata",))
+    userdata = _lookup(dev, ("userdata",), part_map=part_map)
     result["userdata_node"] = userdata
     if not userdata:
         problems.append("userdata partition not found (block/by-name/userdata or disk/by-partlabel/userdata)")
@@ -157,18 +195,18 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
             problems.append(f"cannot resolve the whole GPT disk that holds {anchor} "
                             f"(no parent disk node beside it and no sysfs entry)")
 
-    modem = _lookup(dev, MODEM_NAMES)
+    modem = _lookup(dev, MODEM_NAMES, part_map=part_map)
     if modem:
         result["modem_image"] = modem
     else:
         problems.append("modem image not found (looked for modem_a / modem); firmware extraction needs it")
 
-    vendor = _lookup(dev, VENDOR_NAMES)
+    vendor = _lookup(dev, VENDOR_NAMES, part_map=part_map)
     if vendor:
         result["vendor_image"] = vendor
         result["vendor_source"] = "partition"
     else:
-        super_node = _lookup(dev, ("super",))
+        super_node = _lookup(dev, ("super",), part_map=part_map)
         if not super_node:
             problems.append("vendor_a not found as a partition and no super partition exists "
                             "(looked for vendor_a / vendor / super)")

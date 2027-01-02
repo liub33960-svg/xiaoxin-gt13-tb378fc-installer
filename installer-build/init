@@ -395,6 +395,34 @@ done
 dump_dmesg_summary
 
 # --- 3. read-only block device probe --------------------------------------------------------
+# Minimal busybox/devtmpfs kernels have /dev/sda1.. without /dev/disk/by-partlabel symlinks;
+# populate /dev/disk/by-partlabel from /sys/class/block/*/uevent (and mknod block nodes if needed).
+populate_by_partlabel() {
+  mkdir -p /dev/disk/by-partlabel 2>/dev/null || true
+  _created=0
+  for _u in /sys/class/block/*/uevent; do
+    [ -r "$_u" ] || continue
+    _maj=""; _min=""; _dev=""; _part=""
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        MAJOR) _maj="$_v" ;;
+        MINOR) _min="$_v" ;;
+        DEVNAME) _dev="$_v" ;;
+        PARTNAME) _part="$_v" ;;
+      esac
+    done < "$_u"
+    [ -n "$_dev" ] || continue
+    if [ ! -e "/dev/$_dev" ] && [ -n "$_maj" ] && [ -n "$_min" ]; then
+      mknod -m 660 "/dev/$_dev" b "$_maj" "$_min" 2>/dev/null || true
+    fi
+    if [ -n "$_part" ] && [ ! -e "/dev/disk/by-partlabel/$_part" ]; then
+      ln -sf "/dev/$_dev" "/dev/disk/by-partlabel/$_part" 2>/dev/null && _created=$((_created + 1))
+    fi
+  done
+  say "partlabels: created $_created symlink(s) from sysfs"
+}
+populate_by_partlabel
+
 DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; MODEM_IMAGE=""; VENDOR_IMAGE=""
 if $PY -m foxshuo device-probe --env-file /run/board.env 2>/run/probe.err; then
   # shellcheck disable=SC1091
@@ -421,18 +449,30 @@ set -- "$PY" -m foxshuo agent-serve --disk "$DISK" --boot-a "$BOOT_A" --product 
 [ -n "${SERIAL:-}" ] && set -- "$@" --serial "$SERIAL"
 
 say "starting: $*"
-if [ -e /dev/ttyGS0 ]; then
-  if ! { exec 3<> /dev/ttyGS0; } 2>/dev/null; then
-    die "cannot open /dev/ttyGS0 for the wire channel"
+# Run inside a PID-1 supervisor loop instead of bare `exec` so a serial EOF/hangup or agent
+# exception never kills PID 1 (which would panic the kernel and reboot before logs can be seen).
+while :; do
+  : > /run/agent.err
+  if [ -e /dev/ttyGS0 ]; then
+    if ! { exec 3<> /dev/ttyGS0; } 2>/dev/null; then
+      say "warning: cannot open /dev/ttyGS0 for the wire channel; retrying in 1s"
+      sleep 1
+      continue
+    fi
+    # Raw line discipline BEFORE Python starts: a CDC-ACM tty defaults to echo + CR/LF translation +
+    # ICANON + ISIG, which corrupts or kills FSW1 binary frames.  cmd_agent_serve also enforces raw
+    # mode on tty stdio; this `stty` call is the busybox-level fallback (ignored if stty is absent).
+    stty raw -echo <&3 2>/dev/null || true
+    # stdout carries FSW1 frames: stderr MUST NOT go to the tty; capture to /run/agent.err.
+    "$@" <&3 >&3 2> /run/agent.err
+    rc=$?
+    exec 3<&- 3>&- 2>/dev/null || true
+  else
+    "$@" 2> /run/agent.err
+    rc=$?
   fi
-  # Raw line discipline BEFORE Python starts: a CDC-ACM tty defaults to echo + CR/LF translation +
-  # ICANON + ISIG, which corrupts or kills FSW1 binary frames.  cmd_agent_serve also enforces raw
-  # mode on tty stdio; this `stty` call is the busybox-level fallback (ignored if stty is absent).
-  stty raw -echo <&3 2>/dev/null || true
-  # stdout carries FSW1 frames: stderr MUST NOT go to the tty; send diagnostics to the kernel log.
-  if [ -w "$KMSG" ]; then
-    exec "$@" <&3 >&3 2> "$KMSG"
-  fi
-  exec "$@" <&3 >&3 2> /run/agent.err
-fi
-exec "$@" 2> "$KMSG"
+  err_msg="$(tr '\n' ' ' < /run/agent.err 2>/dev/null | cut -c1-240)"
+  [ -n "$err_msg" ] && printf '%s\n' "foxshuo-agent: $err_msg" > "$KMSG" 2>/dev/null || true
+  say "agent-serve exited rc=$rc${err_msg:+: $err_msg}; restarting"
+  sleep 0.5 2>/dev/null || sleep 1
+done

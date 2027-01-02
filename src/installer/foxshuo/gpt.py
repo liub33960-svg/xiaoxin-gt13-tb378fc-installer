@@ -175,9 +175,12 @@ def _parse_header(raw: bytes, want_current: int, sector: int, total_sectors: int
         raise GPTError(f"GPT header at LBA {want_current} claims current LBA {current}")
     if count == 0 or count > 1024 or entry_size < 128 or entry_size % 8:
         raise GPTError("unsupported GPT entry geometry")
-    exp_first, exp_last = geometry(total_sectors, sector, count, entry_size)
-    if (first_usable, last_usable) != (exp_first, exp_last):
-        raise GPTError(f"GPT usable range {first_usable}-{last_usable} differs from geometry {exp_first}-{exp_last}")
+    entry_sectors = _ceil_div(count * entry_size, sector)
+    min_first = 2 + entry_sectors
+    max_last = total_sectors - 2 - entry_sectors
+    if first_usable < min_first or last_usable > max_last or first_usable > last_usable:
+        raise GPTError(
+            f"GPT usable range {first_usable}-{last_usable} invalid for geometry {min_first}-{max_last}")
     return dict(backup=backup, first_usable=first_usable, last_usable=last_usable,
                 disk_guid=guid_from_bytes(disk_guid), entries_lba=entries_lba, count=count,
                 entry_size=entry_size, entries_crc=entries_crc)
@@ -199,7 +202,6 @@ def read_table(disk: Disk, *, sector: int = 4096, allow_backup_fallback: bool = 
     total = disk.size_bytes // sector
     if total < 68:
         raise GPTError("disk too small to hold a GPT")
-    entry_sectors = _ceil_div(128 * 128, sector)
     problems: List[str] = []
 
     mbr = disk.read(0, min(512, sector))
@@ -241,7 +243,9 @@ def read_table(disk: Disk, *, sector: int = 4096, allow_backup_fallback: bool = 
             backup_meta = _parse_header(disk.read((total - 1) * sector, sector), total - 1, sector, total)
             if backup_meta["backup"] != 1:
                 problems.append("backup GPT header does not point back to LBA 1")
-            if backup_meta["entries_lba"] != total - 1 - entry_sectors:
+            actual_sectors = _ceil_div(meta["count"] * meta["entry_size"], sector)
+            uefi_min_sectors = _ceil_div(max(meta["count"] * meta["entry_size"], 16384), sector)
+            if backup_meta["entries_lba"] not in (total - 1 - actual_sectors, total - 1 - uefi_min_sectors):
                 problems.append("backup GPT entries location is unexpected")
             if backup_meta["entries_crc"] != meta["entries_crc"]:
                 problems.append("backup GPT entries differ from primary")
@@ -263,7 +267,9 @@ def write_table(disk: Disk, table: PartitionTable) -> None:
                                   last_usable=table.last_usable, disk_guid=table.disk_guid,
                                   entries_lba=2, count=table.entries_count, entry_size=table.entry_size,
                                   entries_crc=entries_crc)
-    backup_entries_lba = total - 1 - entry_sectors
+    reserved_sectors = max(entry_sectors, _ceil_div(16384, sector))
+    backup_slots = reserved_sectors if table.last_usable <= total - 2 - reserved_sectors else entry_sectors
+    backup_entries_lba = total - 1 - backup_slots
     backup_header = _pack_header(current=total - 1, backup=1, first_usable=table.first_usable,
                                  last_usable=table.last_usable, disk_guid=table.disk_guid,
                                  entries_lba=backup_entries_lba, count=table.entries_count,

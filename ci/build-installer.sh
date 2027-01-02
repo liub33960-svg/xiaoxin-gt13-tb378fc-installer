@@ -67,21 +67,27 @@ else
 fi
 [ -n "${INSTALLER_ALLOW_NO_DTB:-}" ] && ARGS+=(--allow-no-dtb)
 
-# Vendor kernel modules (GKI kernel has CONFIG_USB_CONFIGFS_ACM=y but no built-in UDC driver:
-# dwc3-msm.ko + its clock/PHY/regulator/interconnect/IOMMU chain must ride in the initramfs).
+# Vendor kernel modules (GKI hybrid kernel needs dwc3-msm.ko + its clock/PHY/regulator/IOMMU
+# chain in initramfs; mainline 7.4 builds USB/UDC/UFS/FB in and skips GKI vendor .ko files).
 MODULES_DIR="${INSTALLER_MODULES_DIR:-}"
-if [ -z "$MODULES_DIR" ] && [ -d "$REPO_ROOT/out/vendor-modules" ]; then
-  MODULES_DIR="$REPO_ROOT/out/vendor-modules"
-fi
-if [ -n "$MODULES_DIR" ]; then
-  [ -d "$MODULES_DIR" ] || fail "INSTALLER_MODULES_DIR is not a directory: $MODULES_DIR"
-  ko_count="$(find "$MODULES_DIR" -maxdepth 1 -type f -name '*.ko' | wc -l | tr -d ' ')"
-  [ "$ko_count" -gt 0 ] || fail "no *.ko in INSTALLER_MODULES_DIR=$MODULES_DIR (run ci/extract-vendor-modules.py)"
-  [ -f "$MODULES_DIR/modules.load" ] || printf 'warning: %s has no modules.load; init will use multi-pass insmod\n' "$MODULES_DIR" >&2
-  ARGS+=(--modules "$MODULES_DIR")
-  log "ship $ko_count vendor kernel modules from $MODULES_DIR"
+SHIPPED_MODULES_DIR=""
+if [ "$INSTALLER_KERNEL" = "mainline" ] && [ "${INSTALLER_MAINLINE_MODULES:-0}" != "1" ]; then
+  log "mainline kernel: skipping GKI vendor modules (USB/UDC/UFS/FB drivers built-in)"
 else
-  printf 'warning: no vendor modules (INSTALLER_MODULES_DIR / out/vendor-modules missing): the GKI kernel has no UDC driver, /dev/ttyGS0 will NOT come up (run ci/extract-vendor-modules.py)\n' >&2
+  if [ -z "$MODULES_DIR" ] && [ -d "$REPO_ROOT/out/vendor-modules" ]; then
+    MODULES_DIR="$REPO_ROOT/out/vendor-modules"
+  fi
+  if [ -n "$MODULES_DIR" ]; then
+    [ -d "$MODULES_DIR" ] || fail "INSTALLER_MODULES_DIR is not a directory: $MODULES_DIR"
+    ko_count="$(find "$MODULES_DIR" -maxdepth 1 -type f -name '*.ko' | wc -l | tr -d ' ')"
+    [ "$ko_count" -gt 0 ] || fail "no *.ko in INSTALLER_MODULES_DIR=$MODULES_DIR (run ci/extract-vendor-modules.py)"
+    [ -f "$MODULES_DIR/modules.load" ] || printf 'warning: %s has no modules.load; init will use multi-pass insmod\n' "$MODULES_DIR" >&2
+    ARGS+=(--modules "$MODULES_DIR")
+    SHIPPED_MODULES_DIR="$MODULES_DIR"
+    log "ship $ko_count vendor kernel modules from $MODULES_DIR"
+  else
+    printf 'warning: no vendor modules (INSTALLER_MODULES_DIR / out/vendor-modules missing): the GKI kernel has no UDC driver, /dev/ttyGS0 will NOT come up (run ci/extract-vendor-modules.py)\n' >&2
+  fi
 fi
 
 log "build installer.img with installer-build/ (kernel mode: $INSTALLER_KERNEL)"
@@ -94,7 +100,7 @@ log "installer.img size: $size bytes ($(awk -v s="$size" 'BEGIN{printf "%.2f", s
 [ "$size" -le "$MAX_BYTES" ] || fail "installer.img exceeds the 96 MiB budget ($size > $MAX_BYTES)"
 
 # The embedded SUMS recorded in build.json must be exactly the dist SUMS (minus installer.img).
-python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" "${MODULES_DIR:-}" <<'PY'
+python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" "${SHIPPED_MODULES_DIR:-}" <<'PY'
 import hashlib, json, sys
 meta = json.load(open(sys.argv[1]))
 if meta.get("boot_header") != "android-v2":

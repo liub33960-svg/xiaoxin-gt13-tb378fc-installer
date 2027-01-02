@@ -74,6 +74,10 @@ AVB_RESERVE = 64 * 1024
 #   * Android boot v2 cmdline field is 512 bytes (max 511); this string is ~110 bytes.
 DEFAULT_CMDLINE = ("rdinit=/init foxshuo.installer=1 console=ttynull console=tty0 loglevel=7 "
                    "panic=10 softlockup_panic=1 cpuidle.off=1")
+# Mainline Linux 7.4 kernel (CONFIG_DEVTMPFS=y, CONFIG_VT=y, CONFIG_FB=y, USB/UFS/FB built-in):
+# uses clean tty0 framebuffer console without ttynull / cpuidle.off=1.
+MAINLINE_CMDLINE = ("rdinit=/init foxshuo.installer=1 console=tty0 loglevel=7 "
+                    "panic=15 mem_sleep_default=s2idle")
 
 APPLETS = ("sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty watchdog blockdev dd "
            "base64 gzip gunzip sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod "
@@ -351,6 +355,14 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
     # the foxshuo core (pure stdlib) -> /opt/foxshuo/src/foxshuo (PYTHONPATH=/opt/foxshuo/src in init)
     shutil.copytree(foxshuo_src / "foxshuo", root / "opt/foxshuo/src/foxshuo", symlinks=False,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), dirs_exist_ok=True)
+    # Bundled board/firmware manifests & test key -> /opt/foxshuo/resources (resolved by board.py)
+    resources_src = foxshuo_src.parents[1] / "resources" if len(foxshuo_src.parents) >= 2 else REPO / "resources"
+    if not (resources_src / "boards" / "tb378fc.toml").is_file():
+        resources_src = REPO / "resources"
+    for sub in ("boards", "firmware", "keys"):
+        src_sub = resources_src / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, root / "opt/foxshuo/resources" / sub, symlinks=False, dirs_exist_ok=True)
 
     sums_sha = None
     if prebuilt_sums:
@@ -566,7 +578,8 @@ def build_installer(args) -> dict:
     salt = bytes.fromhex(args.salt_hex) if args.salt_hex else b"\x00" * 32
     if len(salt) != 32:
         raise BuildError("--salt must be exactly 32 bytes of hex")
-    cmdline = args.cmdline or DEFAULT_CMDLINE
+    default_cmdline = MAINLINE_CMDLINE if args.kernel_source == "mainline" else DEFAULT_CMDLINE
+    cmdline = args.cmdline or default_cmdline
     if len(cmdline.encode()) > boot_v2.MAX_CMDLINE_BYTES:
         raise BuildError(f"cmdline is too long ({len(cmdline.encode())} > {boot_v2.MAX_CMDLINE_BYTES} "
                          "bytes; Android boot v2 cmdline field is 512 bytes including NUL)")

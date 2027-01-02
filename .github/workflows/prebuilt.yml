@@ -487,9 +487,9 @@ jobs:
           STOCK_BOOT_A_SHA256: ${{ vars.STOCK_BOOT_A_SHA256 }}
           PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
         run: bash ci/fetch-installer-inputs.sh
-      - name: "Build installer.img (installer-build/: hybrid stock .278 kernel or mainline)"
+      - name: "Build installer.img (installer-build/: mainline 7.4 kernel or hybrid stock .278)"
         env:
-          INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'hybrid' }}
+          INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'mainline' }}
           INSTALLER_ALLOW_NO_DTB: ${{ vars.INSTALLER_ALLOW_NO_DTB || '' }}
         run: bash ci/build-installer.sh
       - name: Compliance gate (final dist)

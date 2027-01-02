@@ -421,7 +421,12 @@ class BootASynthTests(unittest.TestCase):
 
 
 class ReferenceFixtureTests(unittest.TestCase):
-    """Byte-for-byte reproduction of the verified boxmenu boot_a (skipped without local fixtures)."""
+    """Byte-for-byte reproduction of the verified boxmenu boot_a (skipped without local fixtures).
+
+    `ref` is the verified 18:45 boxmenu image; `current_ref` is the regenerated boxmenu image built
+    after the 22:24 rebuild of kernelcollection-persistent.bin.  The raw-parts test compares against
+    the reference that embeds the current KC (the older image's compressed kernel no longer matches).
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -439,6 +444,12 @@ class ReferenceFixtureTests(unittest.TestCase):
         cls.ref = cls.paths["ref"].read_bytes()
         cls.payload_off = 0x2C01000  # 4096 (boot header page) + 0x2C00000 (kernel offset)
         cls.payload_len = struct.unpack_from("<I", cls.ref, 8)[0] - bp.MACOS_KERNEL_OFFSET
+        cls.current_ref_path = base / "build_26c91/zhiyu-boot-26C91-tm130-dualboot-boxmenu-avb.img"
+        cls.current_ref = cls.current_ref_path.read_bytes() if cls.current_ref_path.is_file() else None
+
+    def _payload_of(self, ref: bytes) -> bytes:
+        length = struct.unpack_from("<I", ref, 8)[0] - bp.MACOS_KERNEL_OFFSET
+        return ref[self.payload_off:self.payload_off + length]
 
     def _ref_parts(self):
         return dict(
@@ -462,20 +473,31 @@ class ReferenceFixtureTests(unittest.TestCase):
     def test_zhyb_from_raw_parts_equals_reference_payload(self):
         if not bp.shutil.which("lz4"):
             self.skipTest("lz4 CLI not installed")
-        zref = bp.find_zhyb(self.ref[self.payload_off:self.payload_off + self.payload_len])
-        shim_prefix = self.ref[self.payload_off:self.payload_off + zref.offset]
+        if self.current_ref is None:
+            self.skipTest("reference fixture built from the current kernel collection not present: "
+                          f"{self.current_ref_path}")
+        # the current KC fixture was rebuilt after the 18:45 boxmenu image; compare raw parts
+        # against the regenerated reference that embeds the current kernelcollection-persistent.bin
+        ref = self.current_ref
+        payload = self._payload_of(ref)
+        zref = bp.find_zhyb(payload)
+        shim_prefix = payload[:zref.offset]
         built = bp.build_zhyb(self.paths["kc"].read_bytes(), zref.adt, cmdline=zref.cmdline,
                              seed=zref.seed, trust=zref.trust)
-        ref_payload = self.ref[self.payload_off:self.payload_off + self.payload_len]
-        self.assertEqual(shim_prefix + built, ref_payload[:len(shim_prefix) + len(built)])
-        self.assertFalse(any(ref_payload[len(shim_prefix) + len(built):]), "payload tail must be zero")
+        self.assertEqual(shim_prefix + built, payload[:len(shim_prefix) + len(built)])
+        self.assertFalse(any(payload[len(shim_prefix) + len(built):]), "payload tail must be zero")
         # full boot_a from stock .278 kernel + stage0 + frames + rebuilt payload + reference salt
-        info = bp.avb_parse(self.ref)
+        info = bp.avb_parse(ref)
         salt = bytes.fromhex([d for d in info["descriptors"] if d["tag"] == "hash"][0]["salt"])
-        parts = self._ref_parts(); parts["payload"] = shim_prefix + built
+        parts = dict(
+            stage0_blob=self.paths["blob"].read_bytes(),
+            frame_macos=self.paths["mac"].read_bytes(),
+            frame_android=self.paths["android"].read_bytes(),
+            payload=shim_prefix + built,
+        )
         out = bp.build_boot_a(self.paths["stock"].read_bytes(), key_pem=KEY, cmdline=zref.cmdline,
                               debug=True, salt=salt, **parts)
-        self.assertEqual(out, self.ref)
+        self.assertEqual(out, ref)
 
     def test_shipping_rebuild_keeps_layout_and_drops_debug_flag(self):
         info = bp.avb_parse(self.ref)

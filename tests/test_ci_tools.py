@@ -1805,6 +1805,8 @@ class VendorModulesWiringTests(unittest.TestCase):
         self.assertIn("VENDOR_MODULES_SHA256: ${{ vars.VENDOR_MODULES_SHA256 }}", inst)
         self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", inst)
         self.assertLess(inst.index("VENDOR_MODULES_URL"), inst.index("run: bash ci/fetch-installer-inputs.sh"))
+        self.assertIn("INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'mainline' }}", inst)
+        self.assertIn("skipping GKI vendor modules", build)
 
     def test_fetch_extracts_vendor_modules_and_emits_env(self):
         if not HAVE_ZSTD:

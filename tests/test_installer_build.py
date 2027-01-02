@@ -622,7 +622,7 @@ class EndToEndBuildTests(unittest.TestCase):
         self.assertEqual(parsed["header_version"], 2)
         self.assertEqual(parsed["header_size"], 1660)
         self.assertEqual(parsed["page_size"], 4096)
-        self.assertEqual(parsed["cmdline"], bi.DEFAULT_CMDLINE)
+        self.assertEqual(parsed["cmdline"], bi.MAINLINE_CMDLINE)
         self.assertIn("rdinit=/init", parsed["cmdline"])
         # kernel is deterministic gzip (level 9, mtime 0) and still has no appended DTB
         self.assertEqual(parsed["kernel"], self.kernel_gz)
@@ -661,6 +661,9 @@ class EndToEndBuildTests(unittest.TestCase):
         for needle in ("init", "bin/busybox", "usr/bin/python3.12", "usr/sbin/e2fsck", "usr/sbin/resize2fs",
                        "usr/sbin/debugfs", "usr/sbin/resize.f2fs", "opt/foxshuo/src/foxshuo/__init__.py",
                        "opt/foxshuo/src/foxshuo/agent.py", "opt/foxshuo/src/foxshuo/device_probe.py",
+                       "opt/foxshuo/resources/boards/tb378fc.toml",
+                       "opt/foxshuo/resources/firmware/tb378fc.toml",
+                       "opt/foxshuo/resources/keys/avb_testkey_rsa4096.pem",
                        "opt/foxshuo/prebuilt.sha256", "opt/foxshuo/release.json"):
             self.assertIn(needle, names)
         self.assertEqual(self.summary["embedded_sums_sha256"], hashlib.sha256(self.sums.read_bytes()).hexdigest())
@@ -669,6 +672,7 @@ class EndToEndBuildTests(unittest.TestCase):
         meta = json.loads((self.out / "build.json").read_text())
         self.assertEqual(meta["version"], "9.9.9-e2e")
         self.assertEqual(meta["kernel_source"], "mainline")
+        self.assertEqual(meta["cmdline"], bi.MAINLINE_CMDLINE)
         self.assertEqual(meta["kernel_sha256"], hashlib.sha256(self.kernel).hexdigest())
         self.assertEqual(meta["kernel_bytes"], len(self.kernel))
         self.assertEqual(meta["kernel_packed"], "gzip")
@@ -881,12 +885,13 @@ class InitScriptTests(unittest.TestCase):
         self.assertIn("mknod", bi.APPLETS)
         self.assertIn("modprobe", bi.APPLETS)
         # raw mode fallback runs BEFORE the agent inherits the tty as stdin/stdout
-        self.assertLess(self.text.index("stty raw -echo <&3"), self.text.index('exec "$@" <&3 >&3 2> "$KMSG"'))
+        self.assertLess(self.text.index("stty raw -echo <&3"), self.text.index('"$@" <&3 >&3 2> /run/agent.err'))
         # agent-serve also enforces raw mode itself when its stdio is a tty
         cli_text = (V2 / "src" / "installer" / "foxshuo" / "cli.py").read_text(encoding="utf-8")
         self.assertIn("with raw_tty(0, 1):", cli_text)
         # stderr must never share the wire with stdout
-        self.assertIn('exec "$@" <&3 >&3 2> "$KMSG"', self.text)
+        self.assertIn('"$@" <&3 >&3 2> /run/agent.err', self.text)
+        self.assertIn("populate_by_partlabel", self.text)
         self.assertNotIn("2>&1", self.text)
         # the init script never writes to a partition or flashes anything
         lowered = self.text.lower()

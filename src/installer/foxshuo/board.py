@@ -10,8 +10,15 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-V2_ROOT = Path(__file__).resolve().parents[3]
-RESOURCES = V2_ROOT / "resources"
+_HERE = Path(__file__).resolve()
+# Repo layout keeps resources at <repo>/resources (parents[3]); inside the installer initramfs
+# foxshuo lives at /opt/foxshuo/src/foxshuo with bundled files at /opt/foxshuo/resources (parents[2]).
+_RESOURCE_CANDIDATES = (
+    _HERE.parents[3] / "resources",
+    _HERE.parents[2] / "resources",
+)
+V2_ROOT = _HERE.parents[3]
+RESOURCES = next((p for p in _RESOURCE_CANDIDATES if p.is_dir()), _RESOURCE_CANDIDATES[0])
 
 
 class BoardError(ValueError):

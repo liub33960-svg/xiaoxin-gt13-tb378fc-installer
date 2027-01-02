@@ -12,11 +12,16 @@
 # Guarantees:
 #   * source trees are only read; nothing is ever written into --source or --overlay
 #   * --out must be a new (or empty) directory
-#   * vendor firmware binaries (firmware/vendor/zhiyu/*) are NEVER copied: only README.md is taken
-#     (from the working tree, or from git HEAD if it was deleted locally)
+#   * open-source UEFI firmware sources/patches (firmware/{boot-manager,erhai,diagnostic,ufs-loader})
+#     are copied; vendor firmware binaries (firmware/vendor/*) are NEVER copied: only
+#     firmware/vendor/zhiyu/README.md is taken (working tree, or git HEAD if deleted locally)
 #   * kernel/patches/ (XNU 26C91 series + gunyah-linux.mk) and kernel/config/ are copied
 #   * the copied tools/build is patched in --out (never in --source) with the 3-line v2 overlay
 #     that reuses pre-extracted KDK headers from INPUTS/kdk/ instead of downloading the Apple KDK dmg
+#   * the copied tools/build-support/prebuilt.py is patched in --out with the
+#     FOXSHUO_ZHIYU_SOURCES_ONLY=1 branch (matches publish-repo commit 6fb2e69): zhiyu builds skip
+#     OnePlus-only firmware/DTB/krunkit/upstream installer-build steps
+#   * .gitignore always contains out/ (plus inputs/ and firmware/vendor/zhiyu/* with README.md kept)
 #   * boot/bento/ gets the two menu frames, stage0_bento_zhiyu.c (source, compiled in CI) and the
 #     our-own prebuilt zhiyu-xnu-shim.bin / zhiyu.hw.dtb that upstream tools/build does not produce
 #   * VERSION is written from the v2 package version (src/installer/foxshuo/__init__.py)
@@ -37,7 +42,7 @@ warn() { printf 'WARN: %s\n' "$*" >&2; }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -150,6 +155,83 @@ print("patched tools/build for INPUTS/kdk reuse")
 PY_PATCH_KDK
 add_note "tools/build patched in --out to reuse INPUTS/kdk/ headers (3-line build_kernel_fresh hook)"
 
+# Patch the COPIED tools/build-support/prebuilt.py (never $SOURCE) with the FOXSHUO_ZHIYU_SOURCES_ONLY=1
+# branch, byte-identical to publish-repo commit 6fb2e69: `tools/build prebuilt` then skips the
+# OnePlus-only firmware()/boot_device_tree()/krunkit + upstream installer-build steps and writes only
+# prebuilt-manifest.json ({'mode': 'zhiyu-sources-only'}) into --dist.  build-prebuilt.sh sets the
+# env var and stages the four zhiyu packages itself.
+python3 - "$OUT/tools/build-support/prebuilt.py" <<'PY_PATCH_PREBUILT'
+import ast
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(f"ERROR: {path} missing (upstream tools/build-support/prebuilt.py is required)")
+text = path.read_text(encoding="utf-8")
+if "FOXSHUO_ZHIYU_SOURCES_ONLY" in text:
+    print("prebuilt.py already patched")
+    raise SystemExit(0)
+for need in ("import os\n", "import json\n", "MANIFEST_NAME = "):
+    if need not in text:
+        raise SystemExit(f"ERROR: prebuilt.py lacks {need.strip()!r}; refusing to inject FOXSHUO_ZHIYU_SOURCES_ONLY")
+anchor_products = (
+    "    build['ensure_driver_groups'](output, inputs, versions, versions, persistent=True)\n"
+    "    build['firmware'](output, inputs, esp=True)\n"
+)
+if text.count(anchor_products) != 1:
+    raise SystemExit(f"ERROR: prebuilt.py _ensure_source_products anchor found {text.count(anchor_products)} times (expected 1); refusing to guess")
+inject_products = (
+    "    build['ensure_driver_groups'](output, inputs, versions, versions, persistent=True)\n"
+    "    if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':\n"
+    "        build['graphics'](output, inputs)\n"
+    "        runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['artifacts'](output, inputs, build, development=False)\n"
+    "        runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))['artifacts'](output, inputs, build)\n"
+    "        runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))['artifacts'](output, inputs, build)\n"
+    "        return\n"
+    "    build['firmware'](output, inputs, esp=True)\n"
+)
+anchor_pack = (
+    "    if build_missing:\n"
+    "        _ensure_source_products(output, inputs, build)\n"
+    "    dist.mkdir(parents=True, exist_ok=True)\n"
+)
+if text.count(anchor_pack) != 1:
+    raise SystemExit(f"ERROR: prebuilt.py pack() anchor found {text.count(anchor_pack)} times (expected 1); refusing to guess")
+inject_pack = (
+    "    if build_missing:\n"
+    "        _ensure_source_products(output, inputs, build)\n"
+    "    if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':\n"
+    "        dist.mkdir(parents=True, exist_ok=True)\n"
+    "        (dist / MANIFEST_NAME).write_text(json.dumps({'mode': 'zhiyu-sources-only'}, indent=2) + '\\n')\n"
+    "        return\n"
+    "    dist.mkdir(parents=True, exist_ok=True)\n"
+)
+patched = text.replace(anchor_products, inject_products).replace(anchor_pack, inject_pack)
+try:
+    ast.parse(patched)
+except SyntaxError as exc:
+    raise SystemExit(f"ERROR: patched prebuilt.py is not valid Python: {exc}")
+path.write_text(patched, encoding="utf-8")
+print("patched tools/build-support/prebuilt.py for FOXSHUO_ZHIYU_SOURCES_ONLY=1")
+PY_PATCH_PREBUILT
+add_note "tools/build-support/prebuilt.py patched in --out with FOXSHUO_ZHIYU_SOURCES_ONLY=1 (commit 6fb2e69)"
+
+# Open-source UEFI firmware sources/patches: firmware/{boot-manager,erhai,diagnostic,ufs-loader}.
+# tools/build's firmware()/build_firmware() and the fw-* helpers compile/consume them (e.g.
+# firmware/erhai/uefi-erhai.patch, firmware/boot-manager/*.c, firmware/diagnostic/Checkpoint.h,
+# firmware/ufs-loader/*), so they MUST be present in the publish repo.  Only these four dirs are
+# copied; firmware/vendor/* binaries are never taken.
+for rel in boot-manager erhai diagnostic ufs-loader; do
+  [ -d "$SOURCE/firmware/$rel" ] || fail "upstream source missing: $SOURCE/firmware/$rel (open-source UEFI firmware inputs)"
+done
+mkdir -p "$OUT/firmware"
+for rel in boot-manager erhai diagnostic ufs-loader; do
+  rm -rf "${OUT:?}/firmware/$rel"
+  cp -R "$SOURCE/firmware/$rel" "$OUT/firmware/$rel"
+done
+add_note "firmware/{boot-manager,erhai,diagnostic,ufs-loader} copied (open-source UEFI sources/patches)"
+
 # firmware/vendor/zhiyu: README.md ONLY — vendor firmware binaries must never enter the repo
 mkdir -p "$OUT/firmware/vendor/zhiyu"
 if [ -f "$SOURCE/firmware/vendor/zhiyu/README.md" ]; then
@@ -185,6 +267,31 @@ cp -R "$OVERLAY/.github/workflows"/. "$OUT/.github/workflows/"
 # strip interpreter / OS junk from the assembled tree
 find "$OUT" \( -name '__pycache__' -o -name '.DS_Store' \) -prune -exec rm -rf {} + 2>/dev/null || true
 find "$OUT" -type f -name '*.pyc' -delete 2>/dev/null || true
+
+# ---------------------------------------------------------------------------------------------
+# 2b. .gitignore: build outputs must stay untracked (out/ must always be ignored, plus the
+#     compile-time private inputs: inputs/ and firmware/vendor/zhiyu/* with README.md kept)
+# ---------------------------------------------------------------------------------------------
+if [ -f "$OVERLAY/.gitignore" ]; then
+  cp "$OVERLAY/.gitignore" "$OUT/.gitignore"
+elif [ -f "$SOURCE/.gitignore" ]; then
+  cp "$SOURCE/.gitignore" "$OUT/.gitignore"
+else
+  : > "$OUT/.gitignore"
+fi
+ensure_gitignore() { # ensure_gitignore <pattern>
+  grep -qxF -- "$1" "$OUT/.gitignore" 2>/dev/null && return 0
+  # keep a trailing newline on the previous line before appending
+  if [ -s "$OUT/.gitignore" ] && [ -n "$(tail -c 1 "$OUT/.gitignore")" ]; then
+    printf '\n' >> "$OUT/.gitignore"
+  fi
+  printf '%s\n' "$1" >> "$OUT/.gitignore"
+}
+ensure_gitignore "out/"
+ensure_gitignore "inputs/"
+ensure_gitignore "firmware/vendor/zhiyu/*"
+ensure_gitignore "!firmware/vendor/zhiyu/README.md"
+add_note ".gitignore written with out/, inputs/ and firmware/vendor/zhiyu/* (README.md kept)"
 
 # ---------------------------------------------------------------------------------------------
 # 3. VERSION (v2 package version; upstream 1.2.0 would mismatch release metadata)
@@ -310,9 +417,20 @@ if [ ! -f "$OUT/pins/host-tools.lock.toml" ] || [ ! -f "$OUT/ci/build-host-tools
   add_blocker "host-tools build inputs missing (pins/host-tools.lock.toml / ci/build-host-tools.sh)"
 fi
 
-fw_extra="$(cd "$OUT/firmware" && find . -type f ! -path './vendor/zhiyu/README.md' -print 2>/dev/null | head -n 5)"
+fw_extra="$(cd "$OUT/firmware" && find . -type f \
+    ! -path './vendor/zhiyu/README.md' \
+    ! -path './boot-manager/*' ! -path './erhai/*' ! -path './diagnostic/*' ! -path './ufs-loader/*' \
+    -print 2>/dev/null | head -n 5)"
 if [ -n "$fw_extra" ]; then
-  fail "firmware/ contains non-README files (vendor binaries must never be copied): $fw_extra"
+  fail "firmware/ contains non-whitelisted files (only README.md under vendor/ and the open-source UEFI dirs are allowed): $fw_extra"
+fi
+fw_vendor_extra="$(cd "$OUT/firmware/vendor" 2>/dev/null && find . -type f ! -path './zhiyu/README.md' -print 2>/dev/null | head -n 5 || true)"
+if [ -n "$fw_vendor_extra" ]; then
+  fail "firmware/vendor/ contains non-README files (vendor binaries must never be copied): $fw_vendor_extra"
+fi
+fw_bin="$(cd "$OUT/firmware" && find . -type f \( -name '*.mbn' -o -name '*.mdt' -o -name '*.bin' -o -name '*.elf' -o -name '*.fw' -o -name '*.pack' -o -name '*.img' \) -print 2>/dev/null | head -n 5)"
+if [ -n "$fw_bin" ]; then
+  fail "firmware/ contains binary firmware payloads; refusing to assemble: $fw_bin"
 fi
 if [ -d "$OUT/boot" ] && find "$OUT/boot" -type f \( -name '*.mbn' -o -name '*.mdt' -o -name '*.elf' \) | grep -q .; then
   fail "boot/ contains firmware binaries; refusing to assemble"

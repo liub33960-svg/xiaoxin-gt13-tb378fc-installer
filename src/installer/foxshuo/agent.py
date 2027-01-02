@@ -143,10 +143,12 @@ class TabletAgent:
         sector = self.board.sector_bytes
         total = self.disk.size_bytes // sector
         entry_sectors = table.entry_sectors
+        primary_entry_sectors = max(entry_sectors, max(0, table.first_usable - 2))
+        backup_entry_sectors = max(entry_sectors, max(0, total - 2 - table.last_usable))
         items = [
             ("mbr", "disk", 0, sector),
-            ("gpt_primary", "disk", sector, (1 + entry_sectors) * sector),
-            ("gpt_backup", "disk", (total - 1 - entry_sectors) * sector, (1 + entry_sectors) * sector),
+            ("gpt_primary", "disk", sector, (1 + primary_entry_sectors) * sector),
+            ("gpt_backup", "disk", (total - 1 - backup_entry_sectors) * sector, (1 + backup_entry_sectors) * sector),
         ]
         boot_a = self.boot_targets.get("boot_a")
         if boot_a is None:

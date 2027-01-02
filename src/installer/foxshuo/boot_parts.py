@@ -25,9 +25,9 @@ from pathlib import Path
 from typing import Mapping
 
 from . import boot_pack as bp
+from .board import RESOURCES, V2_ROOT
 
-V2_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_KEY_PATH = V2_ROOT / "resources" / "keys" / "avb_testkey_rsa4096.pem"
+DEFAULT_KEY_PATH = RESOURCES / "keys" / "avb_testkey_rsa4096.pem"
 
 STAGE0 = "boot/stage0_bento_zhiyu.bin"
 FRAME_MACOS = "boot/menu_macos.rgb565"

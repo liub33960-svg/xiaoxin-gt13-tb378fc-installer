@@ -127,7 +127,9 @@ class FrameReader:
         while got < n:
             try:
                 piece = self.stream.read(n - got)
-            except OSError as exc:  # TimeoutError is not an OSError: it propagates to the caller
+            except TimeoutError:
+                raise
+            except OSError as exc:  # Python 3.10+: TimeoutError inherits from OSError; re-raise above
                 raise ConnectionClosed(f"transport read error: {exc}")
             if not piece:
                 if allow_eof and got == 0:
