@@ -1,10 +1,6 @@
 # 小新 Pad Pro GT 13（TB378FC）macOS 一键安装与升级器
 
-![Release](https://img.shields.io/badge/Release-v17%20(Installer%20v2.1.1)-1D4ED8?style=for-the-badge)
-![macOS](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-111827?style=for-the-badge)
-![底层内核与驱动底座](https://img.shields.io/badge/Kernel%20%26%20Base-v1.3%20(2.1.0%20%2F%20xnu--12377.121.6)-D4AF37?style=for-the-badge)
-![TurnipMetal](https://img.shields.io/badge/TurnipMetal-v1.3.0%20(ABI%203)-gold?style=for-the-badge)
-![Device](https://img.shields.io/badge/Device-Lenovo%20TB378FC%20(SM8750P)-4B5563?style=for-the-badge)
+![Release](https://img.shields.io/badge/Release-v17%20(Installer%20v2.1.1)-1D4ED8) ![macOS](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-111827) ![底层内核与驱动底座](https://img.shields.io/badge/Kernel%20%26%20Base-v1.3%20(2.1.0%20%2F%20xnu--12377.121.6)-D4AF37) ![TurnipMetal](https://img.shields.io/badge/TurnipMetal-v1.3.0%20(ABI%203)-gold) ![Device](https://img.shields.io/badge/Device-TB378FC%20(SM8750P)-4B5563)
 
 > **底层内核与核心版本金标说明**：本发布包搭载的底层内核与图形驱动基线为 **`v1.3` 系列**——以 **`yzddmr6/onepluspad-2pro-macos` `v1.3 / 2.1.0`** 驱动底座 + **Apple `xnu-12377.121.6`**（`Darwin 25.5.0` / `macOS 27.3.1 26C91`）+ **`TurnipMetal v1.3.0`（`GpuAbiVersion = 3`）** 为核心，结合小新 `TB378FC` 专属优化构建。
 
