@@ -3,3 +3,9 @@ __pycache__/
 out/
 .DS_Store
 *.ko
+apps/*/build/
+apps/foxshuoCamera/foxshuoCamera.app/
+apps/foxshuoCamera/foxshuoCamera.app.zip
+apps/ErhaiTouchKeyboard/*.tar.gz
+foxshuo-backup/
+foxshuo-work/

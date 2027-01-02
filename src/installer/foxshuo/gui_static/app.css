@@ -296,16 +296,17 @@ body {
 .switch .track {
   display: block; width: 50px; height: 30px; border-radius: 999px;
   background: var(--line-strong);
-  transition: background 0.2s ease;
+  border: 1px solid var(--line-strong);
+  transition: background 0.2s ease, border-color 0.2s ease;
   position: relative;
 }
 .switch .knob {
-  position: absolute; top: 3px; left: 3px;
+  position: absolute; top: 2px; left: 2px;
   width: 24px; height: 24px; border-radius: 50%;
   background: #fff; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
   transition: transform 0.2s cubic-bezier(0.3, 1.4, 0.5, 1);
 }
-.switch input:checked + .track { background: var(--ok); }
+.switch input:checked + .track { background: var(--ok); border-color: var(--ok); }
 .switch input:checked + .track .knob { transform: translateX(20px); }
 .switch input:focus-visible + .track { outline: 3px solid var(--accent-soft); outline-offset: 2px; }
 
@@ -490,6 +491,32 @@ body {
 .ack-row input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--accent); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 .modal .btn.primary.danger { background: linear-gradient(180deg, #ff453a, #d70015); box-shadow: 0 6px 18px rgba(215, 0, 21, 0.3); }
+
+.pending-banner {
+  margin-top: 18px; padding: 16px 20px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  border-color: var(--accent); background: var(--accent-soft);
+}
+.pending-banner p { margin: 4px 0 0; }
+.result-body { min-width: 0; width: 100%; }
+.creds-box {
+  margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+  background: var(--card-solid); border: 1px solid var(--line-strong);
+  font-size: 13px; line-height: 1.65;
+}
+.creds-box code {
+  padding: 1px 6px; border-radius: 6px; background: var(--accent-soft);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 700;
+}
+.result-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
+.tech-detail { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+.tech-detail summary { cursor: pointer; font-weight: 600; }
+.tech-detail pre {
+  margin: 8px 0 0; padding: 10px; border-radius: 10px;
+  background: var(--card-solid); border: 1px solid var(--line);
+  white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+}
+.ack-row.ack-danger { background: var(--danger-soft); border: 1px solid var(--danger); color: var(--text); }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes pop { from { opacity: 0; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: none; } }
 

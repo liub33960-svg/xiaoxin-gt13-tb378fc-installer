@@ -241,6 +241,13 @@ def desktop_recipe(output, recipe, work, development=False):
         ctrl_plist = fox_root / 'foxshuoControl/org.foxshuo.control.plist'
         if ctrl_plist.is_file():
             add(ctrl_plist, 'System/Library/LaunchAgents/org.foxshuo.control.plist', mode=0o644)
+        dsp_dir = fox_root / 'zhiyuDsp'
+        if (dsp_dir / 'zhiyu-dsp').is_file():
+            add(dsp_dir / 'zhiyu-dsp', 'usr/local/bin/zhiyu-dsp', mode=0o755)
+        if (dsp_dir / 'zhiyu-dsp.conf').is_file():
+            add(dsp_dir / 'zhiyu-dsp.conf', 'opt/erhai/share/zhiyu-dsp.conf', mode=0o644)
+        if (dsp_dir / 'org.foxshuo.zhiyu-dsp.plist').is_file():
+            add(dsp_dir / 'org.foxshuo.zhiyu-dsp.plist', 'System/Library/LaunchAgents/org.foxshuo.zhiyu-dsp.plist', mode=0o644)
         sensor_pack = fox_root / 'build_26c91/sm8750-sensors.pack'
         if sensor_pack.is_file():
             add(sensor_pack, 'opt/erhai/share/sm8750-sensors.pack', mode=0o644)

@@ -140,6 +140,14 @@ class InstallCmdTests(unittest.TestCase):
         self.assertIn("chcp 65001", batch)
         self.assertIn("powershell.exe", batch)
 
+    def test_gui_flag_and_double_click_launchers(self):
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        cmd_text = INSTALL_CMD.read_text(encoding="utf-8")
+        self.assertIn("--gui", sh_text)
+        self.assertIn("--gui", cmd_text)
+        self.assertTrue((V2 / "src/scripts/点我打开图形安装界面.command").is_file())
+        self.assertTrue((V2 / "src/scripts/双击打开图形安装界面.bat").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

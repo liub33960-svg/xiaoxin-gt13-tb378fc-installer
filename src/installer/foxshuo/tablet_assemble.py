@@ -298,6 +298,16 @@ def _merge_swift_apps(userland_dir: Path, env_root: Path, build_dir: Path, firmw
         kdir = env_root / "foxshuoCamera"
         kdir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(cam_app, kdir / "foxshuoCamera.app", symlinks=True, dirs_exist_ok=True)
+    dsp_bin = next((p for p in sorted(userland_dir.rglob("zhiyu-dsp")) if p.is_file()), None)
+    if dsp_bin is not None:
+        ddir = env_root / "zhiyuDsp"
+        ddir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dsp_bin, ddir / "zhiyu-dsp")
+        (ddir / "zhiyu-dsp").chmod(0o755)
+        for extra_name in ("zhiyu-dsp.conf", "org.foxshuo.zhiyu-dsp.plist"):
+            extra = next((p for p in sorted(userland_dir.rglob(extra_name)) if p.is_file()), None)
+            if extra is not None:
+                shutil.copy2(extra, ddir / extra_name)
     sensor_pack = Path(firmware_dir) / "sm8750-sensors.pack"
     if sensor_pack.is_file():
         bdir = env_root / "build_26c91"
@@ -848,6 +858,10 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
         boot_out = boot_out_dir / "boot_a.img"
         boot_out.write_bytes(boot_image)
 
+        # Preload apfs-add-volumes + grow-data-store BEFORE detaching scratch, since system_disk
+        # lives under <scratch>/work/up/env/repo/image which vanishes once scratch unmounts.
+        if hasattr(system_disk, "volume_tools"):
+            system_disk.volume_tools(mkapfs)
         # Unmount scratch BEFORE finish() expands the container and writes backup GPT into scratch zone!
         emit("seal", 0.9, "扩展 APFS 主容器并封存 SHNGDATA 磁盘存储")
         if detach_scratch is not None:
@@ -862,6 +876,7 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # Read-only apfsck verification across ISC and grown Main container
+    emit("seal", 0.94, "正在校验 APFS 系统卷结构完整性 (apfsck)")
     for name, (off, sz) in (("isc", (MIB, system_disk.ISC_BYTES)),
                             ("main", (MIB + system_disk.ISC_BYTES, logical - 2 * MIB - system_disk.ISC_BYTES))):
         chk_loop = _attach_loop(Path(disk.path), offset=part_base + first_byte + off, size=sz, readonly=True)
@@ -872,11 +887,13 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
         finally:
             _detach_loop(chk_loop)
 
+    emit("seal", 0.97, "正在写入 SHNGDATA 封存校验头")
     seal_info = seal_store_inplace(disk, macos_first_sector, geometry, main_off + container_bytes,
                                    finish_pages, sector=sector)
     v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes, sector=sector)
     if not v_store["valid"]:
         raise AssembleError("SHNGDATA store verification failed: " + "; ".join(v_store["errors"]))
+    emit("seal", 1.0, "平板端系统盘封存与自检全部通过")
 
     return dict(
         ok=True,

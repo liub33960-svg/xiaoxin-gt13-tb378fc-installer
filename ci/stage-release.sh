@@ -36,6 +36,8 @@ cp "$DIST"/. "$RELEASE"/ -R
 log "copy entries + shared Python core"
 install -m 755 src/scripts/install.sh "$RELEASE/install.sh"
 install -m 644 src/scripts/install.cmd "$RELEASE/install.cmd"
+install -m 755 src/scripts/点我打开图形安装界面.command "$RELEASE/点我打开图形安装界面.command"
+install -m 644 src/scripts/双击打开图形安装界面.bat "$RELEASE/双击打开图形安装界面.bat"
 mkdir -p "$RELEASE/installer"
 cp -R src/installer/foxshuo "$RELEASE/installer/foxshuo"
 find "$RELEASE/installer" -name '__pycache__' -type d -prune -exec rm -rf {} +

@@ -36,6 +36,7 @@ FLASH_ONLY=0
 SAVE_BOOT=""
 ALLOW_UNLISTED_FW=0
 SELF_TEST=0
+GUI_MODE=0
 RELEASE_VERSION="unknown"
 IMAGE_SHA=""
 IMAGE_SIZE=0
@@ -63,6 +64,7 @@ foxshuoInstaller v2 — 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安�
   不带 --mode 时：交互式选择。
 
 选项 Options:
+  --gui             启动网页图形控制面板（推荐新手使用，需系统有 python3）
   --dry-run         只做资产校验 / 打印计划，不连接、不写入任何设备（无需连接平板）
   --yes, -y         跳过交互确认
   --debug           使用调试 boot-args（会加入 sm8750-usb-shell=1；仅调试用，普通用户不要开）
@@ -84,6 +86,7 @@ foxshuoInstaller v2 — 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安�
   -h, --help        显示本帮助
 
 示例 Examples:
+  ./install.sh --gui
   ./install.sh --dry-run --mode C
   ./install.sh --mode A
   install.cmd --mode B --yes
@@ -121,6 +124,7 @@ parse_args() {
       --save-boot)   [ $# -ge 2 ] || die "--save-boot 需要一个路径" 2; SAVE_BOOT="$2"; shift 2 ;;
       --save-boot=*) SAVE_BOOT="${1#--save-boot=}"; shift ;;
       --allow-unlisted-firmware) ALLOW_UNLISTED_FW=1; shift ;;
+      --gui)         GUI_MODE=1; shift ;;
       --self-test)   SELF_TEST=1; shift ;;
       -h|--help)     usage; exit 0 ;;
       *)             die "未知参数 unknown option: $1（用 --help 查看用法）" 2 ;;
@@ -158,9 +162,9 @@ mode_title() {
 mode_steps() {
   case "$1" in
     A) cat <<'EOF'
-  1. 体检：TB378FC / current-slot=a / unlocked / 电量 >= 30%
+  1. 体检：TB378FC / current-slot=a 或 b / unlocked / 电量 >= 30%
   2. 强制备份 boot_a、boot_b 与整盘 GPT（含备份表头与 17 个保护区）到宿主机 work/backup/
-  3. 无损缩容 userdata，划出 macos 分区（默认 128 GiB；不够时自动降档但不小于 64 GiB）
+  3. 划分 macos 分区（默认 128 GiB；若原厂安卓加密则需加 --erase-userdata 清空重建 userdata）
   4. 平板 installer.img 现场提取 13 个原厂固件 + 生成 sm8750-sensors.pack，并原地组装 rootfs
   5. 免刷试启动 fastboot boot 验证（看到选单/桌面并确认后）才写 boot_a（回读校验）
 EOF
@@ -304,11 +308,15 @@ deskflow_guidance() {
   cat <<'EOF'
 ────────────────────────────────────────────────────────────────────────────
 下一步建议（第一次装完 macOS 后强烈推荐先做这一步）：
-  1) Deskflow（键鼠共享，一套键鼠同时控制平板和电脑）—— 建议第一个安装：
+  1) macOS 默认账号：用户名 zhiyu / 默认密码 zhiyu（进桌面后可在系统设置修改）
+  2) 开机进系统按键：若在安装器里，同时长按「电源键 + 音量减」约 8 秒关机 → 再长按电源键开机
+     → 看到黄色英文界面短按一下电源键 → 音量键选择系统（默认 macOS；首次进清空后的安卓多等 1~2 分钟）
+  3) Deskflow（键鼠共享，一套键鼠同时控制平板和电脑）—— 建议第一个安装：
        https://github.com/deskflow/deskflow/releases
      安装后把平板设为 Server 或 Client，与电脑同网段即可共享键盘鼠标。
-  2) Mos（触控板 / 滚轮平滑滚动）：https://mos.caldis.me
-  3) zhiyu-dsp（音效）与 zhiyu-rotate（自动旋转）已预装在系统内，无需额外操作。
+  4) Mos（触控板 / 滚轮平滑滚动）：https://mos.caldis.me
+  5) zhiyu-dsp v4.1（音效）与 zhiyu-rotate（自动旋转）已预装在系统内；如启用 zhiyu-dsp 低音增强，
+     请在 macOS 中额外安装官方免费虚拟声卡 BlackHole 2ch（brew install blackhole-2ch）后重启即生效。
 ────────────────────────────────────────────────────────────────────────────
 EOF
 }
@@ -471,6 +479,15 @@ main() {
   if [ "$SELF_TEST" = 1 ]; then self_test; exit $?; fi
   [ -n "$RELEASE_DIR" ] || RELEASE_DIR="$DEFAULT_RELEASE_DIR"
   [ -n "$WORK_DIR" ] || WORK_DIR="$(pwd)/foxshuo-work"
+  if [ "$GUI_MODE" = 1 ]; then
+    local py pkg
+    py="$(command -v python3 2>/dev/null || true)"
+    pkg="$(find_python_pkg 2>/dev/null || true)"
+    [ -n "$py" ] || die "启动图形界面需要 python3（未在 PATH 中找到）" 1
+    [ -n "$pkg" ] || die "未找到 installer/foxshuo 安装器核心模块" 1
+    cd "$RELEASE_DIR" || die "无法进入发布目录 $RELEASE_DIR" 1
+    PYTHONPATH="$pkg" exec "$py" -m foxshuo gui
+  fi
 
   say "foxshuoInstaller v2 · TB378FC"
   say "[*] 校验发布资产 SHA-256 ..."

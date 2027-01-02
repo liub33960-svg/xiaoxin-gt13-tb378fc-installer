@@ -798,6 +798,41 @@ class SafetyRedLineTests(unittest.TestCase):
         self.assertIn('id="opt-erase-userdata"', html)
         self.assertNotIn('$("#opt-apple-mirror").value =', js)
 
+    def test_beginner_ui_reboot_pending_and_creds_present(self):
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        for needle in ('id="pending-banner"', 'id="mode-c-boot"', 'id="result-creds"',
+                       'id="reboot-tablet-btn"', 'id="modal-erase-row"', 'id="retry-erase-btn"',
+                       'zhiyu', '电源键 + 音量减'):
+            self.assertIn(needle, html, needle)
+        for needle in ('/api/device/reboot', 'erase_userdata', 'renderBootCandidates'):
+            self.assertIn(needle, js, needle)
+
+    def test_badge_adb_fastboot_and_summarize_plan_wipe(self):
+        real_ctrl = gui.GuiController(demo_only=False)
+        with mock.patch.object(real_ctrl, "_ports", return_value=[]), \
+             mock.patch.object(real_ctrl, "_fastboot_devices", return_value=[]), \
+             mock.patch.object(real_ctrl, "_adb_devices", return_value=["SER123"]):
+            self.assertEqual(real_ctrl._badge(None, ports=[]), dict(kind="fastboot", label="Android 已连接 (ADB)"))
+        with mock.patch.object(real_ctrl, "_ports", return_value=["/dev/cu.usbmodem1"]):
+            self.assertEqual(real_ctrl._badge(None, ports=["/dev/cu.usbmodem1"]), dict(kind="serial", label="串口已就绪"))
+        wipe_lines = gui.summarize_plan("A", {"userdata": {"new_bytes": 80 << 30}, "macos": {"size_bytes": 128 << 30}},
+                                        erase_userdata=True)
+        self.assertTrue(any("清空重建" in s for s in wipe_lines), wipe_lines)
+
+class BeginnerUXServerTests(GuiServerBase):
+    def test_device_reboot_endpoint_and_inline_erase_validation(self):
+        status, data, _ = self.json_call("POST", "/api/device/reboot", {"target": "normal"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["method"], "demo")
+        status_bad, data_bad, _ = self.json_call("POST", "/api/device/reboot", {"target": "recovery"})
+        self.assertEqual(status_bad, 400, data_bad)
+        status_auth, _, _ = self.json_call("POST", "/api/device/reboot", {"target": "normal"}, token=False)
+        self.assertEqual(status_auth, 401)
+        status_cw, data_cw, _ = self.json_call("POST", "/api/confirm-write",
+                                               {"ack_write": True, "erase_userdata": "yes"})
+        self.assertEqual(status_cw, 400, data_cw)
+
 
 if __name__ == "__main__":
     unittest.main()

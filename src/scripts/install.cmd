@@ -54,6 +54,7 @@ $script:FlashOnly = $false
 $script:SaveBoot = ''
 $script:AllowUnlistedFw = $false
 $script:SelfTest = $false
+$script:GuiMode = $false
 $script:ReleaseVersion = 'unknown'
 $script:ImageSha = ''
 $script:ImageSize = 0
@@ -77,6 +78,7 @@ foxshuoInstaller v2 - 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安装
   不带 --mode 时：交互式选择。
 
 选项 Options:
+  --gui             启动网页图形控制面板（推荐新手使用，内置免安装 python-embed）
   --dry-run         只做资产校验 / 打印计划，不连接、不写入任何设备（无需连接平板）
   --yes, -y         跳过交互确认
   --debug           使用调试 boot-args（会加入 sm8750-usb-shell=1；仅调试用，普通用户不要开）
@@ -102,6 +104,7 @@ foxshuoInstaller v2 - 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安装
   （同一套 foxshuo host-run 核心，与 macOS/Linux 完全一致）；系统无需安装 Python。
 
 示例 Examples:
+  install.cmd --gui
   install.cmd --dry-run --mode C
   install.cmd --mode A
   install.cmd --mode C --boot-image .\boot_a_new.img --port COM7
@@ -171,6 +174,7 @@ function Parse-Args {
       }
       '^--save-boot=(.+)$' { $script:SaveBoot = $Matches[1]; $i++; continue }
       '^--allow-unlisted-firmware$' { $script:AllowUnlistedFw = $true; $i++; continue }
+      '^--gui$' { $script:GuiMode = $true; $i++; continue }
       '^--self-test$' { $script:SelfTest = $true; $i++; continue }
       '^(-h|--help|/\?)$' { Show-Usage; exit 0 }
       default { Die "未知参数 unknown option: $t（用 --help 查看用法）" 2 }
@@ -240,9 +244,9 @@ function Mode-Title([string]$M) {
 function Mode-Steps([string]$M) {
   switch ($M) {
     'A' {
-      Say '  1. 体检：TB378FC / current-slot=a / unlocked / 电量 >= 30%'
+      Say '  1. 体检：TB378FC / current-slot=a 或 b / unlocked / 电量 >= 30%'
       Say '  2. 强制备份 boot_a、boot_b 与整盘 GPT（含备份表头与 17 个保护区）到宿主机 work\backup\'
-      Say '  3. 无损缩容 userdata，划出 macos 分区（默认 128 GiB；不够时自动降档但不小于 64 GiB）'
+      Say '  3. 划分 macos 分区（默认 128 GiB；若原厂安卓加密则需加 --erase-userdata 清空重建 userdata）'
       Say '  4. 平板 installer.img 现场提取 13 个原厂固件 + 生成 sm8750-sensors.pack，并原地组装 rootfs'
       Say '  5. 免刷试启动 fastboot boot 验证（看到选单/桌面并确认后）才写 boot_a（回读校验）'
     }
@@ -280,11 +284,15 @@ function Show-Plan {
 function Show-DeskflowGuidance {
   Say '────────────────────────────────────────────────────────────────────────────'
   Say '下一步建议（第一次装完 macOS 后强烈推荐先做这一步）：'
-  Say '  1) Deskflow（键鼠共享，一套键鼠同时控制平板和电脑）—— 建议第一个安装：'
+  Say '  1) macOS 默认账号：用户名 zhiyu / 默认密码 zhiyu（进桌面后可在系统设置修改）'
+  Say '  2) 开机进系统按键：若在安装器里，同时长按「电源键 + 音量减」约 8 秒关机 → 再长按电源键开机'
+  Say '     → 看到黄色英文界面短按一下电源键 → 音量键选择系统（默认 macOS；首次进清空后的安卓多等 1~2 分钟）'
+  Say '  3) Deskflow（键鼠共享，一套键鼠同时控制平板和电脑）—— 建议第一个安装：'
   Say '       https://github.com/deskflow/deskflow/releases'
   Say '     安装后把平板设为 Server 或 Client，与电脑同网段即可共享键盘鼠标。'
-  Say '  2) Mos（触控板 / 滚轮平滑滚动）：https://mos.caldis.me'
-  Say '  3) zhiyu-dsp（音效）与 zhiyu-rotate（自动旋转）已预装在系统内，无需额外操作。'
+  Say '  4) Mos（触控板 / 滚轮平滑滚动）：https://mos.caldis.me'
+  Say '  5) zhiyu-dsp v4.1（音效）与 zhiyu-rotate（自动旋转）已预装在系统内；如启用 zhiyu-dsp 低音增强，'
+  Say '     请在 macOS 中额外安装官方免费虚拟声卡 BlackHole 2ch（brew install blackhole-2ch）后重启即生效。'
   Say '────────────────────────────────────────────────────────────────────────────'
 }
 
@@ -522,6 +530,17 @@ if (-not $script:ReleaseDir) {
   if ($env:FOXSHUO_HOME) { $script:ReleaseDir = $env:FOXSHUO_HOME } else { $script:ReleaseDir = (Get-Location).Path }
 }
 if (-not $script:WorkDir) { $script:WorkDir = (Join-Path (Get-Location).Path 'foxshuo-work') }
+if ($script:GuiMode) {
+  $py = Find-BundledPython
+  if (-not $py) { $cmd = Get-Command python -ErrorAction SilentlyContinue; if ($cmd) { $py = $cmd.Source } }
+  $pkg = Find-FoxshuoPkg
+  if (-not $py) { Die '未找到 python-embed\python.exe 或系统 Python，无法启动图形界面' 1 }
+  if (-not $pkg) { Die '未找到 installer\foxshuo 模块' 1 }
+  Set-Location -LiteralPath $script:ReleaseDir
+  $env:PYTHONPATH = $pkg
+  & $py -m foxshuo gui
+  exit $LASTEXITCODE
+}
 
 Say 'foxshuoInstaller v2 · TB378FC'
 Say '[*] 校验发布资产 SHA-256 ...'

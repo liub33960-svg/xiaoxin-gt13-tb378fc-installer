@@ -112,11 +112,18 @@ def copy_into(source, disk, offset):
                     done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
 
 
+_VOLUME_TOOLS_CACHE: dict[str, object] = {}
+
+
 def volume_tools(mkapfs=None):
     """macOS-DroidVM's apfs-add-volumes.py, with the pinned mkapfs (which only adding a volume needs)."""
-    spec = importlib.util.spec_from_file_location('apfs_add_volumes', HERE / 'apfs-tools/scripts/apfs-add-volumes.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    key = str(HERE)
+    module = _VOLUME_TOOLS_CACHE.get(key)
+    if module is None:
+        spec = importlib.util.spec_from_file_location('apfs_add_volumes', HERE / 'apfs-tools/scripts/apfs-add-volumes.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _VOLUME_TOOLS_CACHE[key] = module
     if mkapfs:
         module.MKAPFS = Path(mkapfs)
     return module

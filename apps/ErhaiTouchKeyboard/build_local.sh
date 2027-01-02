@@ -62,7 +62,7 @@ cp "$SRC/org.erhai.touchkeyboard.plist" "$ROOT/Library/LaunchAgents/"
 chmod 0644 "$ROOT/Library/LaunchAgents/"*.plist
 
 echo "[3/4] Compiling ErhaiTouchKeyboard.app..."
-compile_and_link "TouchKeyboard" "$ROOT/$APP/Contents/MacOS/$NAME" AppKit InputMethodKit QuartzCore SkyLight
+compile_and_link "TouchKeyboard" "$ROOT/$APP/Contents/MacOS/$NAME" AppKit ApplicationServices InputMethodKit QuartzCore SkyLight
 
 python3 - "$ROOT/$APP" "$IDENTIFIER" "$NAME" <<'PY'
 import plistlib, sys
@@ -99,6 +99,10 @@ cat > "$WORK/touchkeyboard.entitlements.plist" <<'EOF'
 <dict>
   <key>com.apple.developer.hid.virtual.device</key><true/>
   <key>com.apple.private.SkyLight.accessibility.ui</key><true/>
+  <key>com.apple.private.tcc.allow</key>
+  <array>
+    <string>kTCCServiceAccessibility</string>
+  </array>
 </dict>
 </plist>
 EOF

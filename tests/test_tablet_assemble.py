@@ -424,6 +424,46 @@ class TabletAssembleUnitTests(unittest.TestCase):
             self.assertTrue((scratch / "work/vol-tmp").is_dir())
             self.assertEqual(res["system_uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")
 
+    def test_system_disk_volume_tools_cached_before_scratch_unmount(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo_img = tmp / "env/repo/image"
+            scripts_dir = repo_img / "apfs-tools/scripts"
+            scripts_dir.mkdir(parents=True)
+            sys_disk_src = (V2 / "image/system_disk.py").read_text(encoding="utf-8")
+            (repo_img / "system_disk.py").write_text(sys_disk_src, encoding="utf-8")
+            (scripts_dir / "grow-data-store.py").write_text(
+                "PAGE = 4096\n"
+                "class Image:\n"
+                "    def __init__(self, *a): pass\n"
+                "class Checkpoint: pass\n"
+                "def bit(*a): return 0\n",
+                encoding="utf-8",
+            )
+            (scripts_dir / "apfs-add-volumes.py").write_text(
+                "from pathlib import Path\n"
+                "import importlib.util\n"
+                "spec = importlib.util.spec_from_file_location('grow_data_store', Path(__file__).with_name('grow-data-store.py'))\n"
+                "grow = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(grow)\n"
+                "MKAPFS = Path('/bin/true')\n",
+                encoding="utf-8",
+            )
+            import importlib.util, types
+            from unittest import mock
+            fake_pr = types.ModuleType("packed_ramdisk")
+            fake_pr.data_ranges = lambda *a: []
+            fake_pr.logical_hash = lambda *a: "0" * 64
+            with mock.patch.dict(sys.modules, {"packed_ramdisk": fake_pr}):
+                spec = importlib.util.spec_from_file_location("test_sys_disk_cached", repo_img / "system_disk.py")
+                sd = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(sd)
+            tools_pre = sd.volume_tools("/opt/foxshuo/bin/mkapfs")
+            self.assertEqual(str(tools_pre.MKAPFS), "/opt/foxshuo/bin/mkapfs")
+            shutil.rmtree(tmp / "env")
+            tools_post = sd.volume_tools("/opt/foxshuo/bin/mkapfs")
+            self.assertIs(tools_post, tools_pre)
+
     def test_op_scratch_open_reuses_already_decrypted_apple_dmg(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -590,6 +630,26 @@ class TabletAssembleUnitTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "scratch_busy")
             finally:
                 disk.close()
+
+    def test_merge_swift_apps_stages_zhiyu_dsp(self):
+        from foxshuo.tablet_assemble import _merge_swift_apps
+        with tempfile.TemporaryDirectory(prefix="foxshuo_dsp_merge_") as td:
+            root = Path(td)
+            u = root / "userland"
+            (u / "foxshuoControl/foxshuoControl.app/Contents/MacOS").mkdir(parents=True)
+            (u / "foxshuoControl/foxshuoControl.app/Contents/MacOS/foxshuoControl").write_bytes(b"ctrl")
+            (u / "zhiyuDsp").mkdir(parents=True)
+            (u / "zhiyuDsp/zhiyu-dsp").write_bytes(b"dsp-bin")
+            (u / "zhiyuDsp/zhiyu-dsp.conf").write_text("hwVolume=0.99\n", encoding="utf-8")
+            (u / "zhiyuDsp/org.foxshuo.zhiyu-dsp.plist").write_text("<plist/>\n", encoding="utf-8")
+            env_root = root / "env"
+            build_dir = root / "build"
+            fw_dir = root / "fw"
+            env_root.mkdir(); build_dir.mkdir(); fw_dir.mkdir()
+            self.assertTrue(_merge_swift_apps(u, env_root, build_dir, fw_dir))
+            self.assertEqual((env_root / "zhiyuDsp/zhiyu-dsp").read_bytes(), b"dsp-bin")
+            self.assertTrue((env_root / "zhiyuDsp/zhiyu-dsp.conf").is_file())
+            self.assertTrue((env_root / "zhiyuDsp/org.foxshuo.zhiyu-dsp.plist").is_file())
 
 
 if __name__ == "__main__":

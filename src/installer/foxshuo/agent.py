@@ -61,7 +61,7 @@ class TabletAgent:
                  vendor_extents=None, metadata_node: str | None = None,
                  persist_node: str | None = None, probe_problems=None,
                  work_root: str | None = None, scratch_dir: str | Path | None = None,
-                 assembler=None, version: str = AGENT_VERSION):
+                 assembler=None, version: str = AGENT_VERSION, rebooter=None):
         self.disk = disk
         self.board = board or load_board()
         self.boot_targets = {"boot_a": boot_a, "boot_b": boot_b}
@@ -79,6 +79,8 @@ class TabletAgent:
         self.scratch_dir_override = Path(scratch_dir) if scratch_dir else None
         self.assembler = assembler
         self.version = version
+        self.rebooter = rebooter
+        self.progress_cb = None
         self.log: list[str] = []
         self._reset_state()
 
@@ -904,12 +906,15 @@ class TabletAgent:
         assert self.geometry is not None and self.macos_first is not None
 
         from . import tablet_assemble
+        emit = self.progress_cb or (lambda *_a, **_k: None)
         fw_dir = Path(self.work_root) / "firmware"
         if bool(params.get("force_firmware")) or not (fw_dir / "FIRMWARE.json").is_file():
+            emit("extract_firmware", 0.0, "正在从平板提取原厂硬件固件并校验白名单")
             self.op_extract_firmware(
                 {"out_dir": str(fw_dir), "allow_unlisted": bool(params.get("allow_unlisted_firmware", False))},
                 b"",
             )
+            emit("extract_firmware", 1.0, "原厂硬件固件提取通过")
 
         read_len = min(boot_disk.size_bytes, boot_pack.PARTITION_BYTES)
         stock_boot_a = boot_disk.read(0, read_len)
@@ -923,7 +928,16 @@ class TabletAgent:
         assemble_fn = self.assembler or tablet_assemble.assemble_on_tablet
 
         try:
+            import inspect
             extra_kw = {"allow_unlisted_firmware": True} if bool(params.get("allow_unlisted_firmware", False)) else {}
+            try:
+                sig = inspect.signature(assemble_fn)
+                if "progress" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    extra_kw["progress"] = emit
+            except (TypeError, ValueError):
+                pass
             res = assemble_fn(
                 disk=self.disk,
                 macos_first_sector=self.macos_first,
@@ -999,3 +1013,26 @@ class TabletAgent:
                     boot_written=self._boot_written, done=self._done,
                     backup_complete=self._backup_complete(), acked=sorted(self._acked),
                     log=list(self.log))
+
+    def op_reboot(self, params: dict, blob: bytes) -> dict:
+        target = str(params.get("target") or "normal").strip().lower()
+        if target not in ("normal", "bootloader"):
+            raise AgentError("bad_request", f"unsupported reboot target: {target!r}")
+        if self._writer is not None:
+            raise AgentError("busy", "refusing to reboot while macOS store write is in progress")
+        self._note(f"reboot requested: target={target}")
+
+        def _do_reboot() -> None:
+            if self.rebooter is not None:
+                self.rebooter(target)
+                return
+            subprocess.run(["sync"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cmd = ["reboot", "-f", "bootloader"] if target == "bootloader" else ["reboot", "-f"]
+            proc = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if proc.returncode != 0:
+                subprocess.run(["reboot"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        timer = __import__("threading").Timer(0.25, _do_reboot)
+        timer.daemon = True
+        timer.start()
+        return dict(rebooting=True, target=target)

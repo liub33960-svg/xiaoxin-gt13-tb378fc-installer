@@ -34,6 +34,7 @@ run_app() { # run_app <dir-name> <script-name> <expected-artifact...>
 run_app foxshuoControl build_foxshuo_control.sh "foxshuoControl.app" "org.foxshuo.control.plist"
 run_app foxshuoCamera  build.sh                    "foxshuoCamera.app"
 run_app ErhaiTouchKeyboard build_local.sh         "ErhaiTouchKeyboard.app"
+run_app zhiyuDsp       build.sh                    "zhiyu-dsp" "org.foxshuo.zhiyu-dsp.plist" "zhiyu-dsp.conf"
 
 [ "$built" -ge 1 ] || fail "no Swift app was built from $APPS_DIR"
 
@@ -41,7 +42,7 @@ run_app ErhaiTouchKeyboard build_local.sh         "ErhaiTouchKeyboard.app"
 # each app's own script.  Mach-O binaries are collected as-is (cdhash is computed at link time).
 log "collect apps into $OUT"
 for dir in "$APPS_DIR"/*/; do
-  find "$dir" -maxdepth 6 \( -name '*.app' -o -name '*.plist' -o -name 'erhai-osk' \) -print0 \
+  find "$dir" -maxdepth 6 \( -name '*.app' -o -name '*.plist' -o -name 'erhai-osk' -o -name 'zhiyu-dsp' -o -name 'zhiyu-dsp.conf' \) -print0 \
     | while IFS= read -r -d '' item; do
         rel="${item#"$APPS_DIR"/}"
         mkdir -p "$OUT/$(dirname "$rel")"

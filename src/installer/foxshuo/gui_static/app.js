@@ -76,8 +76,39 @@
     $("#env-badge-text").textContent = env.ok ? "环境正常" : "需要处理";
     renderEnv(env);
     renderPorts(env.ports || []);
+    renderBootCandidates(st.boot_candidates || [], st.pending_boot || null, st.busy);
     if (st.apple) renderApple(st.apple);
     renderJob(st.job);
+  }
+
+  function renderBootCandidates(candidates, pending, busy) {
+    const banner = $("#pending-banner");
+    if (banner) {
+      if (pending && !busy) {
+        banner.hidden = false;
+        const txt = $("#pending-banner-text");
+        if (txt) txt.textContent = "已找到上次生成的引导镜像：" + pending.path + "（" + pending.mtime + "）。重启进安装器后可直接固化。";
+        banner.dataset.pendingPath = pending.path;
+      } else {
+        banner.hidden = true;
+      }
+    }
+    const sel = $("#boot-candidate-select");
+    if (sel) {
+      const cur = $("#opt-boot-image").value.trim();
+      sel.innerHTML = "";
+      const empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = candidates.length ? "选择一个已扫描到的引导镜像…" : "未扫描到现有镜像（可手动填入路径）";
+      sel.appendChild(empty);
+      candidates.forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.path;
+        opt.textContent = c.label + "（" + c.size_mib + " MiB · " + c.mtime + "）";
+        sel.appendChild(opt);
+      });
+      if (cur && candidates.some((c) => c.path === cur)) sel.value = cur;
+    }
   }
 
   function renderApple(apple) {
@@ -257,7 +288,10 @@
   }
 
   function renderJob(job) {
-    const labels = STEP_LABELS[state.mode] || STEP_LABELS.A;
+    const eraseChecked = !!($("#opt-erase-userdata") && $("#opt-erase-userdata").checked);
+    const labels = (state.mode === "A" && eraseChecked)
+      ? ["连接检测", "完整备份", "重划分区与准备", "写入与校验", "完成"]
+      : (STEP_LABELS[state.mode] || STEP_LABELS.A);
     const lis = $$("#timeline li");
     lis.forEach((li, i) => {
       const lbl = li.querySelector(".tl-label");
@@ -298,7 +332,14 @@
     $("#run-title").textContent = titles[status] || "准备就绪";
     $("#run-message").textContent = job.message || "";
     const detail = $("#run-detail");
-    if (job.detail) { detail.textContent = job.detail; detail.hidden = false; }
+    let detailText = job.detail || "";
+    if (status === "running" && job.started_at) {
+      const secs = Math.max(0, Math.floor(Date.now() / 1000 - job.started_at));
+      const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+      const ss = String(secs % 60).padStart(2, "0");
+      detailText = (detailText ? detailText + " · " : "") + `已耗时 ${mm}:${ss}（进行中）`;
+    }
+    if (detailText) { detail.textContent = detailText; detail.hidden = false; }
     else { detail.hidden = true; }
 
     // result card
@@ -313,6 +354,10 @@
         li.textContent = line;
         ul.appendChild(li);
       });
+      const creds = $("#result-creds");
+      const rbtn = $("#reboot-tablet-btn");
+      if (creds) creds.hidden = !!job.demo;
+      if (rbtn) rbtn.hidden = !!job.demo;
     } else {
       rc.hidden = true;
     }
@@ -320,10 +365,7 @@
     // error box
     const eb = $("#error-box");
     if (status === "error" && job.error) {
-      eb.hidden = false;
-      $("#error-title").textContent = job.error.title || "出了点问题";
-      $("#error-message").textContent = job.error.message || "";
-      $("#error-hint").textContent = job.error.hint ? "下一步建议：" + job.error.hint : "";
+      renderErrorBox(job.error);
       if (!$("#logs").open) $("#logs").open = true;
     } else {
       eb.hidden = true;
@@ -399,11 +441,30 @@
     });
   }
 
-  function showClientError(err) {
+  function renderErrorBox(err) {
     $("#error-box").hidden = false;
     $("#error-title").textContent = err.title || "操作没有完成";
-    $("#error-message").textContent = err.message || "";
+    const detail = err.detail || "";
+    const msg = err.message || "";
+    const isTechnical = /^[a-z0-9_]+:/i.test(msg) || /Error:|Traceback/i.test(msg);
+    $("#error-message").textContent = isTechnical ? "操作遇到拦截，请看下方提示与解决建议。" : msg;
     $("#error-hint").textContent = err.hint ? "下一步建议：" + err.hint : "";
+    const techWrap = $("#error-tech-wrap");
+    const techPre = $("#error-tech");
+    const techText = detail || (isTechnical ? msg : "");
+    if (techWrap && techPre) {
+      techWrap.hidden = !techText;
+      techPre.textContent = techText;
+    }
+    const retryBtn = $("#retry-erase-btn");
+    if (retryBtn) {
+      const needErase = state.mode === "A" && /userdata_unknown|erase_userdata/i.test(msg + " " + detail);
+      retryBtn.hidden = !needErase;
+    }
+  }
+
+  function showClientError(err) {
+    renderErrorBox(err);
     $("#logs").open = true;
     const pre = $("#log-pre");
     const line = "[客户端] " + (err.title || "") + " " + (err.message || "");
@@ -430,6 +491,12 @@
         ul.appendChild(li);
       });
     } else { ul.hidden = true; }
+    const eraseRow = $("#modal-erase-row");
+    const eraseAck = $("#modal-erase-ack");
+    if (eraseRow && eraseAck) {
+      eraseAck.checked = false;
+      eraseRow.hidden = !cfg.eraseRequired;
+    }
     const ackRow = $("#modal-ack-row");
     const ack = $("#modal-ack");
     ack.checked = false;
@@ -439,11 +506,14 @@
     cancel.textContent = cfg.cancelText || "取消";
     confirm.textContent = cfg.confirmText || "确认";
     confirm.classList.toggle("danger", !!cfg.danger);
-    const sync = () => { confirm.disabled = !!cfg.ackRequired && !ack.checked; };
+    const sync = () => {
+      confirm.disabled = (!!cfg.ackRequired && !ack.checked) || (!!cfg.eraseRequired && eraseAck && !eraseAck.checked);
+    };
     ack.onchange = sync;
+    if (eraseAck) eraseAck.onchange = sync;
     sync();
     cancel.onclick = () => { const fn = cfg.onCancel; closeModal(); if (fn) fn(); };
-    confirm.onclick = () => { const fn = cfg.onConfirm; closeModal(); if (fn) fn(); };
+    confirm.onclick = () => { const fn = cfg.onConfirm; const eraseOk = !!(eraseAck && eraseAck.checked); closeModal(); if (fn) fn(eraseOk); };
     modal.hidden = false;
     if (cfg.ackRequired) setTimeout(() => ack.focus(), 30); else setTimeout(() => confirm.focus(), 30);
   }
@@ -494,17 +564,28 @@
   }
 
   function openCheckupModal(job) {
+    const res = job.result || {};
+    const needEraseInline = !!(res.requires_erase_userdata && !$("#opt-erase-userdata").checked);
     openModal({
-      title: "只读体检完成，一切正常",
-      body: "刚才只读取了设备信息，没有写入任何数据。要现在继续写入吗？",
+      title: needEraseInline ? "检测到加密安卓，确认后即可继续分盘" : "只读体检完成，一切正常",
+      body: needEraseInline
+        ? "原厂安卓默认开启全盘加密，本次新建 macOS 分区需要清空原安卓数据区。请勾选下方确认框后再点继续。"
+        : "刚才只读取了设备信息，没有写入任何数据。要现在继续写入吗？",
       list: job.summary || [],
+      eraseRequired: needEraseInline,
+      danger: needEraseInline,
       cancelText: "先不写入，退出",
       confirmText: "继续写入…",
-      onConfirm: () => {
+      onConfirm: (eraseOk) => {
+        if (eraseOk && $("#opt-erase-userdata")) {
+          $("#opt-erase-userdata").checked = true;
+        }
         openWriteConfirmModal(async () => {
           try {
-            const res = await api("/api/confirm-write", "POST", { ack_write: true });
-            if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
+            const payload = { ack_write: true };
+            if (eraseOk) payload.erase_userdata = true;
+            const resp = await api("/api/confirm-write", "POST", payload);
+            if (resp.job && state.status) { state.status.job = resp.job; renderJob(resp.job); }
             await refreshStatus();
           } catch (err) { showClientError(err); }
         }, () => { openCheckupModal(job); });
@@ -518,13 +599,15 @@
 
   function openFlashModal(job) {
     const isDemo = !!job.demo;
+    const bodyText = isDemo
+      ? "演示里现在停在“写入引导”之前。真实流程中，你可以先测试引导镜像，确认能进系统后再固化。"
+      : ((job.detail ? job.detail + "\n" : "") +
+         "提示：① 如果是刚编出来的未知新引导，请先关机进 Fastboot 用 fastboot boot 试启动进桌面；② 如果是已经验证能亮机的镜像，可直接点右侧蓝色按钮固化。");
     openModal({
       title: "先免刷验证：引导还没有写入",
-      body: isDemo
-        ? "演示里现在停在“写入引导”之前。真实流程中，你可以先测试引导镜像，确认能进系统后再固化。"
-        : "引导还没有写进平板（很安全）。请按以下 3 步完成验证再固化：① 关机进 Fastboot 执行 fastboot boot 测试镜像；② 测试通过后重进 Fastboot 执行 fastboot boot installer.img 重新打开串口；③ 再点下方“固化引导”。",
+      body: bodyText,
       list: job.summary || [],
-      cancelText: "先停下",
+      cancelText: "稍后再固化（保留已装系统）",
       confirmText: isDemo ? "模拟验证通过，固化引导" : "我已确认能进系统，固化引导",
       onConfirm: async () => {
         try {
@@ -550,6 +633,8 @@
     });
     const sizeCard = $("#mode-a-size");
     if (sizeCard) sizeCard.hidden = mode !== "A";
+    const bootCard = $("#mode-c-boot");
+    if (bootCard) bootCard.hidden = mode !== "C";
     const gib = $("#opt-gib");
     gib.disabled = mode !== "A";
     const eraseEl = $("#opt-erase-userdata");
@@ -692,6 +777,54 @@
     $("#opt-port-select").addEventListener("change", (ev) => {
       $("#opt-port").value = ev.target.value;
     });
+    const bootCand = $("#boot-candidate-select");
+    const modeCInput = $("#mode-c-boot-input");
+    const advBootInput = $("#opt-boot-image");
+    if (bootCand && modeCInput && advBootInput) {
+      bootCand.addEventListener("change", (ev) => {
+        modeCInput.value = ev.target.value;
+        advBootInput.value = ev.target.value;
+      });
+      modeCInput.addEventListener("input", () => { advBootInput.value = modeCInput.value; });
+      advBootInput.addEventListener("input", () => { modeCInput.value = advBootInput.value; });
+    }
+    const resumeBtn = $("#resume-pending-btn");
+    if (resumeBtn) {
+      resumeBtn.addEventListener("click", () => {
+        const banner = $("#pending-banner");
+        const p = banner && banner.dataset.pendingPath;
+        if (!p) return;
+        selectMode("C");
+        if (advBootInput) advBootInput.value = p;
+        if (modeCInput) modeCInput.value = p;
+        if ($("#opt-readonly")) $("#opt-readonly").checked = false;
+        if ($("#opt-verify")) $("#opt-verify").checked = false;
+        onStartClick();
+      });
+    }
+    const retryEraseBtn = $("#retry-erase-btn");
+    if (retryEraseBtn) {
+      retryEraseBtn.addEventListener("click", () => {
+        if ($("#opt-erase-userdata")) $("#opt-erase-userdata").checked = true;
+        selectMode("A");
+        onStartClick();
+      });
+    }
+    const rebootBtn = $("#reboot-tablet-btn");
+    if (rebootBtn) {
+      rebootBtn.addEventListener("click", async () => {
+        rebootBtn.disabled = true;
+        const stEl = $("#reboot-status-text");
+        try {
+          const res = await api("/api/device/reboot", "POST", { target: "normal" });
+          if (stEl) stEl.textContent = "已发送重启指令（" + (res.method || "ok") + "）：见黄色英文按电源键，音量键选 macOS/Android。";
+        } catch (err) {
+          if (stEl) stEl.textContent = err.message || "未检测到连接，请长按电源键+音量减 8 秒关机后再长按开机。";
+        } finally {
+          rebootBtn.disabled = false;
+        }
+      });
+    }
     const appleDirEl = $("#opt-apple-dir");
     if (appleDirEl) {
       appleDirEl.addEventListener("input", () => {

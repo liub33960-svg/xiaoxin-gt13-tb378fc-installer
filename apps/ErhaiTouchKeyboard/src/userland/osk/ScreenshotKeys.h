@@ -12,7 +12,7 @@ static void screenshotKeysMessage(void *block, io_service_t service, natural_t t
 
 // Calls BLOCK on the main queue, for as long as the process lives.
 static inline void watchScreenshotKeys(void (^block)(void)) {
-    const io_service_t buttons = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ZhiyuButtons"));
+    const io_service_t buttons = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiButtons"));
     if (!buttons) return;
     IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
     IONotificationPortSetDispatchQueue(port, dispatch_get_main_queue());

@@ -32,7 +32,8 @@ from pathlib import Path
 from . import apple_fetch, boot_pack
 from .boot_parts import verify_boot_a
 from .store import PAGE
-from .wire import CHUNK, MAX_PAYLOAD
+from .transport import SerialError
+from .wire import CHUNK, MAX_PAYLOAD, WireError
 
 DEFAULT_APPLE_CACHE = Path.home() / ".cache" / "foxshuo" / "apple"
 
@@ -73,7 +74,18 @@ class HostSession:
             for st, prev in streams:
                 st.timeout = prev
 
-    def call(self, op: str, params: dict | None = None, *, blob: bytes = b""):
+    def call(self, op: str, params: dict | None = None, *, blob: bytes = b"", on_progress=None):
+        if on_progress is None:
+            return self.channel.call(op, params, blob=blob)
+        import inspect
+        try:
+            sig = inspect.signature(self.channel.call)
+            if "on_progress" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return self.channel.call(op, params, blob=blob, on_progress=on_progress)
+        except (TypeError, ValueError):
+            pass
         return self.channel.call(op, params, blob=blob)
 
     def hello(self) -> dict:
@@ -144,15 +156,27 @@ class HostSession:
             digest = hashlib.sha256()
             written = 0
             with open(path, "wb") as handle:
-                while written < size:
-                    n = min(self.chunk, size - written)
-                    data = self.call("backup_read", {"name": name, "offset": written, "length": n})
-                    if not isinstance(data, (bytes, bytearray)) or len(data) != n:
-                        got = len(data) if isinstance(data, (bytes, bytearray)) else type(data).__name__
-                        raise SessionError(f"backup_read {name}@{written}: expected {n} bytes, got {got}")
-                    digest.update(data)
-                    handle.write(data)
-                    written += n
+                with self._long_rpc_timeout(60.0):
+                    while written < size:
+                        n = min(self.chunk, size - written)
+                        last_exc: Exception | None = None
+                        data = None
+                        for attempt in range(3):
+                            try:
+                                data = self.call("backup_read", {"name": name, "offset": written, "length": n})
+                                break
+                            except (SerialError, WireError) as exc:
+                                last_exc = exc
+                                if attempt < 2:
+                                    self.log(f"backup_read {name}@{written} timed out/errored ({exc}), retry {attempt + 1}/2")
+                        if data is None:
+                            raise SessionError(f"backup_read {name}@{written} failed after retries: {last_exc}")
+                        if not isinstance(data, (bytes, bytearray)) or len(data) != n:
+                            got = len(data) if isinstance(data, (bytes, bytearray)) else type(data).__name__
+                            raise SessionError(f"backup_read {name}@{written}: expected {n} bytes, got {got}")
+                        digest.update(data)
+                        handle.write(data)
+                        written += n
                 handle.flush()
                 os.fsync(handle.fileno())
             got = digest.hexdigest()
@@ -274,6 +298,9 @@ class HostSession:
 
     def finalize(self) -> dict:
         return self.call("finalize")
+
+    def reboot(self, target: str = "normal") -> dict:
+        return self.call("reboot", {"target": target})
 
     def pull_boot(self, dest_path: Path, total_bytes: int, expected_sha256: str, *,
                   debug: bool = False, system_uuid: str | None = None,
@@ -478,7 +505,7 @@ class HostSession:
                     "account": account,
                     "flash_boot": bool(flash_boot),
                     "allow_unlisted_firmware": bool(allow_unlisted_firmware),
-                })
+                }, on_progress=progress)
             store_result = dict(assembled=asm, transfer=transfer)
             pending_path = None
             if not flash_boot:

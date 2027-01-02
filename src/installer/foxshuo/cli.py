@@ -283,6 +283,7 @@ def cmd_agent_serve(args):
                  os.fdopen(wire_out_fd, "wb", buffering=0) as wire_tx:
                 with raw_tty(wire_in_fd, wire_out_fd):
                     channel = Channel(wire_rx, wire_tx, name="stdio")
+                    agent.progress_cb = channel.send_progress
                     channel.serve(agent.handle)
         finally:
             try:

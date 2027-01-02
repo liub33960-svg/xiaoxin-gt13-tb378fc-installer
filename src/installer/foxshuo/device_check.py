@@ -9,6 +9,23 @@ from .board import Board
 from .gpt import PartitionTable
 
 ANDROID_USERDATA_GUID = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335"
+MISC_VAB_MAGIC = 0x56740AB0
+MISC_VAB_OFFSET = 2048
+
+
+def check_misc_snapshot(misc_bytes: bytes) -> str | None:
+    """Detect active Virtual A/B snapshot merge state stored at offset 2048 of `misc`."""
+    if len(misc_bytes) < MISC_VAB_OFFSET + 12:
+        return None
+    import struct
+    magic, _version, state = struct.unpack_from("<III", misc_bytes, MISC_VAB_OFFSET)
+    if magic != MISC_VAB_MAGIC:
+        return None
+    # SnapshotMergeStatus::MERGING = 3, SNAPSHOTTED = 2, WAIT_FOR_MERGE = 1
+    if state in (1, 2, 3):
+        return (f"Android OTA Virtual A/B snapshot is active (misc state={state}); "
+                "boot Android to complete update merge before repartitioning")
+    return None
 
 
 @dataclass

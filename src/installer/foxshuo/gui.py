@@ -49,15 +49,20 @@ OPTION_KEYS = frozenset({"readonly_check", "verify_first", "port", "boot_image",
                          "apple_dir", "apple_mirror", "prebuilt_dir",
                          "erase_userdata", "allow_unlisted_firmware"})
 PHASE_MESSAGES = {
-    "inspect": "正在检查设备和方案", "prebuilt": "正在校验 prebuilt 构建资产",
-    "apple_download": "正在获取 Apple 恢复镜像", "backup": "正在备份分区表和引导",
-    "gpt": "正在准备分区空间", "transfer": "正在下载/传输系统镜像",
-    "store": "正在准备 macOS 系统盘", "assemble": "正在平板内合成 macOS 系统",
-    "decrypt": "正在解密 Apple 系统镜像", "prepare": "正在提取与整理系统文件",
-    "system_disk": "正在写入 iBoot 系统卷", "project": "正在注入硬件驱动与固件",
-    "kc_adt": "正在构建内核集合与设备树", "seal": "正在封印系统快照",
-    "boot_pull": "正在拉取待验证的引导镜像", "pending": "已暂停：等待免刷验证确认",
-    "boot": "正在写入 boot_a 引导", "finalize": "正在执行最终校验",
+    "inspect": "正在读取平板信息与方案（看到小企鹅+跑码即串口已就绪）", "prebuilt": "正在校验本地系统组件",
+    "apple_download": "正在获取 Apple 恢复镜像", "backup": "正在备份原有引导和分区表（很安全）",
+    "gpt": "正在划出 macOS 分区空间", "transfer": "正在传输 macOS 系统镜像到平板（约 13 GB，请勿拔线）",
+    "store": "正在写入 macOS 系统盘", "assemble": "正在平板内组装 macOS 系统与引导",
+    "extract_firmware": "正在从平板提取硬件驱动固件（需几十秒）",
+    "verify": "正在校验传输过去的系统组件",
+    "decrypt": "正在平板内解密 Apple 系统镜像（约 1~2 分钟）",
+    "prepare": "正在整理驱动配置与解压苹果内核",
+    "system_disk": "正在平板内写入 macOS 系统盘（约 3~5 分钟，平板黑屏/静止属正常，切勿拔线）",
+    "project": "正在注入硬件驱动并计算 TrustCache 签名",
+    "kc_adt": "正在链接 macOS 内核与设备树",
+    "seal": "正在做磁盘全盘校验并封存系统（apfsck 约需 3~4 分钟，请耐心等待）",
+    "boot_pull": "正在把待试启动引导回传到电脑", "pending": "已暂停：等待免刷验证确认",
+    "boot": "正在写入 boot_a 正式引导并回读校验", "finalize": "正在执行最后全盘核对",
 }
 MAX_BODY = 64 * 1024
 MAX_GIB = 1024
@@ -66,10 +71,18 @@ STEP_TITLES = {1: "连接检测", 2: "完整备份", 3: "分区 / 系统准备",
 PHASE_STEP = {
     "inspect": 1, "prebuilt": 1, "apple_download": 1,
     "backup": 2,
-    "gpt": 3, "transfer": 3, "store": 3, "assemble": 3, "decrypt": 3, "prepare": 3,
-    "system_disk": 3, "project": 3,
-    "kc_adt": 4, "seal": 4, "boot_pull": 4, "pending": 4, "boot": 4,
+    "gpt": 3, "transfer": 3, "store": 3, "assemble": 3, "extract_firmware": 3, "verify": 3, "decrypt": 3, "prepare": 3,
+    "system_disk": 4, "project": 4, "kc_adt": 4, "seal": 4, "boot_pull": 4, "pending": 4, "boot": 4,
     "finalize": 5,
+}
+PHASE_RANGE = {
+    "inspect": (0, 10), "prebuilt": (10, 14), "apple_download": (14, 18),
+    "backup": (18, 32),
+    "gpt": (32, 41), "transfer": (41, 53), "store": (41, 64), "assemble": (53, 53),
+    "extract_firmware": (53, 55), "verify": (55, 56), "decrypt": (56, 62), "prepare": (62, 64),
+    "system_disk": (64, 75), "project": (75, 80), "kc_adt": (80, 83), "seal": (83, 88),
+    "boot_pull": (88, 92), "pending": (92, 92), "boot": (88, 94),
+    "finalize": (94, 100),
 }
 STEP_BASE = {1: 0, 2: 18, 3: 41, 4: 64, 5: 87}
 STEP_SPAN = {1: 18, 2: 23, 3: 23, 4: 23, 5: 13}
@@ -244,10 +257,10 @@ def friendly_error(exc: BaseException) -> dict:
         title = "连接的设备不是小新 GT13（TB378FC）"
         hint = "请确认数据线插在平板的 USB-C 数据口上，并重新进入安装器引导后重试。"
     elif code == "userdata_unknown":
-        title = "无法在不丢失安卓数据的前提下无损缩小"
-        hint = ("TB378FC 原厂安卓默认开启了硬件元数据加密（wrappedkey_v0），无法从外部无损缩放 userdata；"
-                "如需全新分盘安装模式 A，请在“macOS 容量设置”卡片勾选“允许清空已加密的 Android userdata”（或命令行加 --erase-userdata）；"
-                "若平板已有 macOS 分区请选择模式 B。")
+        title = "这台平板的安卓数据已加密，需要确认后才可重分盘"
+        hint = ("原厂安卓默认开启硬件加密，无法在不擦除的前提下缩小安卓分区。"
+                "如果你是第一次安装双系统且已备份好安卓里的资料，请在下方勾选“允许清空已加密的 Android userdata”再试；"
+                "如果平板里已有 macOS 分区，请选“模式 B”。")
     elif code == "plan_failed":
         title = "当前设备状态不适合这个安装模式"
         if any(tok in low for tok in ("dual", "macos", "mode b", "mode c")):
@@ -280,15 +293,20 @@ def friendly_error(exc: BaseException) -> dict:
     return dict(title=title, message=text or name, hint=hint, detail=f"{name}: {text}")
 
 
-def summarize_plan(mode: str, plan: dict) -> list[str]:
+def summarize_plan(mode: str, plan: dict, *, erase_userdata: bool = False) -> list[str]:
     """A few short lines for the human summary card."""
     lines: list[str] = []
     try:
         macos = plan.get("macos") or {}
         if mode == "A":
             userdata = plan.get("userdata") or {}
+            wiping = bool(erase_userdata or plan.get("requires_erase_userdata"))
             if userdata.get("new_bytes"):
-                lines.append(f"安卓数据分区保留约 {userdata['new_bytes'] / (1024 ** 3):.1f} GiB（不乱删数据）")
+                gib = userdata["new_bytes"] / (1024 ** 3)
+                if wiping:
+                    lines.append(f"安卓数据分区将清空重建约 {gib:.1f} GiB（首次开机需重建系统，请确认已备份）")
+                else:
+                    lines.append(f"安卓数据分区保留约 {gib:.1f} GiB（不乱删数据）")
             if macos.get("size_bytes"):
                 lines.append(f"新建 macOS 空间约 {macos['size_bytes'] / (1024 ** 3):.1f} GiB")
             lines.append("分区表会被安全更新，受保护分区保持原样")
@@ -531,6 +549,7 @@ class GuiController:
         self._serial_active = False
         self._env_cache: tuple[float, dict] | None = None
         self._fastboot_cache: tuple[float, list[str]] | None = None
+        self._adb_cache: tuple[float, list[str]] | None = None
 
     # ------------------------------------------------------------------------------ preferences & Apple cache
     def _default_apple_dir(self) -> Path:
@@ -739,6 +758,69 @@ class GuiController:
         self._fastboot_cache = (now, devices)
         return devices
 
+    def _adb_devices(self) -> list[str]:
+        if self.demo_only:
+            return []
+        now = time.monotonic()
+        if self._adb_cache and now - self._adb_cache[0] < 5.0:
+            return self._adb_cache[1]
+        devices: list[str] = []
+        exe = shutil.which("adb")
+        if exe:
+            try:
+                proc = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=3)
+                for line in proc.stdout.splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].lower() == "device":
+                        devices.append(parts[0])
+            except Exception:
+                devices = []
+        self._adb_cache = (now, devices)
+        return devices
+
+    @staticmethod
+    def _find_installer_img() -> Path | None:
+        here = Path(__file__).resolve()
+        for cand in (
+            Path.cwd() / "installer.img",
+            here.parents[2] / "installer.img",
+            here.parents[3] / "installer.img",
+        ):
+            if cand.is_file():
+                return cand
+        return None
+
+    def _boot_image_candidates(self) -> list[dict]:
+        roots = [Path.cwd() / "foxshuo-backup", Path.cwd()]
+        seen: set[Path] = set()
+        found: list[Path] = []
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for pat in ("*/boot_a-pending.img", "*/verified_boot_a.img", "boot_a*.img"):
+                for p in root.glob(pat):
+                    rp = p.resolve()
+                    if rp in seen or not rp.is_file():
+                        continue
+                    try:
+                        if rp.stat().st_size >= 64 * 1024 * 1024:
+                            seen.add(rp)
+                            found.append(rp)
+                    except OSError:
+                        pass
+        found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        out: list[dict] = []
+        for p in found[:8]:
+            st = p.stat()
+            out.append(dict(
+                path=str(p),
+                label=f"{p.parent.name}/{p.name}" if p.parent != Path.cwd() else p.name,
+                size_mib=round(st.st_size / (1024 * 1024), 1),
+                mtime=time.strftime("%m-%d %H:%M", time.localtime(st.st_mtime)),
+                pending=p.name == "boot_a-pending.img",
+            ))
+        return out
+
     def environment(self, *, refresh: bool = False) -> dict:
         now = time.monotonic()
         if not refresh and self._env_cache and now - self._env_cache[0] < 3.0:
@@ -774,10 +856,26 @@ class GuiController:
             items.append(dict(key="port", title="平板连接", detail="演示模式：使用合成盘，不会连接真机", ok=True))
         elif ports:
             items.append(dict(key="port", title="平板连接",
-                              detail=f"发现 {len(ports)} 个串口：{', '.join(ports[:3])}", ok=True))
+                              detail=f"发现 {len(ports)} 个串口（平板显示小企鹅+跑码即串口已就绪）：{', '.join(ports[:3])}",
+                              ok=True))
+        elif self._fastboot_devices():
+            items.append(dict(key="port", title="平板连接",
+                              detail="检测到平板处于 Fastboot（点开始时会自动加载 installer.img 并等待串口）",
+                              ok=True))
+        elif self._adb_devices():
+            items.append(dict(key="port", title="平板连接",
+                              detail="检测到安卓 USB 调试在线（点开始时会自动重启进 Fastboot 并加载安装器）",
+                              ok=True))
         else:
             items.append(dict(key="port", title="平板连接",
-                              detail="暂未发现平板串口。请连接数据线并进入安装器界面，然后点“刷新检测”。", ok=False))
+                              detail="暂未发现平板：请用数据线插电源键同侧的主 Type-C 口连电脑，在安卓开启 USB 调试并选“传输文件”，或手动进入 Fastboot / 安装器小企鹅界面后点“刷新检测”。",
+                              ok=False))
+        adb_devs = self._adb_devices()
+        if not self.demo_only:
+            items.append(dict(key="adb", title="ADB 调试",
+                              detail=(f"已检测到安卓设备：{', '.join(adb_devs[:2])}" if adb_devs
+                                      else "当前无 ADB 设备（如已进 Fastboot 或小企鹅安装器属正常）"),
+                              ok=True))
         devices = self._fastboot_devices()
         if self.demo_only:
             items.append(dict(key="fastboot", title="Fastboot", detail="演示模式不检测 Fastboot", ok=True))
@@ -800,14 +898,19 @@ class GuiController:
     def refresh_env(self) -> dict:
         return self.environment(refresh=True)
 
-    def _badge(self, job: dict | None) -> dict:
+    def _badge(self, job: dict | None, ports: list[str] | None = None) -> dict:
         if self.demo_only or (job and job.get("demo")):
             return dict(kind="demo", label="演示模式")
         if self._serial_active:
             return dict(kind="serial", label="串口已连接")
+        if ports:
+            return dict(kind="serial", label="串口已就绪")
         devices = self._fastboot_devices()
         if devices:
-            return dict(kind="fastboot", label="Fastboot")
+            return dict(kind="fastboot", label="Fastboot 已就绪")
+        adb_devs = self._adb_devices()
+        if adb_devs:
+            return dict(kind="fastboot", label="Android 已连接 (ADB)")
         return dict(kind="idle", label="未连接")
 
     @staticmethod
@@ -817,27 +920,29 @@ class GuiController:
         return copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
 
     def snapshot(self) -> dict:
+        env = self.environment()
         with self._lock:
             job = self._public(self._job)
-            badge = self._badge(job)
+            badge = self._badge(job, ports=env.get("ports"))
             busy = bool(job and job.get("status") in ("running", "paused"))
-        env = self.environment()
         apple = self.apple_status()
+        candidates = self._boot_image_candidates()
+        pending_boot = next((c for c in candidates if c.get("pending")), None)
         return dict(ok=True, title=TITLE, version=__version__, demo_only=self.demo_only,
                     badge=badge, env=env, busy=busy, job=job, apple=apple, step_titles=STEP_TITLES,
-                    modes=self._mode_meta())
+                    modes=self._mode_meta(), boot_candidates=candidates, pending_boot=pending_boot)
 
     def _mode_meta(self) -> list[dict]:
         return [
-            dict(id="A", name="全新双系统", tagline="保留安卓，新建 macOS",
-                 desc="无损缩小安卓数据空间，保留安卓系统，新建 macOS 空间。适合第一次安装。",
-                 risks=["首次安装推荐", "会调整分区（不改受保护分区）"]),
-            dict(id="B", name="升级 macOS", tagline="只重写 macOS 系统盘与引导",
-                 desc="安卓数据和分区表完全不动，仅重写 macOS 系统盘并更新引导。",
-                 risks=["已有双系统时使用", "安卓数据与分区表完全不动"]),
-            dict(id="C", name="仅更新引导", tagline="几秒完成，最轻量",
-                 desc="不动系统盘与数据，只更新引导和驱动参数。",
-                 risks=["最安全", "不触碰系统盘"]),
+            dict(id="A", name="全新双系统", tagline="从纯安卓分出 macOS",
+                 desc="在平板划出一块 macOS 空间实现双系统（原厂已加密的安卓首次分盘会清空安卓应用与数据，请提前备份）。",
+                 risks=["首次安装选这个", "自动备份原系统引导与分区表"]),
+            dict(id="B", name="升级 macOS", tagline="重写 macOS 系统与最新驱动",
+                 desc="安卓数据与分区表完全不动，只把 macOS 系统盘和引导升级成最新版（预置驱动与软件一起更新）。",
+                 risks=["已有双系统时选这个", "安卓数据与分区表完全不动"]),
+            dict(id="C", name="仅更新引导", tagline="十几秒更新引导，留着以后升级用",
+                 desc="不动系统盘和任何数据，只更新 96 MiB 引导镜像（内核 / kext 驱动 / 启动参数）。",
+                 risks=["十几秒完成", "需要指定 96 MiB .img 引导文件"]),
         ]
 
     # ------------------------------------------------------------------------------ run control
@@ -884,17 +989,24 @@ class GuiController:
     def confirm_write(self, payload) -> dict:
         if not isinstance(payload, dict) or payload.get("ack_write") is not True:
             raise BadRequest("confirm_required", "请先勾选“我已了解”再继续", "这是写入前的二次确认，不能跳过。")
-        unknown = sorted(set(payload) - {"ack_write"})
+        unknown = sorted(set(payload) - {"ack_write", "erase_userdata"})
         if unknown:
             raise BadRequest("bad_field", "确认请求里包含多余字段", "请刷新页面后重试。")
+        erase_override = payload.get("erase_userdata")
+        if erase_override is not None and not isinstance(erase_override, bool):
+            raise BadRequest("bad_option", "erase_userdata 只能是开或关", "请刷新页面后重试。")
         with self._lock:
             job = self._job
             req = copy.deepcopy(self._req) if self._req else None
             if not job or not req or job.get("status") != "paused" or job.get("pending") != "confirm_write":
                 raise BadRequest("no_pending", "现在没有等待确认的体检结果", "请重新点击开始。", 409)
+            if erase_override is not None:
+                if erase_override and req["mode"] != "A":
+                    raise BadRequest("bad_option", "只有模式 A 允许清空 userdata", "请刷新页面后重试。")
+                req["options"]["erase_userdata"] = erase_override
             job.update(status="running", pending=None, error=None, step=2, percent=18,
                        message="你已确认写入，正在开始…", detail="")
-            job["logs"].append("已收到二次确认，开始写入流程")
+            job["logs"].append("已收到二次确认，开始写入流程" + ("（允许清空加密 userdata）" if req["options"].get("erase_userdata") else ""))
             req["options"]["readonly_check"] = False
             self._req = req
             self._stop.clear()
@@ -1005,12 +1117,23 @@ class GuiController:
     def _phase_to_job(self, job: dict, phase: str, fraction: float, detail: str = "") -> None:
         """Progress callback for real runs (no artificial pacing)."""
         step = PHASE_STEP.get(phase, 1)
-        percent = STEP_BASE[step] + min(1.0, max(0.0, fraction)) * STEP_SPAN[step]
+        frac = min(1.0, max(0.0, float(fraction)))
+        if phase in PHASE_RANGE:
+            lo, hi = PHASE_RANGE[phase]
+            percent = lo + frac * (hi - lo)
+        else:
+            percent = STEP_BASE[step] + frac * STEP_SPAN[step]
         msg = PHASE_MESSAGES.get(phase, STEP_TITLES.get(step, "正在处理"))
         with self._lock:
             job.update(step=step, percent=int(min(100, max(job.get("percent", 0), percent))), message=msg)
             if detail:
                 job["detail"] = detail
+            log_text = detail or msg
+            log_key = (phase, log_text)
+            if phase != "transfer" and job.get("_last_log_key") != log_key:
+                job["_last_log_key"] = log_key
+                stamp = time.strftime("%H:%M:%S")
+                job["logs"].append(f"[{stamp}] {log_text}")
 
     # ------------------------------------------------------------------------------ demo workers
     def _worker_demo_dry(self, req: dict) -> None:
@@ -1106,8 +1229,8 @@ class GuiController:
             self._fail(job, exc)
             runtime.close()
 
-    def _result_summary(self, mode: str, result: dict) -> list[str]:
-        lines = summarize_plan(mode, result.get("plan") or {})
+    def _result_summary(self, mode: str, result: dict, *, erase_userdata: bool = False) -> list[str]:
+        lines = summarize_plan(mode, result.get("plan") or {}, erase_userdata=erase_userdata)
         backup = result.get("backup") or {}
         items = backup.get("items") or {}
         if items:
@@ -1159,8 +1282,35 @@ class GuiController:
         problems = preflight_for_port(port)
         if problems:
             raise PermissionError("\n".join(problems))
+        wait_sec = 5.0
+        if not port and not self._ports():
+            installer_img = self._find_installer_img()
+            fb = shutil.which("fastboot")
+            adb = shutil.which("adb")
+            fb_devs = self._fastboot_devices()
+            adb_devs = self._adb_devices()
+            if not fb_devs and adb_devs and adb and fb and installer_img:
+                self._log(job, "检测到安卓设备（ADB），正在重启进 Fastboot 并加载安装器…")
+                self._phase_to_job(job, "inspect", 0.05, "正在从安卓重启进入 Fastboot 模式…")
+                subprocess.run([adb, "-s", adb_devs[0], "reboot", "bootloader"],
+                               capture_output=True, text=True, timeout=15)
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline:
+                    self._fastboot_cache = None
+                    fb_devs = self._fastboot_devices()
+                    if fb_devs:
+                        break
+                    time.sleep(1.0)
+            if fb_devs and fb and installer_img:
+                self._log(job, f"检测到 Fastboot 设备，正在免刷启动 {installer_img.name}…")
+                self._phase_to_job(job, "inspect", 0.12, "正在启动安装器（待平板屏幕出现小企鹅+跑码即连上串口）…")
+                proc = subprocess.run([fb, "-s", fb_devs[0], "boot", str(installer_img)],
+                                      capture_output=True, text=True, timeout=30)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"fastboot boot installer.img 失败: {(proc.stderr or proc.stdout).strip()}")
+                wait_sec = 45.0
         self._log(job, f"正在连接平板串口：{port or '自动检测'}")
-        channel = open_channel(port, timeout=20.0, wait=0.0)
+        channel = open_channel(port, timeout=20.0, wait=wait_sec)
         with self._lock:
             self._serial_active = True
         workdir = self._real_workdir(opts.get("work_dir") or "", work_mode) if work_mode else None
@@ -1262,15 +1412,15 @@ class GuiController:
                     self._pending_boot_path = saved
                     job.update(status="paused", pending="confirm_flash", step=4, percent=76,
                                message="已停在写入引导之前（安全）", detail=detail,
-                               summary=self._result_summary(req["mode"], result))
+                               summary=self._result_summary(req["mode"], result, erase_userdata=bool(opts.get("erase_userdata"))))
                 self._log(job, "已停在写入引导之前：等待用户确认免刷验证")
                 return
             if write:
-                self._finish(job, self._result_summary(req["mode"], result),
+                self._finish(job, self._result_summary(req["mode"], result, erase_userdata=bool(opts.get("erase_userdata"))),
                              ["真实备份已保存到工作目录", "引导写入并回读校验通过"])
             else:
                 plan_obj = result.get("plan") or {}
-                summary = summarize_plan(req["mode"], plan_obj)
+                summary = summarize_plan(req["mode"], plan_obj, erase_userdata=bool(opts.get("erase_userdata")))
                 result_payload = dict(mode=req["mode"], dry_run=True)
                 if plan_obj.get("requires_erase_userdata"):
                     result_payload["requires_erase_userdata"] = True
@@ -1289,6 +1439,36 @@ class GuiController:
             self._fail(job, exc)
         finally:
             self._close_real_channel(channel)
+
+    def reboot_tablet(self, target: str = "normal") -> dict:
+        if target not in ("normal", "bootloader"):
+            raise BadRequest("bad_request", "不支持的重启目标", "")
+        if self.demo_only:
+            return dict(rebooting=True, target=target, method="demo")
+        ports = self._ports()
+        if ports:
+            from .session import HostSession
+            from .transport import open_channel
+            ch = open_channel(ports[0], timeout=10.0, wait=0.0)
+            try:
+                res = HostSession(ch).reboot(target)
+                return dict(rebooting=True, target=target, method="serial", result=res)
+            finally:
+                ch.close()
+        fb_devs = self._fastboot_devices()
+        fb = shutil.which("fastboot")
+        if fb_devs and fb:
+            args = [fb, "-s", fb_devs[0], "reboot"] + (["bootloader"] if target == "bootloader" else [])
+            subprocess.run(args, capture_output=True, text=True, timeout=10, check=True)
+            return dict(rebooting=True, target=target, method="fastboot")
+        adb_devs = self._adb_devices()
+        adb = shutil.which("adb")
+        if adb_devs and adb:
+            args = [adb, "-s", adb_devs[0], "reboot"] + (["bootloader"] if target == "bootloader" else [])
+            subprocess.run(args, capture_output=True, text=True, timeout=10, check=True)
+            return dict(rebooting=True, target=target, method="adb")
+        raise BadRequest("no_device", "没有检测到在线的平板",
+                         "请用长按「电源键 + 音量减」约 8 秒关机，再长按电源键开机（见黄字短按电源键、音量键选系统）。")
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -1447,6 +1627,9 @@ class GuiHandler(BaseHTTPRequestHandler):
             elif path == "/api/apple/cancel":
                 apple = self.gui.cancel_apple_download()
                 self._json(200, dict(ok=True, apple=apple))
+            elif path == "/api/device/reboot":
+                res = self.gui.reboot_tablet(str(data.get("target") or "normal").strip().lower())
+                self._json(200, dict(ok=True, **res))
             else:
                 self._error(404, "not_found", "接口不存在", "", "")
         except BadRequest as exc:

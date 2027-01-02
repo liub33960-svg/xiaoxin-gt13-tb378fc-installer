@@ -37,10 +37,18 @@
       <ul class="env-list" id="env-list"></ul>
     </section>
 
+    <section class="card pending-banner" id="pending-banner" hidden>
+      <div>
+        <strong>检测到上次已装好 macOS 系统盘，但引导尚未固化</strong>
+        <p class="subtle" id="pending-banner-text">你上次点过“稍后再固化”，系统盘完整保留。重进安装器（小企鹅+跑码）后可直接一键固化。</p>
+      </div>
+      <button class="btn primary small" id="resume-pending-btn" type="button">一键继续固化上次引导</button>
+    </section>
+
     <section class="section">
       <div class="section-head">
         <h2>选择安装方式</h2>
-        <p>不确定选哪个？第一次安装，选「全新双系统」就对了。</p>
+        <p>不确定选哪个？第一次安装选「全新双系统」；以后想更新系统或驱动选「升级 macOS」。</p>
       </div>
       <div class="modes" id="modes" role="radiogroup" aria-label="安装方式">
         <button class="mode-card selected" type="button" data-mode="A" role="radio" aria-checked="true">
@@ -53,11 +61,11 @@
           <div class="mode-body">
             <span class="mode-kicker">模式 A</span>
             <h3>全新双系统</h3>
-            <p class="mode-tagline">保留安卓，新建 macOS</p>
-            <p class="mode-desc">无损缩小安卓数据空间，保留安卓系统，新建 macOS 空间。推荐给首次安装。</p>
+            <p class="mode-tagline">从纯安卓划出 macOS 双系统</p>
+            <p class="mode-desc">在平板上新建 macOS 分区并安装最新全套驱动；原厂已加密安卓首次分盘会清空安卓应用与数据，请提前备份。</p>
             <div class="mode-tags">
-              <span class="tag good">首次安装推荐</span>
-              <span class="tag neutral">会调整分区</span>
+              <span class="tag good">首次安装选这个</span>
+              <span class="tag neutral">会自动备份原引导</span>
             </div>
           </div>
         </button>
@@ -72,8 +80,8 @@
           <div class="mode-body">
             <span class="mode-kicker">模式 B</span>
             <h3>升级 macOS</h3>
-            <p class="mode-tagline">只重写 macOS 系统盘与引导</p>
-            <p class="mode-desc">安卓数据和分区表完全不动，仅重写 macOS 系统盘并更新引导。</p>
+            <p class="mode-tagline">重写 macOS 系统与最新驱动</p>
+            <p class="mode-desc">安卓数据和分区表完全不动，仅重写 macOS 系统盘并更新引导（预置最新全套驱动与软件一起升级）。</p>
             <div class="mode-tags">
               <span class="tag neutral">已有双系统时使用</span>
               <span class="tag good">安卓数据与分区表完全不动</span>
@@ -91,11 +99,11 @@
           <div class="mode-body">
             <span class="mode-kicker">模式 C</span>
             <h3>仅更新引导</h3>
-            <p class="mode-tagline">几秒完成，最轻量</p>
-            <p class="mode-desc">不动系统盘与数据，只更新引导和驱动参数。</p>
+            <p class="mode-tagline">十几秒完成，留作后续更新</p>
+            <p class="mode-desc">不动系统盘与任何数据，只更新 96 MiB 引导镜像（内核 / 驱动）。需要指定现成的 .img 文件。</p>
             <div class="mode-tags">
-              <span class="tag good">最安全</span>
-              <span class="tag neutral">不触碰系统盘</span>
+              <span class="tag good">十几秒完成</span>
+              <span class="tag neutral">需选择 .img 引导文件</span>
             </div>
           </div>
         </button>
@@ -126,14 +134,34 @@
       <div class="size-estimate" id="gib-estimate" aria-live="polite">macOS 分得 128 GiB / 安卓剩余约 -- GiB</div>
       <p class="size-capacity" id="gib-capacity">完成连接体检后，会按这台平板 userdata 的实际容量和已用空间，实时显示安卓剩余空间与 macOS 的安全上限。</p>
       <p class="gib-warning" id="gib-warning" hidden></p>
-      <div class="switch-row" id="erase-userdata-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
+      <div class="switch-row" id="erase-userdata-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line-strong);">
         <div class="switch-text">
-          <strong>允许清空已加密的 Android userdata（仅首次格盘模式 A）</strong>
-          <span>若原厂安卓开启了全盘加密导致无法读取已用空间，必须勾选此项重建 userdata 后才能划出 macOS 分区（不会碰任何固件和基带分区）。</span>
+          <strong>允许清空已加密的 Android userdata（仅首次分盘模式 A）</strong>
+          <span>原厂安卓默认开启全盘加密，无法从外部无损缩小空间；勾选后将清空安卓数据区（开机后安卓会自动重建），也可在体检弹窗中一键勾选。</span>
         </div>
         <label class="switch">
           <input type="checkbox" id="opt-erase-userdata">
           <span class="track"><span class="knob"></span></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card size-card" id="mode-c-boot" hidden aria-labelledby="boot-card-title">
+      <div class="size-head">
+        <div>
+          <h3 id="boot-card-title">选择要写入的引导镜像（模式 C）</h3>
+          <p class="subtle">可从下方自动扫描到的 96 MiB 引导镜像中直接选用，或手动粘贴 .img 文件路径。</p>
+        </div>
+        <span class="tag neutral">仅模式 C</span>
+      </div>
+      <div class="adv-grid" style="margin-top: 8px;">
+        <label class="field">
+          <span>已发现的本地引导镜像</span>
+          <select id="boot-candidate-select"><option value="">请先扫描或手动填入下方路径</option></select>
+        </label>
+        <label class="field">
+          <span>引导镜像路径（96 MiB `.img`）</span>
+          <input type="text" id="mode-c-boot-input" placeholder="粘贴 96 MiB boot_a 镜像完整路径" autocomplete="off" spellcheck="false">
         </label>
       </div>
     </section>
@@ -165,8 +193,8 @@
       </div>
       <div class="switch-row">
         <div class="switch-text">
-          <strong>先做只读体检（不写入任何数据）</strong>
-          <span>先读取分区表和设备信息，给你看方案，确认后才开始写入。</span>
+          <strong>正式写入前先做只读体检，确认后再写（推荐开启）</strong>
+          <span>先只读检测你的平板状态、备份情况和分区方案，给你看过之后确认了才真正开始写入。</span>
         </div>
         <label class="switch">
           <input type="checkbox" id="opt-readonly" checked>
@@ -175,8 +203,8 @@
       </div>
       <div class="switch-row">
         <div class="switch-text">
-          <strong>先免刷验证，确认能进系统后再固化引导</strong>
-          <span>先把引导写到安全位置并测试，确认平板能进入系统后，才真正写入引导。</span>
+          <strong>先免刷验证试启动，确认能进系统再固化引导（最稳防变砖）</strong>
+          <span>先把新引导存成待测文件并跳过写入；确认能顺利亮机进系统后，再把引导正式写入平板（熟手可关闭直写）。</span>
         </div>
         <label class="switch">
           <input type="checkbox" id="opt-verify" checked>
@@ -251,9 +279,18 @@
         <div class="result-badge" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none"><path d="M5 12.5l4.5 4.5L19 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
-        <div>
+        <div class="result-body">
           <strong id="result-title">全部完成</strong>
           <ul id="result-list"></ul>
+          <div class="creds-box" id="result-creds">
+            <div><strong>macOS 默认账号与开机说明：</strong></div>
+            <div>· 默认用户名：<code>zhiyu</code>　/　默认密码：<code>zhiyu</code>（进桌面后可在系统设置修改）</div>
+            <div>· 重启操作：点下方按钮可直接重启平板；若手动退出安装器，需<strong>同时长按「电源键 + 音量减」约 8 秒关机 → 再长按电源键开机 → 见黄色英文界面短按电源键 → 音量键选择系统</strong>（默认 macOS；首次进清空后的安卓请多等 1~2 分钟）。</div>
+          </div>
+          <div class="result-actions">
+            <button class="btn primary small" id="reboot-tablet-btn" type="button">一键重启平板（进入双系统选单）</button>
+            <span class="subtle" id="reboot-status-text"></span>
+          </div>
         </div>
       </div>
       <div class="error-box" id="error-box" hidden role="alert">
@@ -264,6 +301,13 @@
           <strong id="error-title">出了点问题</strong>
           <p id="error-message"></p>
           <p class="error-hint" id="error-hint"></p>
+          <div class="result-actions">
+            <button class="btn primary small" id="retry-erase-btn" type="button" hidden>勾选允许清空安卓数据并重试</button>
+          </div>
+          <details class="tech-detail" id="error-tech-wrap" hidden>
+            <summary>查看技术详情（排错用）</summary>
+            <pre id="error-tech"></pre>
+          </details>
         </div>
       </div>
       <details class="logs" id="logs">
@@ -284,6 +328,10 @@
       <h3 id="modal-title">确认</h3>
       <p id="modal-body"></p>
       <ul class="modal-list" id="modal-list" hidden></ul>
+      <label class="ack-row ack-danger" id="modal-erase-row" hidden>
+        <input type="checkbox" id="modal-erase-ack">
+        <span><strong>检测到平板安卓数据已加密</strong>：我已备份好原安卓的重要数据，确认允许清空并重建 Android userdata 分区后继续安装双系统。</span>
+      </label>
       <label class="ack-row" id="modal-ack-row" hidden>
         <input type="checkbox" id="modal-ack">
         <span>我已了解：写入会改动平板的分区或引导，过程中请保持数据线和电源连接。</span>

@@ -1051,6 +1051,61 @@ class ScratchAndFirmwareRpcTests(unittest.TestCase):
             finally:
                 rig.close()
 
+    def test_agent_op_reboot_and_misc_vab_guard(self):
+        import struct
+        from foxshuo import device_check
+        from foxshuo.agent import TabletAgent
+        from foxshuo.disk import FileDisk
+
+        buf = bytearray(4096)
+        struct.pack_into("<III", buf, device_check.MISC_VAB_OFFSET, device_check.MISC_VAB_MAGIC, 1, 3)
+        msg = device_check.check_misc_snapshot(bytes(buf))
+        self.assertIsNotNone(msg)
+        self.assertIn("Virtual A/B", msg)
+        struct.pack_into("<III", buf, device_check.MISC_VAB_OFFSET, device_check.MISC_VAB_MAGIC, 1, 0)
+        self.assertIsNone(device_check.check_misc_snapshot(bytes(buf)))
+
+        called = []
+        done = threading.Event()
+        with tempfile.TemporaryDirectory(prefix="foxshuo_reboot_") as td:
+            root = Path(td)
+            disk_path = root / "stock.img"
+            disk_fixture.make_disk(disk_path, BOARD)
+            disk = FileDisk(disk_path, writable=True)
+            try:
+                agent = TabletAgent(disk, BOARD, boot_a=MemDisk(BOOT_BYTES),
+                                    rebooter=lambda tgt: (called.append(tgt), done.set()))
+                res = agent.op_reboot({"target": "bootloader"}, b"")
+                self.assertTrue(res["rebooting"])
+                self.assertEqual(res["target"], "bootloader")
+                self.assertTrue(done.wait(timeout=3.0))
+                self.assertEqual(called, ["bootloader"])
+            finally:
+                disk.close()
+
+    def test_backup_retries_once_on_serial_timeout(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_bk_retry_") as td:
+            root = Path(td)
+            disk_path = root / "stock.img"
+            disk_fixture.make_disk(disk_path, BOARD)
+            rig = Rig(disk_path, boot_a=MemDisk(BOOT_BYTES), workdir=root / "work")
+            try:
+                orig_call = rig.session.call
+                tripped = [False]
+
+                def flaky_call(op, params=None, *, blob=b"", on_progress=None):
+                    if op == "backup_read" and not tripped[0]:
+                        tripped[0] = True
+                        raise wire.WireError("simulated transient read timeout")
+                    return orig_call(op, params, blob=blob, on_progress=on_progress)
+
+                rig.session.call = flaky_call
+                manifest = rig.session.backup()
+                self.assertTrue(tripped[0])
+                self.assertIn("boot_a", manifest["items"])
+            finally:
+                rig.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -530,6 +530,37 @@ class CliTests(TempDirCase):
         rc = cli.main(["inspect", "--disk", str(bad)])
         self.assertEqual(rc, 1)
 
+    def test_wire_streaming_progress_frames(self):
+        import socket, threading
+        from foxshuo.wire import Channel
+        sa, sb = socket.socketpair()
+        sa_r, sa_w = sa.makefile("rb", buffering=0), sa.makefile("wb", buffering=0)
+        sb_r, sb_w = sb.makefile("rb", buffering=0), sb.makefile("wb", buffering=0)
+        client = Channel(sa_r, sa_w, name="c")
+        server = Channel(sb_r, sb_w, name="s")
+
+        def handler(op, params, blob):
+            server.send_progress("system_disk", 0.1, "writing APFS")
+            server.send_progress("seal", 1.0, "done")
+            return {"ok": True}
+
+        t = threading.Thread(target=lambda: server.serve(handler, max_requests=1))
+        t.start()
+        events = []
+        try:
+            res = client.call("assemble_install", {}, on_progress=lambda p, f, d: events.append((p, f, d)))
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(events, [("system_disk", 0.1, "writing APFS"), ("seal", 1.0, "done")])
+        finally:
+            client.close()
+            server.close()
+            for s in (sa, sb):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            t.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

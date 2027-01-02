@@ -26,8 +26,8 @@ HEADER = struct.Struct(">4sBII")
 HEADER_BYTES = HEADER.size  # 13
 CRC = struct.Struct(">I")
 
-REQ, RESP, BLOB, ERR = 1, 2, 3, 4
-KIND_NAMES = {REQ: "REQ", RESP: "RESP", BLOB: "BLOB", ERR: "ERR"}
+REQ, RESP, BLOB, ERR, PROG = 1, 2, 3, 4, 5
+KIND_NAMES = {REQ: "REQ", RESP: "RESP", BLOB: "BLOB", ERR: "ERR", PROG: "PROG"}
 
 MAX_PAYLOAD = 20 * 1024 * 1024  # hard ceiling on one frame payload
 CHUNK = 1 * 1024 * 1024         # default binary chunk size for transfers
@@ -168,6 +168,7 @@ class Channel:
         self.max_payload = max_payload
         self.name = name
         self._next_id = 0
+        self._active_rpc_id: int | None = None
 
     def send_frame(self, kind: int, rpc_id: int, payload: bytes = b"") -> None:
         frame = encode_frame(kind, rpc_id, payload, max_payload=self.max_payload)
@@ -186,18 +187,32 @@ class Channel:
         except OSError as exc:
             raise ConnectionClosed(f"{self.name}: write failed: {exc}")
 
+    def send_progress(self, phase: str, fraction: float = 0.0, detail: str = "") -> None:
+        """Emit an asynchronous PROG notification for the currently executing RPC."""
+        rpc_id = self._active_rpc_id
+        if rpc_id is None:
+            return
+        payload = json.dumps(
+            {"phase": str(phase), "fraction": float(fraction), "detail": str(detail or "")},
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            self.send_frame(PROG, rpc_id, payload)
+        except Exception:
+            pass
+
     def recv_frame(self) -> tuple[int, int, bytes]:
         return self.reader.read_frame()
 
     # -- client side -----------------------------------------------------------------------
-    def call(self, op: str, params: dict | None = None, *, blob: bytes = b""):
+    def call(self, op: str, params: dict | None = None, *, blob: bytes = b"", on_progress=None):
         """Send one request and return the reply: a dict for RESP, bytes for BLOB. Raises RemoteError."""
         self._next_id = (self._next_id % 0xFFFFFFFF) + 1
         rpc_id = self._next_id
         self.send_frame(REQ, rpc_id, encode_request_body(op, params, blob))
-        return self._await(rpc_id)
+        return self._await(rpc_id, on_progress=on_progress)
 
-    def _await(self, rpc_id: int):
+    def _await(self, rpc_id: int, *, on_progress=None):
         while True:
             try:
                 kind, rid, payload = self.recv_frame()
@@ -205,6 +220,16 @@ class Channel:
                 raise ConnectionClosed(f"{self.name}: peer closed before replying to rpc {rpc_id}")
             if rid != rpc_id:
                 raise ProtocolError(f"reply rpc_id {rid} does not match request {rpc_id}")
+            if kind == PROG:
+                if on_progress is not None:
+                    try:
+                        info = json.loads(payload.decode("utf-8"))
+                        on_progress(str(info.get("phase") or ""),
+                                    float(info.get("fraction") or 0.0),
+                                    str(info.get("detail") or ""))
+                    except Exception:
+                        pass
+                continue
             if kind == RESP:
                 try:
                     return json.loads(payload.decode("utf-8"))
@@ -234,6 +259,7 @@ class Channel:
         except WireError as exc:
             self.send_error(rpc_id, "bad_request", str(exc))
             return True
+        self._active_rpc_id = rpc_id
         try:
             result = handler(op, params, blob)
         except Exception as exc:  # noqa: BLE001 — every handler failure must reach the host as an ERR frame
@@ -241,6 +267,8 @@ class Channel:
             message = str(getattr(exc, "message", "") or exc)
             self.send_error(rpc_id, code, message)
             return True
+        finally:
+            self._active_rpc_id = None
         try:
             if isinstance(result, (bytes, bytearray, memoryview)):
                 self.send_frame(BLOB, rpc_id, bytes(result))
