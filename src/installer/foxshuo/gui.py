@@ -1149,7 +1149,6 @@ class GuiController:
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
             mirror_opt = (opts.get("apple_mirror") or "").strip()
             chosen_apple_dir = Path(mirror_opt).expanduser() if mirror_opt else self._current_apple_dir()
-            self._write_prefs({"apple_dir": str(chosen_apple_dir)})
             kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress,
                           macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
                           apple_dir=chosen_apple_dir,
@@ -1387,8 +1386,8 @@ class GuiServer(ThreadingHTTPServer):
 
 
 def make_server(*, demo_only: bool = False, port: int = 0, demo_pace: float = 0.2,
-                static_dir: Path | None = None) -> GuiServer:
-    gui = GuiController(demo_only=demo_only, demo_pace=demo_pace, static_dir=static_dir)
+                static_dir: Path | None = None, prefs_path: Path | None = None) -> GuiServer:
+    gui = GuiController(demo_only=demo_only, demo_pace=demo_pace, static_dir=static_dir, prefs_path=prefs_path)
     server = GuiServer(gui, (HOST, int(port)))
     return server
 

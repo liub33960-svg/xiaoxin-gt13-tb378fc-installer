@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import io
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,7 +35,14 @@ class GuiServerBase(unittest.TestCase):
     demo_pace = 0.0
 
     def setUp(self):
-        self.server = gui.make_server(demo_only=self.demo_only, port=0, demo_pace=self.demo_pace)
+        self._prefs_tmp = tempfile.TemporaryDirectory(prefix="foxshuo_gui_prefs_")
+        self.addCleanup(shutil.rmtree, self._prefs_tmp.name, True)
+        self.server = gui.make_server(
+            demo_only=self.demo_only,
+            port=0,
+            demo_pace=self.demo_pace,
+            prefs_path=Path(self._prefs_tmp.name) / "gui-prefs.json",
+        )
         self.port = self.server.server_address[1]
         self.token = self.server.gui.token
         self.thread = threading.Thread(
