@@ -335,6 +335,22 @@ body {
 .field select { margin-bottom: 2px; }
 .adv-note { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
 
+/* ------------------------------------------------------------------ apple package card */
+.apple-card { margin-top: 18px; padding: 18px 22px; }
+.apple-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
+.apple-head h3 { margin: 0; font-size: 16px; }
+.apple-head .subtle { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+.apple-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: center; }
+.apple-row input[type="text"] {
+  flex: 1 1 260px; min-width: 200px;
+  padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line-strong);
+  background: var(--card-solid); color: var(--text); font-size: 13px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+.apple-row input[type="text"]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.apple-bar { margin-top: 10px; height: 8px; }
+.apple-status { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); }
+
 /* ------------------------------------------------------------------ run card */
 .run { margin-top: 26px; padding: 22px 24px 20px; }
 .run-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 18px; }

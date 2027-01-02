@@ -34,6 +34,8 @@ from .boot_parts import verify_boot_a
 from .store import PAGE
 from .wire import CHUNK, MAX_PAYLOAD
 
+DEFAULT_APPLE_CACHE = Path.home() / ".cache" / "foxshuo" / "apple"
+
 
 class SessionError(Exception):
     pass
@@ -403,10 +405,13 @@ class HostSession:
             pdir = self._resolve_prebuilt_dir(prebuilt_dir)
             emit("prebuilt", 0.0, "正在校验本地预编译包")
             prebuilt_files = self._collect_prebuilt_files(pdir)
-            cache_dir = Path(apple_dir) if apple_dir is not None else (
-                (self.workdir / "apple-cache") if self.workdir is not None else Path.home() / ".cache/foxshuo/apple"
-            )
-            mirror_path = Path(apple_mirror) if apple_mirror else None
+            mirror_path = Path(apple_mirror).expanduser() if apple_mirror else None
+            if apple_dir is not None:
+                cache_dir = Path(apple_dir).expanduser()
+            elif mirror_path is not None and apple_fetch.inspect_apple_dir(mirror_path)["ready"]:
+                cache_dir = mirror_path
+            else:
+                cache_dir = DEFAULT_APPLE_CACHE
             emit("apple_download", 0.0, "正在准备 Apple macOS 镜像输入")
             apple_files = apple_fetch.fetch_apple_inputs(cache_dir, mirror=mirror_path, progress=progress)
             staged_uploads = {**apple_files, **prebuilt_files}

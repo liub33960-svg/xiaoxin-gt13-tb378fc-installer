@@ -128,6 +128,26 @@
       <p class="gib-warning" id="gib-warning" hidden></p>
     </section>
 
+    <section class="card apple-card" id="apple-panel" aria-labelledby="apple-title">
+      <div class="apple-head">
+        <div>
+          <h3 id="apple-title">macOS 26C91 系统包（独立下载 / 本地选用）</h3>
+          <p class="subtle">可提前单独下载保存到任意文件夹；安装时直接选用，不用和刷机过程绑在一起，也不会重复下载。</p>
+        </div>
+        <span class="badge" id="apple-badge"><i></i><span id="apple-badge-text">检查中…</span></span>
+      </div>
+      <div class="apple-row">
+        <input type="text" id="opt-apple-dir" placeholder="选择或输入存放 macOS 26C91 的本地目录（默认 ~/.cache/foxshuo/apple）" autocomplete="off" spellcheck="false">
+        <button class="btn ghost small" id="apple-pick-btn" type="button">选择目录…</button>
+        <button class="btn soft small" id="apple-dl-btn" type="button">下载 / 校验 macOS 26C91</button>
+        <button class="btn danger-ghost small" id="apple-cancel-btn" type="button" hidden>停止下载</button>
+      </div>
+      <div class="progressbar apple-bar" id="apple-progress" hidden>
+        <div class="progress-fill active" id="apple-progress-fill"></div>
+      </div>
+      <p class="apple-status" id="apple-status-text">正在检查保存目录…</p>
+    </section>
+
     <section class="card safety">
       <div class="card-head">
         <h2>安全设置</h2>

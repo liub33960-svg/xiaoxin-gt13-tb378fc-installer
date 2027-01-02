@@ -9,6 +9,7 @@ import json
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -138,6 +139,22 @@ class StaticAndAuthTests(GuiServerBase):
             status, data, _ = self.json_call("POST", path, body, token=False)
             self.assertEqual(status, 401, path)
             self.assertEqual(data["error"]["code"], "unauthorized")
+
+    def test_apple_endpoints_require_auth_and_save_dir(self):
+        for method, path, body in (("GET", "/api/apple/status", None),
+                                   ("POST", "/api/pick-dir", {}),
+                                   ("POST", "/api/apple/select", {"dir": "/tmp"}),
+                                   ("POST", "/api/apple/download", {"dir": "/tmp"})):
+            status, _data, _hdr = self.json_call(method, path, body, token=False)
+            self.assertEqual(status, 401)
+        with tempfile.TemporaryDirectory() as td:
+            self.server.gui.prefs_path = Path(td) / "prefs.json"
+            chosen = str(Path(td) / "my-macos")
+            status, data, _hdr = self.json_call("POST", "/api/apple/select", {"dir": chosen})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(data["apple"]["dir"], chosen)
+            self.assertFalse(data["apple"]["status"]["ready"])
+            self.assertEqual(json.loads(self.server.gui.prefs_path.read_text())["apple_dir"], chosen)
 
     def test_cross_origin_post_is_rejected_even_with_token(self):
         status, data, _ = self.json_call("POST", "/api/env/refresh", {},
@@ -671,6 +688,17 @@ class SafetyRedLineTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--demo", proc.stdout)
         self.assertIn("--port", proc.stdout)
+
+    def test_apple_package_card_frontend_present(self):
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        css = (STATIC / "app.css").read_text(encoding="utf-8")
+        for needle in ('id="apple-panel"', 'id="opt-apple-dir"', 'id="apple-pick-btn"',
+                       'id="apple-dl-btn"', 'id="apple-cancel-btn"'):
+            self.assertIn(needle, html, needle)
+        for needle in ('/api/pick-dir', '/api/apple/select', '/api/apple/download', '/api/apple/cancel'):
+            self.assertIn(needle, js, needle)
+        self.assertIn(".apple-card", css)
 
 
 if __name__ == "__main__":

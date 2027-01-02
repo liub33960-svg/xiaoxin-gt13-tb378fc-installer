@@ -214,6 +214,34 @@ class AppleFetchTests(unittest.TestCase):
             self.assertFalse(state.exists())
             self.assertFalse(final.exists())
 
+    def test_inspect_apple_dir_and_decrypt_file_wrapper(self):
+        entries = [(comp, f"check-{comp}".encode() * 8, 0) for comp in apple_fetch.COMPONENTS]
+        blob, members = _make_fake_zip(entries)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_path = root / "apple.lock.toml"
+            _write_lock(lock_path, blob, members, "https://updates.cdn-apple.com/test/package.bin")
+            empty_info = apple_fetch.inspect_apple_dir(root / "cache", lock_path=lock_path)
+            self.assertFalse(empty_info["ready"])
+            self.assertEqual(empty_info["present_count"], 0)
+            target = root / "cache" / "26C91"
+            target.mkdir(parents=True)
+            for m, (_, plain, _) in zip(members, entries):
+                (target / m["file"]).write_bytes(plain)
+            ready_info = apple_fetch.inspect_apple_dir(root / "cache", lock_path=lock_path)
+            self.assertTrue(ready_info["ready"])
+            self.assertEqual(ready_info["present_count"], len(members))
+
+            pem_path = root / "test.fcs.pem"
+            pem_path.write_bytes(b"-----BEGIN EC PRIVATE KEY-----\nDUMMY\n-----END EC PRIVATE KEY-----\n")
+            with mock.patch.object(apple_aea, "metadata", return_value=(1, b"", {})), \
+                 mock.patch.object(apple_aea, "archive_key", return_value=b"K" * 32) as unwrap_mock, \
+                 mock.patch.object(apple_aea, "decrypt", return_value=(123, "abc")) as dec_mock:
+                res = apple_aea.decrypt_file(root / "src.aea", root / "out.dmg", key=pem_path)
+            self.assertEqual(res, (123, "abc"))
+            unwrap_mock.assert_called_once()
+            dec_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

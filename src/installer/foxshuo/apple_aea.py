@@ -326,6 +326,21 @@ def decrypt(source, target, key: bytes, offset: int = 0, progress=None, workers:
     return size, digest.hexdigest()
 
 
+def decrypt_file(source, target, *, key, progress=None, workers: int | None = None) -> tuple[int, str]:
+    """High-level AEA decrypt helper accepting either a raw AES key or an `.fcs.pem` key file."""
+    if isinstance(key, (str, os.PathLike)):
+        with open(key, "rb") as fh:
+            key_blob = fh.read()
+    else:
+        key_blob = bytes(key)
+    if b"BEGIN " in key_blob:
+        _profile, _auth, values = metadata(source)
+        raw_key = archive_key(values, key_blob)
+    else:
+        raw_key = key_blob
+    return decrypt(source, target, raw_key, offset=0, progress=progress, workers=workers)
+
+
 def _drain(jobs, out, offset, done, digest):
     for future, plain_size in jobs:
         plain = future.result()

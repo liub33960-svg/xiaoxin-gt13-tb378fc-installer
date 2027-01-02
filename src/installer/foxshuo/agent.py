@@ -261,10 +261,23 @@ class TabletAgent:
         for tool in ("mkapfs", "apfsck", "macho-inventory", "debugfs", "losetup",
                      "dump.f2fs", "resize.f2fs", "e2fsck", "resize2fs", "mount", "umount", "unshare", "lz4"):
             tools[tool] = bool(shutil.which(tool, path=path_with_opt))
+        aea_crypto, aea_lzfse, aea_err = False, False, None
+        from . import apple_aea
+        try:
+            apple_aea._require_cryptography()
+            aea_crypto = True
+            apple_aea._Lzfse()
+            aea_lzfse = True
+        except Exception as exc:
+            aea_err = f"{type(exc).__name__}: {exc}"
+        aea_ready = dict(ok=(aea_crypto and aea_lzfse and hasattr(apple_aea, "decrypt_file")),
+                         cryptography=aea_crypto, lzfse=aea_lzfse,
+                         decrypt_file=hasattr(apple_aea, "decrypt_file"), error=aea_err)
         return dict(
             apfs_ko=Path("/lib/modules/apfs.ko").is_file(),
             apfs_loaded=apfs_loaded,
             loop_control=Path("/dev/loop-control").exists(),
+            aea_ready=aea_ready,
             modem_image=self.modem_image,
             vendor_image=self.vendor_image,
             super_node=self.super_node,

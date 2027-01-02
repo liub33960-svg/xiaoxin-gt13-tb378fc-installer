@@ -36,6 +36,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 
@@ -50,7 +51,14 @@ MAX_BODY = 64 * 1024
 MAX_GIB = 1024
 MIN_GIB = 64
 STEP_TITLES = {1: "连接检测", 2: "完整备份", 3: "分区 / 系统准备", 4: "写入与校验", 5: "完成"}
-PHASE_STEP = {"inspect": 1, "backup": 2, "gpt": 3, "store": 3, "pending": 4, "boot": 4, "finalize": 5}
+PHASE_STEP = {
+    "inspect": 1, "prebuilt": 1, "apple_download": 1,
+    "backup": 2,
+    "gpt": 3, "transfer": 3, "store": 3, "assemble": 3, "decrypt": 3, "prepare": 3,
+    "system_disk": 3, "project": 3,
+    "kc_adt": 4, "seal": 4, "boot_pull": 4, "pending": 4, "boot": 4,
+    "finalize": 5,
+}
 STEP_BASE = {1: 0, 2: 18, 3: 41, 4: 64, 5: 87}
 STEP_SPAN = {1: 18, 2: 23, 3: 23, 4: 23, 5: 13}
 
@@ -476,20 +484,205 @@ class _DemoRuntime:
 # ---------------------------------------------------------------------------------------------
 
 class GuiController:
-    def __init__(self, *, demo_only: bool = False, demo_pace: float = 0.2, static_dir: Path | None = None):
+    def __init__(self, *, demo_only: bool = False, demo_pace: float = 0.2, static_dir: Path | None = None,
+                 prefs_path: Path | None = None):
         self.demo_only = bool(demo_only)
         self.demo_pace = float(demo_pace)
         self.static_dir = Path(static_dir) if static_dir else STATIC_DIR
+        self.prefs_path = Path(prefs_path) if prefs_path else (Path.home() / ".cache" / "foxshuo" / "gui-prefs.json")
         self.token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
         self._job: dict | None = None
         self._req: dict | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._apple_job: dict | None = None
+        self._apple_thread: threading.Thread | None = None
+        self._apple_stop = threading.Event()
+        self._apple_status_cache: tuple[float, str, dict] | None = None
         self._pending_demo: _DemoRuntime | None = None
         self._serial_active = False
         self._env_cache: tuple[float, dict] | None = None
         self._fastboot_cache: tuple[float, list[str]] | None = None
+
+    # ------------------------------------------------------------------------------ preferences & Apple cache
+    def _default_apple_dir(self) -> Path:
+        return Path.home() / ".cache" / "foxshuo" / "apple"
+
+    def _read_prefs(self) -> dict:
+        try:
+            if self.prefs_path.is_file():
+                data = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _write_prefs(self, updates: dict) -> dict:
+        cur = self._read_prefs()
+        cur.update(updates)
+        try:
+            self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            self.prefs_path.write_text(json.dumps(cur, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        return cur
+
+    def _current_apple_dir(self) -> Path:
+        saved = str(self._read_prefs().get("apple_dir") or "").strip()
+        return Path(saved).expanduser() if saved else self._default_apple_dir()
+
+    def apple_status(self, directory: str | None = None, *, refresh: bool = False) -> dict:
+        from . import apple_fetch
+        target = Path(directory).expanduser() if (directory and str(directory).strip()) else self._current_apple_dir()
+        key = str(target)
+        now = time.monotonic()
+        with self._lock:
+            ajob = copy.deepcopy(self._apple_job)
+            cached = self._apple_status_cache
+        if not refresh and cached and cached[1] == key and now - cached[0] < 2.0:
+            info = copy.deepcopy(cached[2])
+        else:
+            info = apple_fetch.inspect_apple_dir(target)
+            with self._lock:
+                self._apple_status_cache = (now, key, copy.deepcopy(info))
+        return dict(dir=key, status=info, job=ajob)
+
+    def select_apple_dir(self, directory: str) -> dict:
+        raw = str(directory or "").strip()
+        if not raw:
+            target = self._default_apple_dir()
+        else:
+            target = Path(raw).expanduser()
+        self._write_prefs({"apple_dir": str(target)})
+        with self._lock:
+            self._apple_status_cache = None
+        return self.apple_status(str(target), refresh=True)
+
+    def pick_directory(self, initial: str = "") -> dict:
+        start = Path(initial).expanduser() if initial else self._current_apple_dir()
+        while not start.exists() and start != start.parent:
+            start = start.parent
+        sysname = platform.system()
+        if sysname == "Darwin":
+            escaped = str(start).replace("\\", "\\\\").replace('"', '\\"')
+            script = (
+                f'try\n'
+                f'  POSIX path of (choose folder with prompt "选择 macOS 26C91 安装包的保存或所在目录" '
+                f'default location (POSIX file "{escaped}"))\n'
+                f'on error number -128\n'
+                f'  return "__CANCELLED__"\n'
+                f'end try'
+            )
+            proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0:
+                raise BadRequest("picker_failed", "未能打开目录选择窗口", (proc.stderr or "").strip())
+            out = (proc.stdout or "").strip()
+            if not out or out == "__CANCELLED__":
+                return dict(ok=True, cancelled=True, path="")
+            return dict(ok=True, cancelled=False, path=out.rstrip("/") or "/")
+        if sysname == "Windows":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$d.Description = '选择 macOS 26C91 安装包目录';"
+                f"$d.SelectedPath = {json.dumps(str(start))};"
+                "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+            )
+            proc = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                                  capture_output=True, text=True, timeout=120)
+            out = (proc.stdout or "").strip()
+            if not out:
+                return dict(ok=True, cancelled=True, path="")
+            return dict(ok=True, cancelled=False, path=out)
+        for cmd in (["zenity", "--file-selection", "--directory", f"--filename={start}/"],
+                    ["kdialog", "--getexistingdirectory", str(start)]):
+            if shutil.which(cmd[0]):
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if proc.returncode == 0 and (proc.stdout or "").strip():
+                    return dict(ok=True, cancelled=False, path=proc.stdout.strip())
+                return dict(ok=True, cancelled=True, path="")
+        raise BadRequest("picker_unavailable", "当前系统缺少图形目录选择器", "请直接把文件夹路径粘贴到输入框中。")
+
+    def start_apple_download(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise BadRequest("bad_json", "请求格式不正确", "")
+        raw_dir = str(payload.get("dir") or "").strip()
+        target = Path(raw_dir).expanduser() if raw_dir else self._current_apple_dir()
+        with self._lock:
+            if self._apple_job and self._apple_job.get("status") == "running":
+                raise BadRequest("apple_busy", "macOS 26C91 正在下载中", "请等待下载完成或先点击停止。", 409)
+            self._apple_stop.clear()
+            ajob = dict(
+                status="running",
+                dir=str(target),
+                percent=0,
+                message="正在检查本地与 Apple 服务器…",
+                detail="",
+                error=None,
+                started_at=time.time(),
+                finished_at=None,
+            )
+            self._apple_job = ajob
+            self._apple_status_cache = None
+        self._write_prefs({"apple_dir": str(target)})
+        t = threading.Thread(target=self._worker_apple_download, args=(target, ajob), daemon=True)
+        self._apple_thread = t
+        t.start()
+        return self.apple_status(str(target), refresh=True)
+
+    def cancel_apple_download(self) -> dict:
+        with self._lock:
+            if not self._apple_job or self._apple_job.get("status") != "running":
+                return self.apple_status(refresh=True)
+            self._apple_stop.set()
+            self._apple_job["message"] = "正在停止下载（断点已保留，下次可续传）…"
+        return self.apple_status(refresh=True)
+
+    def _worker_apple_download(self, target: Path, ajob: dict) -> None:
+        from . import apple_fetch
+        try:
+            def prog(_ph, fr, detail=""):
+                if self._apple_stop.is_set():
+                    raise _Stopped()
+                with self._lock:
+                    ajob["percent"] = int(min(100, max(ajob.get("percent", 0), fr * 100)))
+                    if detail:
+                        ajob["detail"] = detail
+                        ajob["message"] = detail
+
+            staged = apple_fetch.fetch_apple_inputs(target, progress=prog, stop=self._apple_stop)
+            with self._lock:
+                self._apple_status_cache = None
+                ajob.update(
+                    status="done",
+                    percent=100,
+                    message=f"macOS 26C91 已全部下载并通过校验（{len(staged)} 个文件）",
+                    detail=f"保存位置：{target}",
+                    finished_at=time.time(),
+                )
+        except (_Stopped, apple_fetch.FetchError) as exc:
+            cancelled = isinstance(exc, _Stopped) or self._apple_stop.is_set()
+            with self._lock:
+                self._apple_status_cache = None
+                ajob.update(
+                    status="stopped" if cancelled else "error",
+                    message="下载已暂停（断点已保留，下次可继续）" if cancelled else "下载没有完成",
+                    detail="" if cancelled else str(exc),
+                    error=None if cancelled else dict(title="下载失败", message=str(exc), hint="可点“下载 / 校验”从断点续传。"),
+                    finished_at=time.time(),
+                )
+        except Exception as exc:
+            with self._lock:
+                self._apple_status_cache = None
+                ajob.update(
+                    status="error",
+                    message="下载遇到了一点问题",
+                    detail=str(exc),
+                    error=dict(title="下载失败", message=str(exc), hint="请检查网络和目录写入权限后重试。"),
+                    finished_at=time.time(),
+                )
 
     # ------------------------------------------------------------------------------ env/status
     def _ports(self) -> list[str]:
@@ -602,8 +795,9 @@ class GuiController:
             badge = self._badge(job)
             busy = bool(job and job.get("status") in ("running", "paused"))
         env = self.environment()
+        apple = self.apple_status()
         return dict(ok=True, title=TITLE, version=__version__, demo_only=self.demo_only,
-                    badge=badge, env=env, busy=busy, job=job, step_titles=STEP_TITLES,
+                    badge=badge, env=env, busy=busy, job=job, apple=apple, step_titles=STEP_TITLES,
                     modes=self._mode_meta())
 
     def _mode_meta(self) -> list[dict]:
@@ -953,9 +1147,13 @@ class GuiController:
             workdir = self._real_workdir(opts.get("work_dir") or "", req["mode"]) if write else None
             session = HostSession(channel, workdir=workdir, chunk=1024 * 1024)
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
+            mirror_opt = (opts.get("apple_mirror") or "").strip()
+            chosen_apple_dir = Path(mirror_opt).expanduser() if mirror_opt else self._current_apple_dir()
+            self._write_prefs({"apple_dir": str(chosen_apple_dir)})
             kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress,
                           macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
-                          apple_mirror=opts.get("apple_mirror") or "",
+                          apple_dir=chosen_apple_dir,
+                          apple_mirror=mirror_opt,
                           prebuilt_dir=opts.get("prebuilt_dir") or "")
             if write:
                 kwargs["flash_boot"] = (not opts["verify_first"]) or bool(req.get("force_flash"))
@@ -1117,6 +1315,13 @@ class GuiHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, self.gui.snapshot())
             return
+        if path == "/api/apple/status":
+            if not self._check_auth():
+                return
+            qs = parse_qs(urlsplit(self.path).query)
+            dir_param = (qs.get("dir") or [""])[0]
+            self._json(200, dict(ok=True, **self.gui.apple_status(dir_param or None, refresh=True)))
+            return
         if path.startswith("/api/"):
             self._error(404, "not_found", "接口不存在", "", "")
             return
@@ -1148,6 +1353,18 @@ class GuiHandler(BaseHTTPRequestHandler):
             elif path == "/api/env/refresh":
                 env = self.gui.refresh_env()
                 self._json(200, dict(ok=True, env=env, badge=self.gui.snapshot()["badge"]))
+            elif path == "/api/pick-dir":
+                picked = self.gui.pick_directory(str(data.get("initial") or ""))
+                self._json(200, picked)
+            elif path == "/api/apple/select":
+                apple = self.gui.select_apple_dir(str(data.get("dir") or ""))
+                self._json(200, dict(ok=True, apple=apple))
+            elif path == "/api/apple/download":
+                apple = self.gui.start_apple_download(data)
+                self._json(200, dict(ok=True, apple=apple))
+            elif path == "/api/apple/cancel":
+                apple = self.gui.cancel_apple_download()
+                self._json(200, dict(ok=True, apple=apple))
             else:
                 self._error(404, "not_found", "接口不存在", "", "")
         except BadRequest as exc:

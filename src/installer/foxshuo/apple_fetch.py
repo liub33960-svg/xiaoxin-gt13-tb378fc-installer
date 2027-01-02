@@ -283,12 +283,58 @@ def ensure_fcs_key(member: dict, archive: Path, key_dest: Path, mirror: Path | N
     return key_dest
 
 
+def _resolve_build_dir(base_dir: Path, members: list[dict], build: str) -> Path:
+    base = Path(base_dir)
+    if base.name == build or (members and (base / members[0]["file"]).is_file()):
+        return base
+    return base / build
+
+
+def inspect_apple_dir(directory: str | Path, *, build: str = DEFAULT_BUILD, lock_path: Path | None = None) -> dict:
+    """Inspect a local directory for complete, SHA-verified Apple IPSW members without network calls."""
+    _source, members = load_apple_members(build, lock_path)
+    base = Path(directory).expanduser()
+    cand = base / build if (base / build).is_dir() else base
+    if not cand.is_dir():
+        return dict(dir=str(base), resolved_dir=str(cand), build=build, ready=False,
+                    present_count=0, total_count=len(members),
+                    missing=[m["file"] for m in members],
+                    bytes_done=0, bytes_total=sum(int(m["bytes"]) for m in members))
+    present_count = 0
+    bytes_done = 0
+    bytes_total = sum(int(m["bytes"]) for m in members)
+    missing: list[str] = []
+    keys_dir = cand / "keys"
+    for m in members:
+        fpath = cand / m["file"]
+        file_ok = _present(fpath, int(m["bytes"]), m["sha256"])
+        key_sha = m.get("fcs_key_sha256")
+        key_ok = True
+        if key_sha:
+            kpath = keys_dir / f"{m['file']}.fcs.pem"
+            if not kpath.is_file():
+                kpath = cand / f"{m['file']}.fcs.pem"
+            key_ok = _present(kpath, None, key_sha)
+        if file_ok and key_ok:
+            present_count += 1
+            bytes_done += int(m["bytes"])
+        else:
+            if not file_ok:
+                missing.append(m["file"])
+            if not key_ok:
+                missing.append(f"keys/{m['file']}.fcs.pem")
+    return dict(dir=str(base), resolved_dir=str(cand), build=build,
+                ready=(present_count == len(members)),
+                present_count=present_count, total_count=len(members),
+                missing=missing, bytes_done=bytes_done, bytes_total=bytes_total)
+
+
 def fetch_apple_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: Path | None = None,
                        lock_path: Path | None = None, jobs: int = 4, progress=None,
                        stop=None, opener=None) -> dict[str, Path]:
     """Download/verify the 7 Apple members + FCS keys; returns {relative_scratch_name: host_path}."""
     source, members = load_apple_members(build, lock_path)
-    out_dir = Path(cache_dir) / build
+    out_dir = _resolve_build_dir(Path(cache_dir), members, build)
     out_dir.mkdir(parents=True, exist_ok=True)
     keys_dir = out_dir / "keys"
     keys_dir.mkdir(parents=True, exist_ok=True)
@@ -300,9 +346,10 @@ def fetch_apple_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: P
         dest = out_dir / member["file"]
         if not _present(dest, int(member["bytes"]), member["sha256"]):
             if mirror:
-                src = mirror / member["file"]
+                mpath = Path(mirror)
+                src = mpath / member["file"]
                 if not src.is_file():
-                    src = mirror / build / member["file"]
+                    src = mpath / build / member["file"]
                 if not src.is_file():
                     raise FetchError(f"mirror missing {member['file']} (component {comp})")
                 shutil.copyfile(src, dest)
@@ -324,7 +371,7 @@ def fetch_apple_inputs(cache_dir: Path, *, build: str = DEFAULT_BUILD, mirror: P
             progress("apple_download", min(1.0, done_before / (total_all or 1)), f"已就绪 Apple {comp}")
         staged[f"apple/{member['file']}"] = dest
         key_dest = keys_dir / f"{member['file']}.fcs.pem"
-        key_path = ensure_fcs_key(member, dest, key_dest, mirror=mirror, opener=opener)
+        key_path = ensure_fcs_key(member, dest, key_dest, mirror=Path(mirror) if mirror else None, opener=opener)
         if key_path is not None:
             staged[f"apple/keys/{member['file']}.fcs.pem"] = key_path
     return staged

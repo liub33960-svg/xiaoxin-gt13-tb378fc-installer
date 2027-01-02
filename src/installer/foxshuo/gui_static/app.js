@@ -17,7 +17,8 @@
     polling: false,
     lastLogs: "",
     booted: false,
-    capacity: null
+    capacity: null,
+    appleDirEdited: false
   };
 
   const GIB = 1024 * 1024 * 1024;
@@ -75,7 +76,57 @@
     $("#env-badge-text").textContent = env.ok ? "环境正常" : "需要处理";
     renderEnv(env);
     renderPorts(env.ports || []);
+    if (st.apple) renderApple(st.apple);
     renderJob(st.job);
+  }
+
+  function renderApple(apple) {
+    const dirInput = $("#opt-apple-dir");
+    const mirrorInput = $("#opt-apple-mirror");
+    if (dirInput && !state.appleDirEdited && document.activeElement !== dirInput && apple.dir) {
+      dirInput.value = apple.dir;
+      if (mirrorInput && !mirrorInput.value) mirrorInput.value = apple.dir;
+    }
+    const st = apple.status || {};
+    const job = apple.job || null;
+    const badge = $("#apple-badge");
+    const btext = $("#apple-badge-text");
+    const dlBtn = $("#apple-dl-btn");
+    const cancelBtn = $("#apple-cancel-btn");
+    const pickBtn = $("#apple-pick-btn");
+    const bar = $("#apple-progress");
+    const fill = $("#apple-progress-fill");
+    const desc = $("#apple-status-text");
+    const running = !!(job && job.status === "running");
+
+    if (running) {
+      badge.className = "badge serial";
+      btext.textContent = "下载中 " + (job.percent || 0) + "%";
+      bar.hidden = false;
+      fill.style.width = Math.max(2, job.percent || 0) + "%";
+      desc.textContent = job.detail || job.message || "正在下载 macOS 26C91…";
+    } else if (st.ready) {
+      badge.className = "badge ok";
+      btext.textContent = "已就绪 " + st.present_count + "/" + st.total_count;
+      bar.hidden = true;
+      const gib = st.bytes_done ? (st.bytes_done / GIB).toFixed(2) + " GiB" : "";
+      desc.textContent = "目录已验证完整（" + st.present_count + "/" + st.total_count + (gib ? "，" + gib : "") + "），安装时将直接复用、零重复下载。";
+    } else {
+      badge.className = "badge warn";
+      btext.textContent = "未就绪 " + (st.present_count || 0) + "/" + (st.total_count || 7);
+      bar.hidden = true;
+      if (job && job.status === "error" && job.error) {
+        desc.textContent = "下载中断：" + (job.error.message || "") + "（可点右侧按钮继续断点续传）";
+      } else if (job && job.status === "stopped") {
+        desc.textContent = job.message || "已暂停下载（断点已保留）";
+      } else {
+        desc.textContent = "当前目录尚未备齐（" + (st.present_count || 0) + "/" + (st.total_count || 7) + "）；点“下载 / 校验 macOS 26C91”即可提前下好备用。";
+      }
+    }
+    dlBtn.disabled = running;
+    pickBtn.disabled = running;
+    dirInput.disabled = running;
+    cancelBtn.hidden = !running;
   }
 
   function renderEnv(env) {
@@ -402,13 +453,15 @@
 
   function optionsPayload() {
     const gibRaw = parseInt($("#opt-gib").value, 10);
+    const mir = $("#opt-apple-mirror").value.trim();
+    const adir = $("#opt-apple-dir") ? $("#opt-apple-dir").value.trim() : "";
     return {
       readonly_check: $("#opt-readonly").checked,
       verify_first: $("#opt-verify").checked,
       port: $("#opt-port").value.trim(),
       boot_image: $("#opt-boot-image").value.trim(),
       macos_gib: Number.isFinite(gibRaw) ? gibRaw : 128,
-      apple_mirror: $("#opt-apple-mirror").value.trim(),
+      apple_mirror: mir || adir,
       prebuilt_dir: $("#opt-prebuilt-dir").value.trim(),
       work_dir: $("#opt-workdir").value.trim()
     };
@@ -628,6 +681,52 @@
     $("#opt-port-select").addEventListener("change", (ev) => {
       $("#opt-port").value = ev.target.value;
     });
+    const appleDirEl = $("#opt-apple-dir");
+    if (appleDirEl) {
+      appleDirEl.addEventListener("input", () => {
+        state.appleDirEdited = true;
+        $("#opt-apple-mirror").value = appleDirEl.value.trim();
+      });
+      appleDirEl.addEventListener("change", async () => {
+        const dir = appleDirEl.value.trim();
+        state.appleDirEdited = false;
+        $("#opt-apple-mirror").value = dir;
+        try {
+          const res = await api("/api/apple/select", "POST", { dir: dir });
+          if (res.apple) renderApple(res.apple);
+        } catch (err) { showClientError(err); }
+      });
+      $("#apple-pick-btn").addEventListener("click", async () => {
+        const btn = $("#apple-pick-btn");
+        btn.disabled = true;
+        try {
+          const res = await api("/api/pick-dir", "POST", { initial: appleDirEl.value.trim() });
+          if (!res.cancelled && res.path) {
+            appleDirEl.value = res.path;
+            $("#opt-apple-mirror").value = res.path;
+            state.appleDirEdited = false;
+            const sel = await api("/api/apple/select", "POST", { dir: res.path });
+            if (sel.apple) renderApple(sel.apple);
+          }
+        } catch (err) { showClientError(err); }
+        finally { btn.disabled = false; }
+      });
+      $("#apple-dl-btn").addEventListener("click", async () => {
+        const dir = appleDirEl.value.trim();
+        try {
+          const res = await api("/api/apple/download", "POST", { dir: dir });
+          state.appleDirEdited = false;
+          if (res.apple) renderApple(res.apple);
+          await refreshStatus();
+        } catch (err) { showClientError(err); }
+      });
+      $("#apple-cancel-btn").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/apple/cancel", "POST", {});
+          if (res.apple) renderApple(res.apple);
+        } catch (err) { showClientError(err); }
+      });
+    }
     $$("#gib-presets .gib-preset").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (btn.disabled) return;

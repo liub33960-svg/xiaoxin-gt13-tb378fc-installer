@@ -524,6 +524,28 @@ def cmd_gui(args):
     return serve(demo_only=bool(args.demo), port=int(args.port or 0), open_browser=not args.no_browser)
 
 
+def cmd_fetch_apple(args):
+    from pathlib import Path
+    from . import apple_fetch
+    from .session import DEFAULT_APPLE_CACHE
+    target = Path(args.dir).expanduser() if args.dir else DEFAULT_APPLE_CACHE
+    if args.check_only:
+        info = apple_fetch.inspect_apple_dir(target, build=args.build)
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0 if info["ready"] else 2
+    last = [-1]
+
+    def prog(_ph, fr, detail=""):
+        pct = int(fr * 100)
+        if pct >= last[0] + 5 or pct == 100:
+            last[0] = pct
+            print(f"[{pct:3d}%] {detail}", flush=True)
+
+    staged = apple_fetch.fetch_apple_inputs(target, build=args.build, progress=prog)
+    print(f"OK: {len(staged)} Apple files ready at {target}")
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="foxshuo", description=f"foxshuoInstaller v2 core {__version__} (TB378FC)")
     p.add_argument("--board", help="path to a board TOML (default: bundled tb378fc.toml)")
@@ -707,6 +729,12 @@ def build_parser():
     s.add_argument("--port", type=int, default=0, help="localhost port to listen on (0 = pick a free random port)")
     s.add_argument("--no-browser", action="store_true", help="do not open the default browser automatically")
     s.set_defaults(func=cmd_gui)
+
+    s = sub.add_parser("fetch-apple", help="download or verify the pinned Apple macOS 26C91 inputs into a chosen directory")
+    s.add_argument("--dir", help="target directory (default: ~/.cache/foxshuo/apple)")
+    s.add_argument("--build", default="26C91")
+    s.add_argument("--check-only", action="store_true", help="only check whether the directory already has verified files")
+    s.set_defaults(func=cmd_fetch_apple)
 
     return p
 
