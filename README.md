@@ -1,6 +1,14 @@
 # 小新 Pad Pro GT 13（TB378FC）macOS 一键安装与升级器
 
-把苹果官方系统包直接装进 **联想小新 Pad Pro GT 13（`TB378FC` / `zhiyu`，骁龙 8 至尊版）**，与原厂安卓 16（ZUXOS `.252` / `.278` / `.320`）双系统独立共存。支持在平板内直接下载/组装 macOS、自动备份原厂引导与分区表，并提供网页可视化引导界面与免刷试启动保护。
+![Release](https://img.shields.io/badge/Release-v17%20(Installer%20v2.1.1)-1D4ED8?style=for-the-badge)
+![macOS](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-111827?style=for-the-badge)
+![底层内核与驱动底座](https://img.shields.io/badge/Kernel%20%26%20Base-v1.3%20(2.1.0%20%2F%20xnu--12377.121.6)-D4AF37?style=for-the-badge)
+![TurnipMetal](https://img.shields.io/badge/TurnipMetal-v1.3.0%20(ABI%203)-gold?style=for-the-badge)
+![Device](https://img.shields.io/badge/Device-Lenovo%20TB378FC%20(SM8750P)-4B5563?style=for-the-badge)
+
+> **底层内核与核心版本金标说明**：本发布包搭载的底层内核与图形驱动基线为 **`v1.3` 系列**——以 **`yzddmr6/onepluspad-2pro-macos` `v1.3 / 2.1.0`** 驱动底座 + **Apple `xnu-12377.121.6`**（`Darwin 25.5.0` / `macOS 27.3.1 26C91`）+ **`TurnipMetal v1.3.0`（`GpuAbiVersion = 3`）** 为核心，结合小新 `TB378FC` 专属优化构建。
+
+把苹果官方系统包直接装进 **联想小新 Pad Pro GT 13（`TB378FC` / `zhiyu`，骁龙 8 至尊版）**，与原厂安卓 16（ZUXOS `.169` / `.252` / `.278` / `.320`）双系统独立共存。支持在平板内直接下载/组装 macOS、自动备份原厂引导与分区表，并提供网页可视化引导界面与免刷试启动保护。
 
 > [!IMPORTANT]
 > **安装前必读**：
@@ -11,22 +19,46 @@
 
 ---
 
-## 本版自带最新系统与驱动亮点
+## 底层版本基线一览
 
-- **系统与 GPU**：macOS `26C91` + **`TurnipMetal v1.3.0`（`GpuAbiVersion=3`）** + 4K 10-bit 硬件解码（VPU 3.5），兼容 ZUXOS `.252` / `.278` / `.320` 原厂固件提取。
-- **核心硬件全功能驱动**：
-  - 3504×2190 居中圆角双系统启动选单（音量键切换、电源键确认）
-  - 60 / 90 / 120 / 144 Hz 刷新率切换 + 重力感应自动旋屏
-  - **触控满血 GENI SE-DMA（9.6 MHz，SMMU CB3 隔离）**：SPI 单次读取延迟由 `1376 us` 降至 `149 us`（-89.2%），多点触控与桌面拖窗更跟手，含异常自动回退保护
-  - 原厂磁吸键盘 & 触控板（含深睡断电唤醒恢复）+ 双击亮屏 + 短按电源键延迟真 `s2idle` 深睡
-  - Wi-Fi 7 + 双向隔空投送（AirDrop）+ AirPlay 1080p 防黑屏 + 蓝牙键盘 `MTU=512` 修复
-  - 202 MHz SDR104 满血 TF 卡槽 + USB-C 10Gbps & 外接 4K60 显示器 + 9.4A / 限充 / 纯旁路供电
-  - 前后双摄与后摄 `DW9807` 自动对焦 + 200 mA 后置手电筒
-- **内置控制与工具软件**：
-  - **`foxshuoControl.app`（菜单栏控制中心）**：一键调刷新率、锁旋屏、手电筒、旁路供电、软键盘开关、一键重启切安卓
-  - **`ErhaiTouchKeyboard`（新版防误弹软键盘）**：支持输入框精准探测与锁屏输密码
-  - **`foxshuoCamera.app`**：横屏拍照/录像与闪光灯直控
-  - **`zhiyu-dsp v4.1`**：预置杜比弹性低音实时音效引擎（配合 `BlackHole 2ch` 启用）
+| 组件层级 | 版本 / 标识 | 说明 |
+| :--- | :--- | :--- |
+| **底层驱动 / GPU 基线（金标）** | **`v1.3` 系列**（`TurnipMetal v1.3.0` / `GpuAbiVersion=3` + `onepluspad-2pro-macos v1.3 / 2.1.0`） | 完整 `Sm8750*` 原生驱动架构、Metal 图形与着色器编译、VPU 3.5 4K 10-bit 硬件视频解码 |
+| **Apple XNU 内核 / 目标系统** | **`xnu-12377.121.6`**（`Darwin 25.5.0` / **`macOS 27.3.1 (26C91)`**） | 对应官方 `UniversalMac_27.3.1_26C91_Restore.ipsw`（`Mac17,11` / `mac17j`） |
+| **安装器核心版本** | **`foxshuoInstaller v2.1.1`**（Public Release **`v17`**） | 跨平台桌面引导 + 平板内存盘就地组装 + 模式 A/B/C 事务状态机 |
+| **安装器临时 Linux 内核** | **Mainline Linux `7.4`** | 基于 `yzddmr6/onepluspad-2pro-mainline`（`v1.0.2`）裁剪适配 TB378FC 53 模块 USB CDC-ACM 闭环 |
+| **原厂安卓兼容版本** | **ZUXOS `2.0.10.169` / `.252` / `.278` / `.320`** | 支持高级选项一键实验性放行未收录新 OTA 版本（保留结构校验与免刷试启动） |
+
+---
+
+## 核心优化与完整功能清单
+
+### 1. 小新 GT13（`TB378FC`）重点优化与专属特性
+- **每台平板独立随机硬件身份 & Apple ID 完整可用（`v2.1.1 / v17` 新增）**：
+  - 针对无 ESP 分区的 `boot_a` 架构，新增 `tablet_identity.py`，首次安装自动使用加密级随机数生成唯一且非占位的 **10 位系统序列号（`Serial`）、17 位主板序列号（`MLB`）、8 字节 `ECID`、本地单播 `Wi-Fi MAC` 与 V3 NVRAM `MLB`/`ROM`**，彻底解决占位 `ECID=1` / 无序列号导致 `apsd` 无法申请推送证书的问题；后续模式 B/C 升级自动从旧 `boot_a` 提取并保留原身份。经真机实测可正常签发 APNs 推送证书并 **登录 Apple ID**。
+- **触控满血 GENI SE-DMA（9.6 MHz，SMMU CB3 硬件隔离）**：
+  - `ZhiyuTouch`（`NT36526E`）全面启用 9.6 MHz SPI DMA 与 SMMU CB3 隔离（含异常自动回退保护），单次触控读取延迟由 `1376 us` 降至 **`149 us`（降低 89.2%）**，滑动、多指手势与窗口拖拽显著跟手，并支持双击亮屏与手写笔适配。
+- **传感器自动旋屏全流程修复（`v17` 补全）**：
+  - `firmware_extract.py` 兼容主线 Linux `7.4` 安装环境缺少下游 `soc0` 属性与 `persist` 缺省回落场景，稳定合成 `sm8750-sensors.pack`，配合 `Sm8750Sensors` 与 `sm8750-rotated` 实现开机即用的重力感应自动旋屏与光照检测。
+- **`s2idle` 深睡防过夜耗电调优**：
+  - 首次进入系统自动下发 `pmset` 深度省电配置（`powernap 0`、`ttyskeepawake 0`、`tcpkeepalive 0`），显著压低锁屏待机功耗；同时支持 `9.4A` 快充、限充与纯旁路供电。
+- **`zhiyu-dsp v4.1` 杜比弹性低音实时音效引擎（原创 C++ 引擎）**：
+  - 原生 arm64 用户态实时音频处理器（`apps/zhiyuDsp/zhiyu_dsp.cpp`），采用 LR4 `@ 280 Hz` 双频段分频 + 2-Band 独立压限 + Missing Fundamental 虚拟低音增强 + 高频轻度串扰消除，兼顾大响度、零破音与立体声层次，并支持静音自动休眠释放（安装开源免费 `BlackHole 2ch` 后即自动接管生效）。
+- **Bento 极简圆角双系统启动选单（`stage0_bento_zhiyu`）**：
+  - 零 UEFI 架构下直接运行在 `boot_a` Stage 0 的 `3504×2190` Retina 居中圆角双系统选单，局部区域刷新无闪烁，支持音量键无感切换 macOS / Android、电源键秒进。
+- **三大自研桌面 / 系统配套工具**：
+  - **`foxshuoControl.app`（菜单栏控制中心）**：一键切换 `60 / 90 / 120 / 144 Hz` 刷新率、锁旋屏、后置手电筒、旁路供电、软键盘开关与重启；
+  - **`ErhaiTouchKeyboard`（防误弹软键盘）**：基于焦点输入框精确探测（仅输入场景弹出、不乱弹），支持锁屏界面触控输密码；
+  - **`foxshuoCamera.app`**：支持前后双摄、后摄 `DW9807` 自动对焦及 `200 mA` 闪光灯/手电筒直控。
+- **全自动零配置安装器（`foxshuoInstaller`）**：
+  - 支持 macOS / Linux / Windows（Windows 免安装内置 Python），提供本机浏览器控制面板与命令行双入口，自动执行 **ADB / Fastboot / USB 串口三态识别**、苹果官方 `26C91` IPSW 在线拉取与 `AEA` 解密、全盘 `boot_a`/`boot_b`/`GPT` 强制备份、平板内存盘内无损组装、`apfsck` 全卷校验以及 **免刷 `fastboot boot` 试启动保护**；
+  - **模式 C 保资料增量升级**：通过内存 `ram_tmpfs` 只读扫描现有 APFS 卷组装新版 `boot_a`，对 `macos` 与 `userdata` 分区 **0 字节写入**，仅传输 ~45 MiB 组件，约 1~2 分钟保留全部软件、账号与文件无损升级。
+
+### 2. 完整硬件功能支持一览
+- **图形与显示**：`TurnipMetal v1.3.0`（`GpuAbiVersion=3`）Metal 渲染、VPU 3.5 4K 10-bit 硬件解码、`Sm8750Dpu` 60/90/120/144 Hz 刷新率切换、背光控制（`Aw99706`）、重力自动旋屏。
+- **网络与生态**：WCN7860 Wi-Fi 7（支持 WPA3-SAE H2E）、双向隔空投送（AirDrop）、AirPlay 1080p 防黑屏、蓝牙（含蓝牙键盘 `MTU=512` 修复）、可正常申请推送证书并登录 Apple ID。
+- **输入、外设与影音**：`ZhiyuTouch`（GENI SE-DMA + 双击亮屏 + 手写笔）、Lenovo Pogo 磁吸键盘与触控板（含深睡唤醒恢复）、202 MHz SDR104 满血 TF 卡槽、USB-C 10Gbps 与外接 4K60 显示器、四扬声器 + `zhiyu-dsp v4.1`、前后双摄 + `DW9807` 自动对焦 + 200 mA 后置手电筒。
+- **电源与平台**：`9.4A` 快充 / 限充 / 纯旁路供电、`pmset` `s2idle` 深睡优化、`ErhaiBootMailbox`、支持 `krunkit` / `libkrun` 轻量虚拟机组件。
 
 ---
 
@@ -166,11 +198,30 @@
 
 ---
 
+## 上游借鉴与开源致谢
+
+> **开源归属原则**：本项目**并非从零原创**的驱动工程，而是站在众多上游先驱与开源社区项目的基础上，针对 **联想小新 Pad Pro GT 13（`TB378FC` / `zhiyu`）** 完成板级适配、专属硬件调优、自研工具开发与一键安装器整合。所有文件级许可证与完整上游修订记录均以 [`NOTICE`](NOTICE) 为准。
+
+| 上游项目 / 社区贡献者 | 借鉴与使用的核心内容 | 在本仓中的角色与说明 |
+| :--- | :--- | :--- |
+| **[yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos)** | **底层核心 `v1.3 / 2.1.0` 驱动与构建底座**（`Sm8750Wifi`、`Sm8750Power`、`Sm8750Dpu`、`Sm8750Video`、`Sm8750Camera`、`Sm8750UsbHost`/`Dwc3`、`Sm8750Thermal`、`Sm8750Policy`、`NativeUfs`、`ErhaiBootMailbox`、XNU 交叉编译工具链、安装器架构原型） | 本项目直接承继的核心 SM8750 macOS 底座；在此之上叠加 `TB378FC` 板级硬件适配、`tablet_identity` 随机身份、模式 C 增量升级与自研 App |
+| **[yzddmr6/TurnipMetal](https://github.com/yzddmr6/TurnipMetal)** | **`TurnipMetal v1.3.0`**（`GpuAbiVersion=3`，pinned `59a4371f`）：Adreno 830 Metal 用户态驱动、AIR 着色器编译器、GPU 内核核心代码与表面像素布局（含 Mesa / LLVM / ArmSmmu4K） | 提供完整 Metal 3D 硬件加速基线（金标 `v1.3.0`） |
+| **[yzddmr6/onepluspad-2pro-mainline](https://github.com/yzddmr6/onepluspad-2pro-mainline)** & **[linux-sm8750](https://github.com/yzddmr6/linux-sm8750)** | **Mainline Linux `7.4` 内核**（`erhai-v1.0.2`）、基础设备树、`socinfo` 与 `linux-apfs-rw` | 驱动平板端 `installer.img` 内存运行环境（裁剪适配 TB378FC 53 模块 USB 串口闭环） |
+| **[yzddmr6/ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus)** | 早期状态栏交互框架与开关思路参考 | 在此基础重写扩展为 `foxshuoControl.app` 菜单栏控制中心 |
+| **[PickaxeHit/zhiyu-macos](https://github.com/PickaxeHit/zhiyu-macos)** & **[VoidDel/XiaoxinPad-Pro-GT13-macOS](https://github.com/VoidDel/XiaoxinPad-Pro-GT13-macOS)** | 小新 `TB378FC` 早期板级硬件参数参考、音量对数曲线（`OutputVolume.h`）、四扬声器随旋屏声道映射（`SpeakerRoute.h`）及 `Sm8750Torch` 闪光灯适配思路 | 为 TB378FC 板级参数校核、音频与手电筒驱动提供直接依据 |
+| **[lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)**（Leo Zhang）& **UniXNU 社区贡献者** | SM8750 原生驱动早期源头、`KernelCollection` 链接器、原厂触控/UFS/Adreno 830/Stage 0 选择器、`sm8750.dtsi`（`zenkernelsam/UniXNU_elden`）、UEFI/DarwinBoot 组件（`UniXNU/DarwinBoot`、`UniXNU/uefi-sheng`、`xuqian-git/UniXNU-erhai`、`linux0922/UniXNU-erhai`） | SM8750 macOS 移植生态与驱动架构源头，本仓保留完整 SPDX 与历史归属 |
+| **[chenyuhao0628/legion-y700-gen4-macos](https://github.com/chenyuhao0628/legion-y700-gen4-macos)** | 触控双击亮屏方案、虚拟键盘 HID（`VirtualKbdHid`）、SDHC TF 卡驱动基础，以及 GENI SE-DMA 触控加速与限充/旁路供电设计思路 | 借鉴其设计思路并针对小新 `NT36526E` 面板、`SMMU CB3` 与 `9.4A` 充电链路重新适配 |
+| **[Droid-VM/macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)** & **[apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu)** | Apple **`xnu-12377.121.6`** 内核源码及基础 ARM64 高通移植补丁序列 | 构成底层 XNU 内核运行基石 |
+| **第三方开源组件与工具** | `Project Mu` / `Project-SunUEFI`、`apple-platform-rs`（`apple-codesign`）、`krunkit` / `libkrun`、`BlackHole 2ch`（虚拟声卡路由）、`Deskflow`（跨屏键鼠协同）、`blu-sharky`（UFS 基础代码） | 作为构建工具链、虚拟化组件或推荐生态软件协同使用 |
+
+---
+
 ## 相关仓库与源码架构
 
 - 安装器核心源码：`src/installer/foxshuo/`（纯 Python 标准库，无第三方运行时依赖；支持 macOS / Linux / Windows 共享同一事务状态机）
 - 本地前端控制面板：`src/installer/foxshuo/gui.py` + `gui_static/`
 - 硬件驱动与 macOS 源码：`drivers/`、`userland/`、`apps/`、`image/`
-- 相关项目：[xiaoxin-gt13-tb378fc-macos](https://github.com/liub33960-svg/xiaoxin-gt13-tb378fc-macos) · [上游参考](https://github.com/yzddmr6/onepluspad-2pro-macos) · QQ 交流群 `1087327934`
+- 完整开源致谢与文件级许可证说明：[`NOTICE`](NOTICE) · [`LICENSE`](LICENSE)
+- 相关项目：[xiaoxin-gt13-tb378fc-macos](https://github.com/liub33960-svg/xiaoxin-gt13-tb378fc-macos) · [onepluspad-2pro-macos（上游参考）](https://github.com/yzddmr6/onepluspad-2pro-macos) · [TurnipMetal](https://github.com/yzddmr6/TurnipMetal) · QQ 交流群 `1087327934`
 
 许可协议见 `LICENSE` 与 `LICENSES/`。本公开仓库与发布包严格遵守合规红线，不含苹果系统文件与联想闭源固件。
