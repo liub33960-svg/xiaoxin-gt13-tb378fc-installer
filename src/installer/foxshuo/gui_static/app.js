@@ -461,6 +461,11 @@
       const needErase = state.mode === "A" && /userdata_unknown|erase_userdata/i.test(msg + " " + detail);
       retryBtn.hidden = !needErase;
     }
+    const retryUnlistedBtn = $("#retry-unlisted-btn");
+    if (retryUnlistedBtn) {
+      const needUnlisted = /accepted digest|firmware.*(mismatch|verification)/i.test(msg + " " + detail);
+      retryUnlistedBtn.hidden = !needUnlisted;
+    }
   }
 
   function showClientError(err) {
@@ -807,6 +812,13 @@
       retryEraseBtn.addEventListener("click", () => {
         if ($("#opt-erase-userdata")) $("#opt-erase-userdata").checked = true;
         selectMode("A");
+        onStartClick();
+      });
+    }
+    const retryUnlistedBtn = $("#retry-unlisted-btn");
+    if (retryUnlistedBtn) {
+      retryUnlistedBtn.addEventListener("click", () => {
+        if ($("#opt-unlisted-firmware")) $("#opt-unlisted-firmware").checked = true;
         onStartClick();
       });
     }

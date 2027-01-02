@@ -820,6 +820,30 @@ class SafetyRedLineTests(unittest.TestCase):
                                         erase_userdata=True)
         self.assertTrue(any("清空重建" in s for s in wipe_lines), wipe_lines)
 
+    def test_unlisted_firmware_error_and_platform_tool_lookup(self):
+        import os
+        err = gui.friendly_error(RuntimeError("firmware verification failed: sha256 abc not in 3 accepted digest(s)"))
+        self.assertIn("暂未收录", err["title"])
+        self.assertIn("允许未收录", err["hint"])
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="retry-unlisted-btn"', html)
+        self.assertIn('retry-unlisted-btn', js)
+        with tempfile.TemporaryDirectory() as td:
+            pt = Path(td) / "platform-tools"
+            pt.mkdir()
+            fake = pt / "fastboot"
+            fake.write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch("shutil.which", return_value=None):
+                old = Path.cwd()
+                os.chdir(td)
+                try:
+                    got = gui.GuiController._find_platform_tool("fastboot")
+                    self.assertIsNotNone(got)
+                    self.assertEqual(Path(got).resolve(), fake.resolve())
+                finally:
+                    os.chdir(old)
+
 class BeginnerUXServerTests(GuiServerBase):
     def test_device_reboot_endpoint_and_inline_erase_validation(self):
         status, data, _ = self.json_call("POST", "/api/device/reboot", {"target": "normal"})

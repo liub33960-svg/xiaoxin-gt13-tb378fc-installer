@@ -571,6 +571,38 @@ jobs:
         with:
           name: release-bundle
           path: release
+      - name: Package user release archives (zip + tar.gz, preserving executable bits)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/release-archives
+          cp release/PREBUILT-SHA256SUMS out/release-archives/PREBUILT-SHA256SUMS
+          python3 - "$TAG" <<'PY'
+          import os, sys, tarfile, zipfile
+          from pathlib import Path
+          tag = sys.argv[1]
+          src = Path("release")
+          base = f"foxshuoInstaller-{tag}"
+          zip_path = Path("out/release-archives") / f"{base}.zip"
+          tgz_path = Path("out/release-archives") / f"{base}.tar.gz"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(src.rglob("*")):
+                  rel = Path(base) / p.relative_to(src)
+                  if p.is_dir():
+                      continue
+                  zi = zipfile.ZipInfo.from_file(p, rel.as_posix())
+                  st_mode = p.stat().st_mode
+                  if p.suffix in (".sh", ".command") or os.access(p, os.X_OK):
+                      st_mode |= 0o755
+                  zi.external_attr = (st_mode & 0xFFFF) << 16
+                  with p.open("rb") as fh:
+                      zf.writestr(zi, fh.read())
+          with tarfile.open(tgz_path, "w:gz") as tf:
+              for p in sorted(src.rglob("*")):
+                  rel = Path(base) / p.relative_to(src)
+                  tf.add(p, arcname=rel.as_posix(), recursive=False)
+          PY
       - name: Publish public artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -579,5 +611,5 @@ jobs:
           set -euo pipefail
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "foxshuoInstaller $TAG" --generate-notes
-          gh release upload "$TAG" release/* --clobber
-          echo "published: $(ls release | tr '\n' ' ')"
+          gh release upload "$TAG" out/release-archives/* --clobber
+          echo "published: $(ls out/release-archives | tr '\n' ' ')"

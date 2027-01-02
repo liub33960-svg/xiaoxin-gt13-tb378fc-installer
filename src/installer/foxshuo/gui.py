@@ -290,6 +290,11 @@ def friendly_error(exc: BaseException) -> dict:
     elif "backup" in low:
         title = "备份没有完成"
         hint = "请确认备份目录有足够空间且可写；如果目录里已有旧的备份，请换一个新的工作目录。"
+    elif ("firmware" in low and ("mismatch" in low or "accepted digest" in low or "verification" in low)) or "accepted digest" in low:
+        title = "当前平板的安卓系统版本较新，驱动固件暂未收录"
+        hint = ("安装器默认收录了 ZUXOS .169 / .278 / .320。你的平板可能是更新的官方 OTA 版本。"
+                "请点击下方「开启未收录固件兼容模式并重试」（或在“高级选项”勾选“允许未收录的原厂固件版本”），"
+                "通过完整性结构校验并配合免刷试启动一样可安全安装。")
     return dict(title=title, message=text or name, hint=hint, detail=f"{name}: {text}")
 
 
@@ -738,6 +743,23 @@ class GuiController:
         except Exception:
             return []
 
+    @staticmethod
+    def _find_platform_tool(name: str) -> str | None:
+        found = shutil.which(name)
+        if found:
+            return found
+        here = Path(__file__).resolve()
+        bases = [Path.cwd()]
+        for idx in (2, 3):
+            if idx < len(here.parents):
+                bases.append(here.parents[idx])
+        for base in bases:
+            for filename in (name, f"{name}.exe"):
+                cand = base / "platform-tools" / filename
+                if cand.is_file():
+                    return str(cand)
+        return None
+
     def _fastboot_devices(self) -> list[str]:
         if self.demo_only:
             return []
@@ -745,7 +767,7 @@ class GuiController:
         if self._fastboot_cache and now - self._fastboot_cache[0] < 5.0:
             return self._fastboot_cache[1]
         devices: list[str] = []
-        exe = shutil.which("fastboot")
+        exe = self._find_platform_tool("fastboot")
         if exe:
             try:
                 proc = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=3)
@@ -765,7 +787,7 @@ class GuiController:
         if self._adb_cache and now - self._adb_cache[0] < 5.0:
             return self._adb_cache[1]
         devices: list[str] = []
-        exe = shutil.which("adb")
+        exe = self._find_platform_tool("adb")
         if exe:
             try:
                 proc = subprocess.run([exe, "devices"], capture_output=True, text=True, timeout=3)
@@ -880,7 +902,7 @@ class GuiController:
         if self.demo_only:
             items.append(dict(key="fastboot", title="Fastboot", detail="演示模式不检测 Fastboot", ok=True))
         else:
-            exe = shutil.which("fastboot")
+            exe = self._find_platform_tool("fastboot")
             if devices:
                 items.append(dict(key="fastboot", title="Fastboot",
                                   detail=f"检测到 Fastboot 设备：{', '.join(devices[:2])}", ok=True))
@@ -889,7 +911,7 @@ class GuiController:
                                   detail="已找到 fastboot 工具，当前没有处于 Fastboot 的平板（串口模式可正常使用）", ok=True))
             else:
                 items.append(dict(key="fastboot", title="Fastboot",
-                                  detail="未找到 fastboot 工具（仅用于免刷验证，可选）", ok=True))
+                                  detail="未找到 fastboot（如需自动从安卓进安装器，请安装 platform-tools 或解压到同目录 platform-tools/）", ok=True))
         ok = all(item["ok"] for item in items)
         env = dict(ok=ok, label="一切就绪" if ok else "有项目需要处理", items=items, ports=ports)
         self._env_cache = (now, env)
@@ -1285,8 +1307,8 @@ class GuiController:
         wait_sec = 5.0
         if not port and not self._ports():
             installer_img = self._find_installer_img()
-            fb = shutil.which("fastboot")
-            adb = shutil.which("adb")
+            fb = self._find_platform_tool("fastboot")
+            adb = self._find_platform_tool("adb")
             fb_devs = self._fastboot_devices()
             adb_devs = self._adb_devices()
             if not fb_devs and adb_devs and adb and fb and installer_img:
@@ -1456,13 +1478,13 @@ class GuiController:
             finally:
                 ch.close()
         fb_devs = self._fastboot_devices()
-        fb = shutil.which("fastboot")
+        fb = self._find_platform_tool("fastboot")
         if fb_devs and fb:
             args = [fb, "-s", fb_devs[0], "reboot"] + (["bootloader"] if target == "bootloader" else [])
             subprocess.run(args, capture_output=True, text=True, timeout=10, check=True)
             return dict(rebooting=True, target=target, method="fastboot")
         adb_devs = self._adb_devices()
-        adb = shutil.which("adb")
+        adb = self._find_platform_tool("adb")
         if adb_devs and adb:
             args = [adb, "-s", adb_devs[0], "reboot"] + (["bootloader"] if target == "bootloader" else [])
             subprocess.run(args, capture_output=True, text=True, timeout=10, check=True)
