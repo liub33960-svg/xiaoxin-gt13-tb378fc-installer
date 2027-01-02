@@ -106,6 +106,7 @@ OPTIONAL_TOOLS = (
     ("wipefs", ("usr/sbin/wipefs", "sbin/wipefs"), "usr/sbin/wipefs"),
     ("blockdev", ("usr/sbin/blockdev", "sbin/blockdev"), "usr/sbin/blockdev"),
     ("zstd", ("usr/bin/zstd", "bin/zstd"), "usr/bin/zstd"),
+    ("lz4", ("usr/bin/lz4", "bin/lz4"), "usr/bin/lz4"),
     ("tar", ("usr/bin/tar", "bin/tar"), "usr/bin/tar"),
     ("unshare", ("usr/bin/unshare", "bin/unshare"), "usr/bin/unshare"),
     ("mount", ("usr/bin/mount", "bin/mount"), "usr/bin/mount"),

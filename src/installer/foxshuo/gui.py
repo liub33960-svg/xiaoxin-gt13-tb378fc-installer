@@ -215,8 +215,10 @@ def friendly_error(exc: BaseException) -> dict:
         title = "连接的设备不是小新 GT13（TB378FC）"
         hint = "请确认数据线插在平板的 USB-C 数据口上，并重新进入安装器引导后重试。"
     elif code == "userdata_unknown":
-        title = "无法确认安卓数据分区已用空间"
-        hint = "请先解锁平板并进入安卓系统一次，再重新进入安装器；或在高级选项里填写已用空间。"
+        title = "无法在不丢失安卓数据的前提下无损缩小"
+        hint = ("TB378FC 原厂安卓默认开启了硬件元数据加密（wrappedkey_v0），无法从外部无损缩放 userdata；"
+                "如需全新分盘安装模式 A，请在命令行确认 --erase-userdata 清空安卓数据重建，"
+                "或如果平板已有 macOS 分区请选择模式 B（不改动安卓）。")
     elif code == "plan_failed":
         title = "当前设备状态不适合这个安装模式"
         hint = "模式 B 需要平板上已经装过我们的 macOS 双系统；首次安装请先选择模式 A。"

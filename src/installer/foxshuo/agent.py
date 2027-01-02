@@ -259,7 +259,7 @@ class TabletAgent:
         path_with_opt = os.environ.get("PATH", "") + ":/opt/foxshuo/bin"
         tools = {}
         for tool in ("mkapfs", "apfsck", "macho-inventory", "debugfs", "losetup",
-                     "dump.f2fs", "resize.f2fs", "e2fsck", "resize2fs", "mount", "umount", "unshare"):
+                     "dump.f2fs", "resize.f2fs", "e2fsck", "resize2fs", "mount", "umount", "unshare", "lz4"):
             tools[tool] = bool(shutil.which(tool, path=path_with_opt))
         return dict(
             apfs_ko=Path("/lib/modules/apfs.ko").is_file(),

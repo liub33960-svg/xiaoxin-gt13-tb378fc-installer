@@ -36,6 +36,7 @@ PACKAGES=(
   mount
   util-linux
   zstd
+  lz4
   tar
   libssl3t64
   libc6
@@ -89,7 +90,7 @@ done
 
 # Ensure UsrMerge layout for busybox/e2fsprogs/f2fs-tools if any .deb unpacked under /bin or /sbin.
 mkdir -p "$SYSROOT/usr/bin" "$SYSROOT/usr/sbin"
-for b in busybox zstd tar unshare mount umount; do
+for b in busybox zstd lz4 tar unshare mount umount; do
   [ -e "$SYSROOT/usr/bin/$b" ] || [ ! -e "$SYSROOT/bin/$b" ] || ln -sf "../../bin/$b" "$SYSROOT/usr/bin/$b"
 done
 for s in e2fsck resize2fs debugfs mke2fs tune2fs dumpe2fs resize.f2fs dump.f2fs fsck.f2fs losetup blkid wipefs blockdev; do
@@ -101,7 +102,7 @@ rm -rf "$SYSROOT/usr/share/doc" "$SYSROOT/usr/share/man" "$SYSROOT/usr/share/loc
 find "$SYSROOT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
 missing=""
-for f in usr/bin/busybox usr/bin/python3.12 usr/sbin/e2fsck usr/sbin/resize2fs usr/sbin/debugfs usr/sbin/mke2fs usr/sbin/resize.f2fs usr/sbin/dump.f2fs usr/sbin/losetup usr/bin/zstd usr/bin/tar usr/bin/unshare usr/lib/python3.12; do
+for f in usr/bin/busybox usr/bin/python3.12 usr/sbin/e2fsck usr/sbin/resize2fs usr/sbin/debugfs usr/sbin/mke2fs usr/sbin/resize.f2fs usr/sbin/dump.f2fs usr/sbin/losetup usr/bin/zstd usr/bin/lz4 usr/bin/tar usr/bin/unshare usr/lib/python3.12; do
   [ -e "$SYSROOT/$f" ] || missing="$missing $f"
 done
 [ -z "$missing" ] || fail "sysroot is missing:$missing
