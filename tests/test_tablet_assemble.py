@@ -1003,6 +1003,131 @@ class TabletAssembleUnitTests(unittest.TestCase):
             self.assertTrue(out[32768:36864].startswith(b"TAIL_DAT"))
             self.assertEqual(out[36864:], b"\x00" * (65536 - 36864))
 
+    def test_read_only_volumes_reads_real_apfs_container_without_write(self):
+        import importlib.util, struct, uuid
+        PAGE = 4096
+        spec = importlib.util.spec_from_file_location("apfs_add_volumes_ro_test", V2 / "image/apfs-tools/scripts/apfs-add-volumes.py")
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+
+        def seal_obj(buf: bytearray, oid: int, xid: int, otype: int) -> bytes:
+            struct.pack_into("<QQII", buf, 8, oid, xid, otype, 0)
+            return bytes(tools.seal(buf))
+
+        def build_container_blocks(vol_specs: list[tuple[int, str, int, str]]) -> bytearray:
+            # Blocks: 0=NXSB, 1=desc NXSB, 2=desc CPM, 3=spaceman, 4=reaper, 5=container omap,
+            #         6=omap root leaf, 7+=volume superblocks
+            n_blocks = 12
+            buf = bytearray(n_blocks * PAGE)
+            xid = 10
+
+            # Block 3: spaceman (cb=1, cab=0, ip_bm_size=1, ip_bitmap_offset=block 10)
+            sm = bytearray(PAGE)
+            struct.pack_into("<I", sm, tools.SM_PER_CHUNK, 32768)
+            struct.pack_into("<II", sm, 64, 1, 0)
+            struct.pack_into("<I", sm, tools.SM_DEV_ADDR, 360)
+            struct.pack_into("<Q", sm, 360, 11)  # 1 empty/unused chunk info addr placeholder (not read until bitmaps)
+            struct.pack_into("<Q", sm, tools.SM_IP_COUNT, 1)
+            struct.pack_into("<II", sm, tools.SM_IP_BM_SIZE, 1, 0)
+            struct.pack_into("<QQ", sm, tools.SM_IP_BM_BASE, 9, 9)
+            struct.pack_into("<I", sm, tools.SM_IP_BITMAP_OFFSET, 400)
+            struct.pack_into("<H", sm, 400, 0)
+            buf[3 * PAGE:4 * PAGE] = seal_obj(sm, 0x2, xid, 0x80000005)
+
+            # Block 4: reaper
+            rp = bytearray(PAGE)
+            buf[4 * PAGE:5 * PAGE] = seal_obj(rp, 0x3, xid, 0x80000003)
+
+            # Block 9: internal pool bitmap (1 block); Block 11: empty CIB object
+            buf[9 * PAGE:10 * PAGE] = b"\x00" * PAGE
+            buf[11 * PAGE:12 * PAGE] = seal_obj(bytearray(PAGE), 0x6, xid, tools.OBJECT_TYPE_CIB | tools.OBJ_PHYSICAL)
+
+            # Volume superblocks starting at block 7, mapped by omap leaf at block 6
+            entries = []
+            for i, (vol_oid, vol_name, role, vol_uuid) in enumerate(vol_specs):
+                blk = 7 + i
+                apsb = bytearray(PAGE)
+                apsb[32:36] = b"APSB"
+                struct.pack_into("<I", apsb, tools.APSB_FS_INDEX, i)
+                struct.pack_into("<Q", apsb, tools.APSB_FEATURES, 0x10)
+                struct.pack_into("<H", apsb, tools.APSB_ROLE, role)
+                apsb[tools.APSB_UUID:tools.APSB_UUID + 16] = uuid.UUID(vol_uuid).bytes
+                apsb[tools.APSB_GROUP:tools.APSB_GROUP + 16] = uuid.UUID(vol_specs[-1][3]).bytes
+                nb = vol_name.encode("utf-8")
+                apsb[tools.APSB_NAME:tools.APSB_NAME + len(nb)] = nb
+                buf[blk * PAGE:(blk + 1) * PAGE] = seal_obj(apsb, vol_oid, xid, 0x4000000d)
+                entries.append((vol_oid, xid, 0, PAGE, blk))
+
+            # Block 6: container omap B-tree root leaf
+            leaf = bytearray(PAGE)
+            struct.pack_into("<HHI", leaf, 32, tools.BTNODE_ROOT | tools.BTNODE_FIXED_KV_SIZE, 0, 0)
+            struct.pack_into("<HH", leaf, 40, 0, 128)
+            struct.pack_into("<IIII", leaf, PAGE - 40, 0, 4096, 16, 16)
+            tools.write_leaf(leaf, entries)
+            buf[6 * PAGE:7 * PAGE] = seal_obj(leaf, 0x5, xid, 0x4000000b)
+
+            # Block 5: container omap
+            omap = bytearray(PAGE)
+            struct.pack_into("<Q", omap, 48, 6)
+            buf[5 * PAGE:6 * PAGE] = seal_obj(omap, 0x4, xid, 0x4000000b)
+
+            # Block 2: checkpoint map (maps spaceman oid 0x2 -> blk 3, reaper oid 0x3 -> blk 4)
+            cpm = bytearray(PAGE)
+            struct.pack_into("<II", cpm, 32, tools.CHECKPOINT_MAP_LAST, 2)
+            struct.pack_into("<IIIIQQQ", cpm, 40, 0x80000005, 0, PAGE, 0, 0, 0x2, 3)
+            struct.pack_into("<IIIIQQQ", cpm, 80, 0x80000003, 0, PAGE, 0, 0, 0x3, 4)
+            buf[2 * PAGE:3 * PAGE] = seal_obj(cpm, 0x1, xid, 0x4000000c)
+
+            # Block 0 & 1: NXSB superblock
+            nxsb = bytearray(PAGE)
+            nxsb[32:36] = b"NXSB"
+            struct.pack_into("<IQ", nxsb, 36, PAGE, n_blocks)
+            struct.pack_into("<QQII", nxsb, tools.NX_NEXT_OID, 0x100, xid + 1, 2, 1)
+            struct.pack_into("<q", nxsb, tools.NX_DESC_BASE, 1)
+            struct.pack_into("<IIIIII", nxsb, tools.NX_DESC_NEXT, 0, 0, 1, 2, 0, 0)
+            struct.pack_into("<QQQ", nxsb, tools.NX_SPACEMAN, 0x2, 5, 0x3)
+            struct.pack_into("<I", nxsb, tools.NX_MAX_FS, 4)
+            for idx, (vol_oid, _n, _r, _u) in enumerate(vol_specs):
+                struct.pack_into("<Q", nxsb, tools.NX_FS_OID + 8 * idx, vol_oid)
+            sealed_sb = seal_obj(nxsb, 0x1, xid, 0x80000001)
+            buf[0:PAGE] = sealed_sb
+            buf[1 * PAGE:2 * PAGE] = sealed_sb
+            return buf
+
+        class FakeSysDisk:
+            ISC_BYTES = 12 * PAGE
+            @staticmethod
+            def volume_tools(_mkapfs):
+                return tools
+            @staticmethod
+            def geometry(logical):
+                return ((0, 12 * PAGE), (12 * PAGE, logical - 12 * PAGE))
+
+        with tempfile.TemporaryDirectory(prefix="foxshuo_ro_apfs_") as td:
+            img_path = Path(td) / "disk.img"
+            base_off = 8192
+            isc_buf = build_container_blocks([(0x10, "Recovery", 0x4, "11111111-1111-4111-8111-111111111111")])
+            main_buf = build_container_blocks([
+                (0x20, "Macintosh HD", 0x1, "AAAAAAAA-BBBB-4CCC-8DDD-111111111111"),
+                (0x21, "Preboot", 0x10, "AAAAAAAA-BBBB-4CCC-8DDD-222222222222"),
+                (0x22, "Data", 0x40, "AAAAAAAA-BBBB-4CCC-8DDD-333333333333"),
+            ])
+            raw = bytearray(base_off + len(isc_buf) + len(main_buf))
+            raw[base_off:base_off + len(isc_buf)] = isc_buf
+            raw[base_off + len(isc_buf):] = main_buf
+            img_path.write_bytes(bytes(raw))
+            before = img_path.read_bytes()
+
+            layout = tablet_assemble._read_only_volumes(
+                img_path, base_off, len(isc_buf) + len(main_buf), Path("/bin/true"), FakeSysDisk, V2
+            )
+            self.assertEqual(img_path.read_bytes(), before)
+            self.assertEqual(layout["isc"]["volumes"][0]["uuid"], "11111111-1111-4111-8111-111111111111")
+            mains = {v["role"]: v for v in layout["main"]["volumes"]}
+            self.assertEqual(mains[0x1]["uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-111111111111")
+            self.assertEqual(mains[0x10]["uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-222222222222")
+            self.assertEqual(mains[0x40]["uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-333333333333")
+
 
 if __name__ == "__main__":
     unittest.main()

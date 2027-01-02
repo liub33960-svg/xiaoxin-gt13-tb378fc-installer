@@ -668,6 +668,23 @@ def _read_only_volumes(disk_path: Path, base_offset: int, logical: int, mkapfs: 
         spec.loader.exec_module(grow_mod)
     fletcher64 = grow_mod.fletcher64
 
+    class _ReadOnlySliceView:
+        def __init__(self, fd: int, offset: int, length: int):
+            self.fd = fd
+            self.offset = offset
+            self.length = length
+
+        def __getitem__(self, key):
+            if not isinstance(key, slice) or key.step not in (None, 1):
+                raise TypeError("_ReadOnlySliceView only supports contiguous slices")
+            start, stop, _ = key.indices(self.length)
+            if stop <= start:
+                return b""
+            data = os.pread(self.fd, stop - start, self.offset + start)
+            if len(data) != stop - start:
+                raise AssembleError(f"APFS short read at byte {start}: got {len(data)} of {stop - start} B")
+            return data
+
     class _ReadOnlyImage:
         def __init__(self, offset: int, length: int):
             self.handle = open(disk_path, "rb")
@@ -675,6 +692,7 @@ def _read_only_volumes(disk_path: Path, base_offset: int, logical: int, mkapfs: 
             self.offset = base_offset + offset
             self.length = length
             self.changed: set[int] = set()
+            self.map = _ReadOnlySliceView(self.fd, self.offset, self.length)
 
         def block(self, number: int, kind: int | None = None) -> bytearray:
             if number < 0 or (number + 1) * PAGE > self.length:
