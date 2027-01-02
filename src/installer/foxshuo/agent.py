@@ -37,7 +37,7 @@ from .gpt import GPTError, PartitionTable, read_table, write_table
 from .plan import InstallPlan, PlanError, plan_install, plan_upgrade
 from .store import StoreError, StoreGeometry, StoreWriter, verify_store
 
-AGENT_VERSION = "2.1.0"
+AGENT_VERSION = "2.1.1"
 READ_LIMIT = 2 * 1024 * 1024  # max bytes in one backup_read reply
 HASH_CHUNK = 1 * 1024 * 1024
 
