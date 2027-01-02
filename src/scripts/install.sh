@@ -27,6 +27,14 @@ PORT=""
 BOOT_IMAGE=""
 RELEASE_DIR=""
 WORK_DIR=""
+MACOS_GIB=""
+ERASE_USERDATA=0
+APPLE_MIRROR=""
+PREBUILT_DIR=""
+NO_FLASH_BOOT=0
+FLASH_ONLY=0
+SAVE_BOOT=""
+ALLOW_UNLISTED_FW=0
 SELF_TEST=0
 RELEASE_VERSION="unknown"
 IMAGE_SHA=""
@@ -64,6 +72,14 @@ foxshuoInstaller v2 — 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安�
   -s, --serial S    指定 fastboot 序列号（多设备时必填）
   --port P          平板 installer.img 的 USB 串口设备（默认自动探测 /dev/cu.usbmodem* 或 /dev/ttyACM*）
   --boot-image F    已验证的 96 MiB boot_a 镜像（Python 核心 host-run 在模式 C 需要它）
+  --macos-gib N     模式 A：macOS 分区容量（GiB，>= 64）
+  --erase-userdata  模式 A：若原厂安卓 userdata 已加密无法无损缩容，允许清空重建 userdata
+  --apple-mirror D  Apple IPSW 离线镜像/缓存目录（留空则联网下载）
+  --prebuilt-dir D  本机 prebuilt 包目录（留空自动探测 dist/ 或 out/dist/）
+  --no-flash-boot   只准备系统，先不写 boot_a（配合后续 --flash-only）
+  --flash-only      第二阶段：上传已验证 boot_a 并固化写入（可读取 work-dir 下 boot_a-pending.img）
+  --save-boot F     配合 --no-flash-boot 保存生成的 boot_a 镜像路径
+  --allow-unlisted-firmware  允许使用未收录的原厂固件指纹
   --self-test       运行脚本内置自测（不接触设备/网络）
   -h, --help        显示本帮助
 
@@ -93,6 +109,18 @@ parse_args() {
       --port=*)      PORT="${1#--port=}"; shift ;;
       --boot-image)  [ $# -ge 2 ] || die "--boot-image 需要一个值" 2; BOOT_IMAGE="$2"; shift 2 ;;
       --boot-image=*) BOOT_IMAGE="${1#--boot-image=}"; shift ;;
+      --macos-gib)   [ $# -ge 2 ] || die "--macos-gib 需要一个整数" 2; MACOS_GIB="$2"; shift 2 ;;
+      --macos-gib=*) MACOS_GIB="${1#--macos-gib=}"; shift ;;
+      --erase-userdata) ERASE_USERDATA=1; shift ;;
+      --apple-mirror) [ $# -ge 2 ] || die "--apple-mirror 需要一个目录" 2; APPLE_MIRROR="$2"; shift 2 ;;
+      --apple-mirror=*) APPLE_MIRROR="${1#--apple-mirror=}"; shift ;;
+      --prebuilt-dir) [ $# -ge 2 ] || die "--prebuilt-dir 需要一个目录" 2; PREBUILT_DIR="$2"; shift 2 ;;
+      --prebuilt-dir=*) PREBUILT_DIR="${1#--prebuilt-dir=}"; shift ;;
+      --no-flash-boot) NO_FLASH_BOOT=1; shift ;;
+      --flash-only)  FLASH_ONLY=1; shift ;;
+      --save-boot)   [ $# -ge 2 ] || die "--save-boot 需要一个路径" 2; SAVE_BOOT="$2"; shift 2 ;;
+      --save-boot=*) SAVE_BOOT="${1#--save-boot=}"; shift ;;
+      --allow-unlisted-firmware) ALLOW_UNLISTED_FW=1; shift ;;
       --self-test)   SELF_TEST=1; shift ;;
       -h|--help)     usage; exit 0 ;;
       *)             die "未知参数 unknown option: $1（用 --help 查看用法）" 2 ;;
@@ -204,9 +232,10 @@ device_problems() {
     *TB378FC*) ;;
     *) printf '%s\n' "机型不匹配: 需要 TB378FC，检测到 '${product:-<空>}'" ;;
   esac
-  if [ "$slot" != "a" ]; then
-    printf '%s\n' "当前槽位不是 a (current-slot=${slot:-<空>})；本工具只写入 slot a，绝不切换 slot b"
-  fi
+  case "$slot" in
+    a|b) ;;
+    *) printf '%s\n' "当前槽位异常 (current-slot=${slot:-<空>})；需要 a 或 b" ;;
+  esac
   if [ "$unlocked" != "yes" ]; then
     printf '%s\n' "Bootloader 未解锁 (unlocked=${unlocked:-<空>})；请先解锁并确认已备份"
   fi
@@ -256,6 +285,9 @@ check_device_real() { # returns 0 if ok, prints problems
     return 1
   fi
   say "  设备检查通过: product=$product current-slot=$slot unlocked=$unlocked battery=${battery:-unknown}"
+  if [ "$slot" = "b" ]; then
+    say "  [提示] 当前活动槽位为 b；本安装器只写 boot_a，不影响槽位 b。"
+  fi
   return 0
 }
 
@@ -346,14 +378,22 @@ run_real() {
   local py pkg
   py="$(command -v python3 2>/dev/null || true)"
   pkg="$(find_python_pkg 2>/dev/null || true)"
-  if [ -n "$py" ] && [ -n "$pkg" ] && { [ -n "$BOOT_IMAGE" ] || [ "$MODE" != "C" ]; }; then
+  if [ -n "$py" ] && [ -n "$pkg" ] && { [ -n "$BOOT_IMAGE" ] || [ "$MODE" != "C" ] || [ "$FLASH_ONLY" = 1 ]; }; then
     say "[3/4] 连接平板串口代理并执行模式 $MODE（host-run）..."
-    local hr_args=(--mode "$MODE" --work-dir "$session")
+    local hr_args=(--mode "$MODE" --work-dir "$session" --wait 60)
     [ -z "$PORT" ] || hr_args+=(--port "$PORT")
     [ -z "$BOOT_IMAGE" ] || hr_args+=(--boot-image "$BOOT_IMAGE")
     [ "$DEBUG_BUILD" != 1 ] || hr_args+=(--debug)
+    [ -z "$MACOS_GIB" ] || hr_args+=(--macos-gib "$MACOS_GIB")
+    [ "$ERASE_USERDATA" != 1 ] || hr_args+=(--erase-userdata)
+    [ -z "$APPLE_MIRROR" ] || hr_args+=(--apple-mirror "$APPLE_MIRROR")
+    [ -z "$PREBUILT_DIR" ] || hr_args+=(--prebuilt-dir "$PREBUILT_DIR")
+    [ "$NO_FLASH_BOOT" != 1 ] || hr_args+=(--no-flash-boot)
+    [ "$FLASH_ONLY" != 1 ] || hr_args+=(--flash-only)
+    [ -z "$SAVE_BOOT" ] || hr_args+=(--save-boot "$SAVE_BOOT")
+    [ "$ALLOW_UNLISTED_FW" != 1 ] || hr_args+=(--allow-unlisted-firmware)
     PYTHONPATH="$pkg" "$py" -m foxshuo host-run "${hr_args[@]}" \
-      || warn "host-run 未能完成（详见上方输出）；平板端若仍在运行，请按其屏幕提示处理"
+      || warn "host-run 未能完成（详见上方输出）；平板若仍在安装器界面可加 --port / --wait 60 重试；如报 userdata_unknown 请加 --erase-userdata"
     say "[4/4] 备份与日志位于: $session"
     deskflow_guidance
     return 0
@@ -391,7 +431,9 @@ self_test() {
   _check "reject unknown option"  "$( (parse_args --bogus) >/dev/null 2>&1; [ $? -eq 2 ] && echo 0 || echo 1 )"
   _check "good device passes"    "$(_eq "$(device_problems TB378FC a yes 55)" "")"
   _check "wrong product fails"   "$(_has "$(device_problems TB378XX a yes 55)" "机型不匹配")"
-  _check "slot b refused"        "$(_has "$(device_problems TB378FC b yes 55)" "当前槽位不是 a")"
+  _check "slot b passes"         "$(_eq "$(device_problems TB378FC b yes 55)" "")"
+  _check "invalid slot refused"  "$(_has "$(device_problems TB378FC c yes 55)" "当前槽位异常")"
+  _check "new host flags parsed" "$( (MACOS_GIB=""; ERASE_USERDATA=0; parse_args --mode A --macos-gib 160 --erase-userdata --allow-unlisted-firmware; [ "$MACOS_GIB" = 160 ] && [ "$ERASE_USERDATA" = 1 ] && [ "$ALLOW_UNLISTED_FW" = 1 ]) 2>/dev/null; [ $? -eq 0 ] && echo 0 || echo 1 )"
   _check "locked refused"        "$(_has "$(device_problems TB378FC a no 55)" "Bootloader 未解锁")"
   _check "low battery refused"   "$(_has "$(device_problems TB378FC a yes 12)" "电量过低")"
   _check "unknown battery ok"    "$(_eq "$(device_problems TB378FC a yes "")" "")"

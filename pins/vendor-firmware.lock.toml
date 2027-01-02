@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Binary members are staged locally under firmware/vendor/zhiyu/ via tools/extract-zuxos-fw.py
 # from the user's own Lenovo TB378FC device or stock ZUXOS ROM (NEVER committed to git).
-release = "TB378_ZUXOS_2.0.10.278"
+release = "TB378_ZUXOS_2.0.10.320"
 stock_license = "LicenseRef-Lenovo-ZUXOS-Stock"
 stock_license_note = "Original vendor firmware extracted locally from Lenovo TB378FC stock ZUXOS images. Not distributed in this repository."
 
@@ -91,7 +91,10 @@ image = "super_7.img"
 member = "/firmware/gen80000_zap.mbn"
 size = 12088
 sha256 = "d1495cb14cdf8baa009803285282f9298f433fe306569480ed9870a8f39cd656"
-sha256_alt = ["7003ccee821a7e5b991e28e5eff7d8a03cf3f2316ce01f871c30f987d079e237"]
+sha256_alt = [
+  "7003ccee821a7e5b991e28e5eff7d8a03cf3f2316ce01f871c30f987d079e237",
+  "b6938afb1b4b464329abed06088d110d28c8a5ca9120af42ce819ac39c12ca32",
+]
 license = "LicenseRef-Lenovo-ZUXOS-Stock"
 
 [[file]]
@@ -100,7 +103,10 @@ image = "super_7.img"
 member = "/firmware/vpu35_4v.mbn"
 size = 2409160
 sha256 = "38a2a23c137efc3d6a7b711983cd059d886c0c5f5cce080a95b31bd224473655"
-sha256_alt = ["2f3a730246155072f45ea30b040f702f1a6e634f8fe26408158ea705863093fe"]
+sha256_alt = [
+  "2f3a730246155072f45ea30b040f702f1a6e634f8fe26408158ea705863093fe",
+  "d5b9c24cc16edeb2e697deb8c43f10196dacde58ceb4b7dc753457b7eb194a20",
+]
 license = "LicenseRef-Lenovo-ZUXOS-Stock"
 
 [[file]]

@@ -247,7 +247,7 @@ def cmd_agent_serve(args):
         device["product"] = args.product
     from . import fsresize
     fs_resizer = None if args.no_fs_resizer else fsresize.make_resizer(
-        args.userdata_node, extra_nodes=(board.disk,), metadata_node=args.metadata_node)
+        args.userdata_node, extra_nodes=(args.disk, board.disk), metadata_node=args.metadata_node)
     vendor_extents = None
     if args.vendor_extents:
         vendor_extents = []
@@ -350,11 +350,13 @@ def cmd_sim(args):
         store = None
         if args.mode.upper() in ("A", "B") and not args.no_store:
             store = _empty_store_factory(board)
-        result = session.run(args.mode, store=store, boot_image=boot_image, macos_gib=args.macos_gib,
-                             debug=args.debug, system_uuid=args.system_uuid, dry_run=args.dry_run,
-                             userdata_used_bytes=args.userdata_used_bytes,
-                             userdata_fs=args.userdata_fs,
-                             flash_boot=not args.no_flash_boot)
+        sim_kwargs = dict(store=store, boot_image=boot_image, macos_gib=args.macos_gib,
+                          debug=args.debug, system_uuid=args.system_uuid, dry_run=args.dry_run,
+                          userdata_used_bytes=args.userdata_used_bytes,
+                          userdata_fs=args.userdata_fs, erase_userdata=args.erase_userdata,
+                          allow_unlisted_firmware=args.allow_unlisted_firmware,
+                          flash_boot=not args.no_flash_boot)
+        result = session.run(args.mode, **_session_run_kwargs(session.run, sim_kwargs))
         if result.get("pending_boot") and args.confirm_flash:
             print("【免刷验证】boot_a 尚未写入；模拟 fastboot boot 验证通过、用户确认后继续固化 ...",
                   file=sys.stderr)
@@ -454,7 +456,8 @@ def cmd_host_run(args):
     try:
         channel = open_channel(args.port, timeout=args.timeout, wait=args.wait)
     except SerialError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}\n提示：若平板仍在 installer.img 界面但未枚举出串口，请重插线并加 --wait 60 / --port 重试。",
+              file=sys.stderr)
         return 4
     rc = 0
     try:
@@ -468,8 +471,11 @@ def cmd_host_run(args):
                 return 3
             if state in ("new", "inspected", "planned"):
                 # Across a tablet reboot (after `fastboot boot` test), re-validate store & backup via mode C.
-                res = session.run("C", boot_image=boot_image, debug=args.debug,
-                                  system_uuid=args.system_uuid, flash_boot=True)
+                flash_kw = dict(boot_image=boot_image, debug=args.debug,
+                                system_uuid=args.system_uuid, flash_boot=True,
+                                allow_existing_backup=True,
+                                allow_unlisted_firmware=bool(args.allow_unlisted_firmware))
+                res = session.run("C", **_session_run_kwargs(session.run, flash_kw))
                 result = dict(mode="C", phase="flash", boot=res.get("boot"), final=res.get("final"))
             else:
                 out = session.flash_boot(boot_image)
@@ -481,7 +487,8 @@ def cmd_host_run(args):
                               userdata_fs=args.userdata_fs, erase_userdata=args.erase_userdata,
                               flash_boot=not args.no_flash_boot,
                               apple_mirror=args.apple_mirror or "",
-                              prebuilt_dir=args.prebuilt_dir or "")
+                              prebuilt_dir=args.prebuilt_dir or "",
+                              allow_unlisted_firmware=bool(args.allow_unlisted_firmware))
             result = session.run(mode, **_session_run_kwargs(session.run, run_kwargs))
             result["phase"] = "dry-run" if args.dry_run else "prepare"
             if result.get("pending_boot") and args.save_boot:
@@ -701,6 +708,8 @@ def build_parser():
     s.add_argument("--system-uuid")
     s.add_argument("--userdata-used-bytes", type=int)
     s.add_argument("--userdata-fs", choices=("ext4", "f2fs"))
+    s.add_argument("--erase-userdata", action="store_true")
+    s.add_argument("--allow-unlisted-firmware", action="store_true")
     s.add_argument("--debug", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--no-store", action="store_true", help="skip the store upload in modes A/B (boot-only simulation)")
@@ -733,6 +742,8 @@ def build_parser():
     s.add_argument("--userdata-fs", choices=("ext4", "f2fs"))
     s.add_argument("--erase-userdata", action="store_true",
                    help="mode A: confirm wiping encrypted Android userdata + metadata so Android reformats on next boot")
+    s.add_argument("--allow-unlisted-firmware", action="store_true",
+                   help="accept extracted stock firmware builds whose SHA-256 digests are not yet pinned")
     s.add_argument("--chunk", type=int, default=1024 * 1024)
     s.add_argument("--timeout", type=float, default=60.0, help="per-read serial timeout in seconds")
     s.add_argument("--wait", type=float, default=0.0, help="seconds to wait for the serial port to appear")

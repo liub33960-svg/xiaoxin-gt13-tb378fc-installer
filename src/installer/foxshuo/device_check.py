@@ -52,8 +52,24 @@ def verify_protected(table: PartitionTable, board: Board) -> List[str]:
             diffs.append(f"partition {want.number} name {got.name!r} != {want.name!r}")
         if (got.first, got.last) != (want.first, want.last):
             diffs.append(f"partition {want.number} ({want.name}) span {got.first}-{got.last} != {want.first}-{want.last}")
-        if got.type_guid != want.type_guid:
+        if got.type_guid not in want.accepted_type_guids:
             diffs.append(f"partition {want.number} ({want.name}) type {got.type_guid} != {want.type_guid}")
+    # Qualcomm ABL swaps Type GUIDs of paired slot partitions (vbmeta_system_a/b, dataext_a/b)
+    # when active slot switches; verify each swap pair keeps distinct paired GUIDs without partial corruption.
+    slot_states: set[bool] = set()
+    seen_swap_guids: dict[str, set[str]] = {}
+    for want in board.protected:
+        if not want.alt_type_guid:
+            continue
+        got = by_number.get(want.number)
+        if got is not None and got.type_guid in want.accepted_type_guids:
+            slot_states.add(got.type_guid == want.alt_type_guid)
+            pair_key = tuple(sorted(want.accepted_type_guids))
+            seen_swap_guids.setdefault(str(pair_key), set()).add(got.type_guid)
+    if len(slot_states) > 1 or any(len(g) != 2 for g in seen_swap_guids.values() if len(seen_swap_guids) > 0):
+        # Only complain about missing distinct pair partner if both partitions in the pair were present without basic diffs.
+        if not diffs:
+            diffs.append("paired slot partition type GUIDs are partially swapped or duplicated (inconsistent A/B slot state)")
     # no extra partition may sit inside the protected window [LBA 6, protected[-1].last]
     window_end = board.protected[-1].last
     for number, entry in table.numbered():

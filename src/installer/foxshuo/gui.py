@@ -46,7 +46,19 @@ HOST = "127.0.0.1"
 ALLOWED_MODES = ("A", "B", "C")
 TOP_KEYS = frozenset({"mode", "demo", "auto", "options", "ack_write"})
 OPTION_KEYS = frozenset({"readonly_check", "verify_first", "port", "boot_image", "work_dir", "macos_gib",
-                         "apple_mirror", "prebuilt_dir"})
+                         "apple_dir", "apple_mirror", "prebuilt_dir",
+                         "erase_userdata", "allow_unlisted_firmware"})
+PHASE_MESSAGES = {
+    "inspect": "正在检查设备和方案", "prebuilt": "正在校验 prebuilt 构建资产",
+    "apple_download": "正在获取 Apple 恢复镜像", "backup": "正在备份分区表和引导",
+    "gpt": "正在准备分区空间", "transfer": "正在下载/传输系统镜像",
+    "store": "正在准备 macOS 系统盘", "assemble": "正在平板内合成 macOS 系统",
+    "decrypt": "正在解密 Apple 系统镜像", "prepare": "正在提取与整理系统文件",
+    "system_disk": "正在写入 iBoot 系统卷", "project": "正在注入硬件驱动与固件",
+    "kc_adt": "正在构建内核集合与设备树", "seal": "正在封印系统快照",
+    "boot_pull": "正在拉取待验证的引导镜像", "pending": "已暂停：等待免刷验证确认",
+    "boot": "正在写入 boot_a 引导", "finalize": "正在执行最终校验",
+}
 MAX_BODY = 64 * 1024
 MAX_GIB = 1024
 MIN_GIB = 64
@@ -117,9 +129,18 @@ def validate_run_request(payload, *, demo_only: bool = False) -> dict:
         if not isinstance(value, bool):
             raise BadRequest("bad_option", f"{key} 只能是开或关", "请刷新页面后重试。")
         out[key] = value
+    for key in ("erase_userdata", "allow_unlisted_firmware"):
+        value = opts.get(key, False)
+        if not isinstance(value, bool):
+            raise BadRequest("bad_option", f"{key} 只能是开或关", "请刷新页面后重试。")
+        out[key] = value
+    if out["erase_userdata"] and mode != "A":
+        raise BadRequest("bad_option", "只有模式 A 允许清空 userdata",
+                         "模式 B 和模式 C 严禁清空用户数据。")
     out["port"] = _clean_text(opts.get("port"), "串口", 200, allow_empty=True)
     out["boot_image"] = _clean_text(opts.get("boot_image"), "引导镜像路径", 4096, allow_empty=True)
     out["work_dir"] = _clean_text(opts.get("work_dir"), "工作目录", 4096, allow_empty=True)
+    out["apple_dir"] = _clean_text(opts.get("apple_dir"), "Apple 镜像目录", 4096, allow_empty=True)
     out["apple_mirror"] = _clean_text(opts.get("apple_mirror"), "Apple 离线镜像目录", 4096, allow_empty=True)
     out["prebuilt_dir"] = _clean_text(opts.get("prebuilt_dir"), "prebuilt 包目录", 4096, allow_empty=True)
     gib = opts.get("macos_gib")
@@ -225,14 +246,19 @@ def friendly_error(exc: BaseException) -> dict:
     elif code == "userdata_unknown":
         title = "无法在不丢失安卓数据的前提下无损缩小"
         hint = ("TB378FC 原厂安卓默认开启了硬件元数据加密（wrappedkey_v0），无法从外部无损缩放 userdata；"
-                "如需全新分盘安装模式 A，请在命令行确认 --erase-userdata 清空安卓数据重建，"
-                "或如果平板已有 macOS 分区请选择模式 B（不改动安卓）。")
+                "如需全新分盘安装模式 A，请在“macOS 容量设置”卡片勾选“允许清空已加密的 Android userdata”（或命令行加 --erase-userdata）；"
+                "若平板已有 macOS 分区请选择模式 B。")
     elif code == "plan_failed":
         title = "当前设备状态不适合这个安装模式"
-        hint = "模式 B 需要平板上已经装过我们的 macOS 双系统；首次安装请先选择模式 A。"
+        if any(tok in low for tok in ("dual", "macos", "mode b", "mode c")):
+            hint = "模式 B / C 需要平板上已经存在我们的 macOS 分区；首次安装请先选择模式 A。"
+        elif any(tok in low for tok in ("space", "shrink", "userdata", "too large", "too small")):
+            hint = "剩余可用空间不足或所选 macOS 容量超出安全上限，请调小 macOS 容量（或清理安卓空间）后重试。"
+        else:
+            hint = f"请检查设备状态与所选模式是否匹配（详情：{exc.message}）。"
     elif "not found" in low and ("serial" in low or "port" in low):
         title = "没有找到平板"
-        hint = "请检查 USB 数据线，确认平板已经启动到安装器界面，然后点“刷新检测”。"
+        hint = "请检查 USB 数据线，确认平板已启动到 installer.img（若刚做完 fastboot boot 测试，请重进 Fastboot 执行 fastboot boot installer.img 打开串口后再点“刷新检测”或继续）。"
     elif "multiple serial" in low:
         title = "发现了多个串口，不知道该用哪一个"
         hint = "展开“高级选项”，在“串口”里手动选择属于你平板的那一个。"
@@ -889,7 +915,6 @@ class GuiController:
             runtime = self._pending_demo
             self._pending_demo = None
             pending_boot = self._pending_boot_path
-            self._pending_boot_path = None
             self._stop.clear()
         if req["demo"]:
             if runtime is None:
@@ -981,8 +1006,9 @@ class GuiController:
         """Progress callback for real runs (no artificial pacing)."""
         step = PHASE_STEP.get(phase, 1)
         percent = STEP_BASE[step] + min(1.0, max(0.0, fraction)) * STEP_SPAN[step]
+        msg = PHASE_MESSAGES.get(phase, STEP_TITLES.get(step, "正在处理"))
         with self._lock:
-            job.update(step=step, percent=int(min(100, max(job.get("percent", 0), percent))))
+            job.update(step=step, percent=int(min(100, max(job.get("percent", 0), percent))), message=msg)
             if detail:
                 job["detail"] = detail
 
@@ -1154,15 +1180,28 @@ class GuiController:
         channel = None
         try:
             if pending_boot is None or not Path(pending_boot).is_file():
+                base_work = Path(req["options"].get("work_dir") or (Path.cwd() / "foxshuo-backup")).expanduser()
+                candidates = sorted(base_work.glob("*/boot_a-pending.img"),
+                                    key=lambda p: p.stat().st_mtime, reverse=True) if base_work.is_dir() else []
+                if candidates:
+                    pending_boot = candidates[0]
+            if pending_boot is None or not Path(pending_boot).is_file():
                 raise BadRequest("pending_boot_missing", "找不到待验证的引导镜像",
-                                 "请重新开始安装或使用 CLI `--flash-only` 指定镜像文件。")
+                                 "请重新开始安装或使用 CLI `--flash-only --boot-image` 指定镜像文件。")
             boot_bytes = Path(pending_boot).read_bytes()
             channel, session = self._open_real_session(req, job, work_mode=req["mode"])
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
-            # Run lightweight mode C so flashing works cleanly across tablet reboots (after fastboot boot test)
-            # without re-running 15 GiB APFS assembly or failing plan("A") on already-partitioned disks.
-            result = session.run("C", boot_image=boot_bytes, flash_boot=True, progress=progress)
-            self._finish(job, self._result_summary("C", result),
+            status = session.call("status")
+            state = status.get("state")
+            if state in ("new", "inspected", "planned"):
+                # Across a tablet reboot (after `fastboot boot` test), re-validate store & backup via mode C.
+                flash_kw = dict(boot_image=boot_bytes, flash_boot=True, allow_existing_backup=True, progress=progress)
+                result = session.run("C", **_session_run_kwargs(session.run, flash_kw))
+            else:
+                result = session.flash_boot(boot_bytes, progress=progress)
+            with self._lock:
+                self._pending_boot_path = None
+            self._finish(job, self._result_summary(req["mode"], result),
                          ["免刷验证确认通过，引导已固化到 boot_a 并回读校验"])
         except Exception as exc:
             self._fail(job, exc)
@@ -1183,10 +1222,16 @@ class GuiController:
             channel, session = self._open_real_session(req, job, work_mode=req["mode"] if write else None)
             workdir = session.workdir
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
+            dir_opt = (opts.get("apple_dir") or "").strip()
             mirror_opt = (opts.get("apple_mirror") or "").strip()
-            chosen_apple_dir = Path(mirror_opt).expanduser() if mirror_opt else self._current_apple_dir()
+            chosen_apple_dir = (
+                Path(dir_opt).expanduser() if dir_opt
+                else (Path(mirror_opt).expanduser() if mirror_opt else self._current_apple_dir())
+            )
             kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress,
                           macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
+                          erase_userdata=bool(opts.get("erase_userdata")) if req["mode"] == "A" else False,
+                          allow_unlisted_firmware=bool(opts.get("allow_unlisted_firmware")),
                           apple_dir=chosen_apple_dir,
                           apple_mirror=mirror_opt,
                           prebuilt_dir=opts.get("prebuilt_dir") or "")
@@ -1205,8 +1250,10 @@ class GuiController:
                         saved.write_bytes(boot_image)
                     except OSError:
                         saved = None
-                detail = ("引导还没有写入（安全）。请先在电脑上用 fastboot boot 测试引导镜像，"
-                          "确认平板能进系统后，再点下方按钮继续固化引导。")
+                detail = ("引导还没有写入（安全）。请按 3 步完成免刷验证："
+                          "① 关机进 Fastboot，用 fastboot boot 测试引导镜像能否进系统；"
+                          "② 测试通过后重进 Fastboot，执行 fastboot boot installer.img 重连串口；"
+                          "③ 回到本页点下方确认按钮固化引导。")
                 if saved is not None:
                     detail += f" 已保存一份到：{saved}"
                 elif boot_image is None:
@@ -1222,8 +1269,13 @@ class GuiController:
                 self._finish(job, self._result_summary(req["mode"], result),
                              ["真实备份已保存到工作目录", "引导写入并回读校验通过"])
             else:
-                summary = summarize_plan(req["mode"], result.get("plan") or {})
+                plan_obj = result.get("plan") or {}
+                summary = summarize_plan(req["mode"], plan_obj)
                 result_payload = dict(mode=req["mode"], dry_run=True)
+                if plan_obj.get("requires_erase_userdata"):
+                    result_payload["requires_erase_userdata"] = True
+                    if not opts.get("erase_userdata"):
+                        summary.append("注意：检测到 Android userdata 已加密，无法无损测量已用空间；如需正式写入模式 A，请先在容量卡片勾选“允许清空 Android userdata”。")
                 cap = capacity_summary(result)
                 if cap:
                     result_payload["capacity"] = cap

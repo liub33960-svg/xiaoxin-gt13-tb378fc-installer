@@ -86,6 +86,7 @@ class HostSession:
     def plan(self, mode: str, *, macos_gib: int | None = None, debug: bool = False,
              system_uuid: str | None = None, userdata_used_bytes: int | None = None,
              userdata_fs: str | None = None, erase_userdata: bool = False,
+             estimate_only: bool = False,
              min_keep_gib: int | None = None, margin_bytes: int | None = None) -> dict:
         mode = str(mode).upper()
         if mode not in ("A", "B", "C"):
@@ -101,6 +102,8 @@ class HostSession:
             params["userdata_fs"] = userdata_fs
         if erase_userdata:
             params["erase_userdata"] = True
+        if estimate_only:
+            params["estimate_only"] = True
         if min_keep_gib is not None:
             params["min_keep_gib"] = int(min_keep_gib)
         if margin_bytes is not None:
@@ -385,7 +388,8 @@ class HostSession:
             userdata_used_bytes: int | None = None, userdata_fs: str | None = None,
             erase_userdata: bool = False, key_pem: str | bytes | None = None,
             min_keep_gib: int | None = None, margin_bytes: int | None = None,
-            flash_boot: bool = True, apple_dir: str | Path | None = None,
+            flash_boot: bool = True, allow_existing_backup: bool = False,
+            apple_dir: str | Path | None = None,
             apple_mirror: str | Path | None = None, prebuilt_dir: str | Path | None = None,
             account: dict | None = None, allow_unlisted_firmware: bool = False, progress=None) -> dict:
         """Run one complete mode A / B / C transaction (or a read-only dry run).
@@ -402,6 +406,31 @@ class HostSession:
         emit = progress or (lambda *_a, **_k: None)
         on_tablet_assemble = (mode in ("A", "B") and store is None and boot_image is None and not dry_run)
         staged_uploads: dict[str, Path] | None = None
+
+        self.log(f"== mode {mode} ==")
+        emit("inspect", 0.0, "正在连接平板并读取设备信息")
+        hello = self.hello()
+        emit("inspect", 0.35, "正在检查分区表与设备状态")
+        inspection = self.inspect()
+        if not inspection.get("ok"):
+            raise SessionError("device check failed: " + "; ".join(inspection.get("problems") or []))
+        emit("inspect", 0.6, "正在计算安全的安装方案")
+        plan = self.plan(mode, macos_gib=macos_gib, debug=debug, system_uuid=system_uuid,
+                         userdata_used_bytes=userdata_used_bytes, userdata_fs=userdata_fs,
+                         erase_userdata=erase_userdata,
+                         estimate_only=bool(dry_run and mode == "A" and not erase_userdata and userdata_used_bytes is None),
+                         min_keep_gib=min_keep_gib, margin_bytes=margin_bytes)
+        boot_check = None
+        if boot_image is not None:
+            emit("inspect", 0.85, "正在验证引导镜像的完整性与签名")
+            check = verify_boot_a(boot_image, key_pem=key_pem, debug=debug, system_uuid=system_uuid)
+            boot_check = dict(ok=check["ok"], problems=check["problems"])
+            if not check["ok"]:
+                raise SessionError("boot_a image rejected: " + "; ".join(check["problems"]))
+        emit("inspect", 1.0, "设备检查与方案生成通过")
+        if dry_run:
+            return dict(dry_run=True, mode=mode, hello=hello, inspect=inspection, plan=plan,
+                        boot_check=boot_check)
         if on_tablet_assemble:
             pdir = self._resolve_prebuilt_dir(prebuilt_dir)
             emit("prebuilt", 0.0, "正在校验本地预编译包")
@@ -416,30 +445,6 @@ class HostSession:
             emit("apple_download", 0.0, "正在准备 Apple macOS 镜像输入")
             apple_files = apple_fetch.fetch_apple_inputs(cache_dir, mirror=mirror_path, progress=progress)
             staged_uploads = {**apple_files, **prebuilt_files}
-
-        self.log(f"== mode {mode} ==")
-        emit("inspect", 0.0, "正在连接平板并读取设备信息")
-        hello = self.hello()
-        emit("inspect", 0.35, "正在检查分区表与设备状态")
-        inspection = self.inspect()
-        if not inspection.get("ok"):
-            raise SessionError("device check failed: " + "; ".join(inspection.get("problems") or []))
-        emit("inspect", 0.6, "正在计算安全的安装方案")
-        plan = self.plan(mode, macos_gib=macos_gib, debug=debug, system_uuid=system_uuid,
-                         userdata_used_bytes=userdata_used_bytes, userdata_fs=userdata_fs,
-                         erase_userdata=erase_userdata, min_keep_gib=min_keep_gib,
-                         margin_bytes=margin_bytes)
-        boot_check = None
-        if boot_image is not None:
-            emit("inspect", 0.85, "正在验证引导镜像的完整性与签名")
-            check = verify_boot_a(boot_image, key_pem=key_pem, debug=debug, system_uuid=system_uuid)
-            boot_check = dict(ok=check["ok"], problems=check["problems"])
-            if not check["ok"]:
-                raise SessionError("boot_a image rejected: " + "; ".join(check["problems"]))
-        emit("inspect", 1.0, "设备检查与方案生成通过")
-        if dry_run:
-            return dict(dry_run=True, mode=mode, hello=hello, inspect=inspection, plan=plan,
-                        boot_check=boot_check)
         if not on_tablet_assemble and boot_image is None:
             raise SessionError(f"mode {mode} needs a boot_a image")
         if mode in ("A", "B") and not on_tablet_assemble:
@@ -451,7 +456,7 @@ class HostSession:
         else:
             bitmap, segments = None, None
         emit("backup", 0.0, "开始完整备份（分区表与引导）")
-        backup = self.backup(progress=progress)
+        backup = self.backup(allow_existing=allow_existing_backup, progress=progress)
         emit("backup", 1.0, "备份完成并已校验")
         if mode == "A":
             emit("gpt", 0.0, "正在无损缩小安卓数据分区并写入新分区表")

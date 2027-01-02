@@ -93,6 +93,7 @@ class TabletAgent:
         self.debug = False
         self.system_uuid: str | None = None
         self.userdata_fs: str | None = None
+        self._estimate_only: bool = False
         self._plan_fingerprint = None
         self._entries: list | None = None
         self._acked: dict = {}
@@ -319,6 +320,8 @@ class TabletAgent:
             self.info = inspect_table(table, self.board)
         self.table = table
         warnings: list[str] = []
+        requires_erase_userdata = False
+        estimate_only = False
         if mode == "A":
             used = params.get("userdata_used_bytes")
             fs = params.get("userdata_fs")
@@ -330,6 +333,11 @@ class TabletAgent:
                 if probe["fs"] == "unknown":
                     if bool(params.get("erase_userdata", False)):
                         used, fs = 0, "wipe"
+                        requires_erase_userdata = True
+                    elif bool(params.get("estimate_only", False)):
+                        used, fs = 0, "wipe"
+                        requires_erase_userdata = True
+                        estimate_only = True
                     else:
                         raise AgentError("userdata_unknown",
                                          "cannot determine userdata usage on the tablet "
@@ -349,6 +357,7 @@ class TabletAgent:
                 raise AgentError("plan_failed", str(exc))
             self.plan = plan
             self.userdata_fs = fs
+            self._estimate_only = estimate_only
             self.geometry = StoreGeometry(plan.macos.size_bytes(self.board.sector_bytes))
             self.macos_first = plan.macos.first
             warnings.extend(plan.warnings)
@@ -360,6 +369,7 @@ class TabletAgent:
                               old_last=plan.userdata_old.last, new_last=plan.userdata_new.last,
                               new_bytes=plan.userdata_new.size_bytes(self.board.sector_bytes)),
                 required_keep_bytes=plan.required_keep_bytes, max_macos_gib=plan.max_macos_gib,
+                requires_erase_userdata=requires_erase_userdata,
                 shrink=plan.shrink)
         else:
             try:
@@ -429,6 +439,9 @@ class TabletAgent:
         self._require_backup()
         if self._gpt_applied:
             raise AgentError("state_error", "partition table already written")
+        if self._estimate_only:
+            raise AgentError("userdata_unknown",
+                             "encrypted Android userdata requires erase_userdata=true before writing GPT")
         plan = self.plan
         assert isinstance(plan, InstallPlan)
         if self.fs_resizer is None:
@@ -641,8 +654,8 @@ class TabletAgent:
         assert self.geometry is not None
         first_byte = self.geometry.first_page_block * self.geometry.page
         pbytes = self.geometry.partition_bytes
-        reserve_scratch = 24 * (1 << 30)
-        workspace_cap = 40 * (1 << 30)
+        reserve_scratch = 31 * (1 << 30)
+        workspace_cap = 36 * (1 << 30)
         workspace = min(workspace_cap, pbytes - first_byte - reserve_scratch)
         workspace = (workspace // (4 * (1 << 20))) * (4 * (1 << 20))
         if workspace < 24 * (1 << 30) or pbytes - first_byte - workspace < 20 * (1 << 30):
@@ -910,6 +923,7 @@ class TabletAgent:
         assemble_fn = self.assembler or tablet_assemble.assemble_on_tablet
 
         try:
+            extra_kw = {"allow_unlisted_firmware": True} if bool(params.get("allow_unlisted_firmware", False)) else {}
             res = assemble_fn(
                 disk=self.disk,
                 macos_first_sector=self.macos_first,
@@ -925,6 +939,7 @@ class TabletAgent:
                 account=account,
                 detach_scratch=self._detach_scratch,
                 boot_out_dir=boot_out_dir,
+                **extra_kw,
             )
         except (tablet_assemble.AssembleError, SystemExit) as exc:
             raise AgentError("assemble_failed", str(exc))

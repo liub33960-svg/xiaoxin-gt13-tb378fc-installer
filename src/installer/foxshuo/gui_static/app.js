@@ -82,10 +82,8 @@
 
   function renderApple(apple) {
     const dirInput = $("#opt-apple-dir");
-    const mirrorInput = $("#opt-apple-mirror");
     if (dirInput && !state.appleDirEdited && document.activeElement !== dirInput && apple.dir) {
       dirInput.value = apple.dir;
-      if (mirrorInput && !mirrorInput.value) mirrorInput.value = apple.dir;
     }
     const st = apple.status || {};
     const job = apple.job || null;
@@ -351,6 +349,12 @@
         renderGibUI();
       }
     }
+    if (job && job.result && job.result.requires_erase_userdata) {
+      const capEl = $("#gib-capacity");
+      if (capEl && !$("#opt-erase-userdata")?.checked) {
+        capEl.textContent += "（检测到 Android userdata 已加密：正式写入前请勾选下方“允许清空已加密的 Android userdata”）";
+      }
+    }
 
     // buttons
     const startBtn = $("#start-btn");
@@ -455,15 +459,20 @@
     const gibRaw = parseInt($("#opt-gib").value, 10);
     const mir = $("#opt-apple-mirror").value.trim();
     const adir = $("#opt-apple-dir") ? $("#opt-apple-dir").value.trim() : "";
+    const eraseEl = $("#opt-erase-userdata");
+    const unlistedEl = $("#opt-unlisted-firmware");
     return {
       readonly_check: $("#opt-readonly").checked,
       verify_first: $("#opt-verify").checked,
       port: $("#opt-port").value.trim(),
       boot_image: $("#opt-boot-image").value.trim(),
       macos_gib: Number.isFinite(gibRaw) ? gibRaw : 128,
-      apple_mirror: mir || adir,
+      apple_dir: adir,
+      apple_mirror: mir,
       prebuilt_dir: $("#opt-prebuilt-dir").value.trim(),
-      work_dir: $("#opt-workdir").value.trim()
+      work_dir: $("#opt-workdir").value.trim(),
+      erase_userdata: state.mode === "A" && !!(eraseEl && eraseEl.checked),
+      allow_unlisted_firmware: !!(unlistedEl && unlistedEl.checked)
     };
   }
 
@@ -498,7 +507,7 @@
             if (res.job && state.status) { state.status.job = res.job; renderJob(res.job); }
             await refreshStatus();
           } catch (err) { showClientError(err); }
-        }, () => { state.modalSig = ""; });
+        }, () => { openCheckupModal(job); });
       },
       onCancel: async () => {
         try { await api("/api/cancel", "POST", {}); } catch (e) {}
@@ -513,7 +522,7 @@
       title: "先免刷验证：引导还没有写入",
       body: isDemo
         ? "演示里现在停在“写入引导”之前。真实流程中，你可以先测试引导镜像，确认能进系统后再固化。"
-        : "引导还没有写进平板（很安全）。请先用 fastboot boot 测试引导镜像，确认平板能进入系统后，再回到这里继续。",
+        : "引导还没有写进平板（很安全）。请按以下 3 步完成验证再固化：① 关机进 Fastboot 执行 fastboot boot 测试镜像；② 测试通过后重进 Fastboot 执行 fastboot boot installer.img 重新打开串口；③ 再点下方“固化引导”。",
       list: job.summary || [],
       cancelText: "先停下",
       confirmText: isDemo ? "模拟验证通过，固化引导" : "我已确认能进系统，固化引导",
@@ -543,6 +552,8 @@
     if (sizeCard) sizeCard.hidden = mode !== "A";
     const gib = $("#opt-gib");
     gib.disabled = mode !== "A";
+    const eraseEl = $("#opt-erase-userdata");
+    if (eraseEl) eraseEl.disabled = mode !== "A";
     renderGibUI();
     renderJob(state.status && state.status.job);
   }
@@ -685,12 +696,10 @@
     if (appleDirEl) {
       appleDirEl.addEventListener("input", () => {
         state.appleDirEdited = true;
-        $("#opt-apple-mirror").value = appleDirEl.value.trim();
       });
       appleDirEl.addEventListener("change", async () => {
         const dir = appleDirEl.value.trim();
         state.appleDirEdited = false;
-        $("#opt-apple-mirror").value = dir;
         try {
           const res = await api("/api/apple/select", "POST", { dir: dir });
           if (res.apple) renderApple(res.apple);
@@ -703,7 +712,6 @@
           const res = await api("/api/pick-dir", "POST", { initial: appleDirEl.value.trim() });
           if (!res.cancelled && res.path) {
             appleDirEl.value = res.path;
-            $("#opt-apple-mirror").value = res.path;
             state.appleDirEdited = false;
             const sel = await api("/api/apple/select", "POST", { dir: res.path });
             if (sel.apple) renderApple(sel.apple);

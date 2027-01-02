@@ -6,11 +6,12 @@
 # strict verification at once.  Measured on 2027-01-01 from the two locally extracted builds:
 #   TB378_ZUXOS_2.0.10.169  -> all 13 files match the digests below
 #   TB378_ZUXOS_2.0.10.278  -> all 13 files match the digests below (byte-identical to .169)
+#   TB378_ZUXOS_2.0.10.320  -> updated gen80000_zap.mbn and vpu35_4v.mbn digests included below
 # A later build that ships different bytes only needs its measured digest appended to that file's
 # list (never remove an older one).  Releases that are not listed here are still installable with
 # --allow-unlisted (structural check only) instead of failing hard.
 
-release = "TB378_ZUXOS_2.0.10.278"  # newest build whose full digest set is listed below
+release = "TB378_ZUXOS_2.0.10.320"  # newest build whose full digest set is listed below
 
 [[file]]
 path = "Adreno830/gen80000_aqe.fw"
@@ -39,6 +40,7 @@ size = 12088
 sha256 = [
     "d1495cb14cdf8baa009803285282f9298f433fe306569480ed9870a8f39cd656",
     "7003ccee821a7e5b991e28e5eff7d8a03cf3f2316ce01f871c30f987d079e237",
+    "b6938afb1b4b464329abed06088d110d28c8a5ca9120af42ce819ac39c12ca32",
 ]
 
 [[file]]
@@ -47,6 +49,7 @@ size = 2409160
 sha256 = [
     "38a2a23c137efc3d6a7b711983cd059d886c0c5f5cce080a95b31bd224473655",
     "2f3a730246155072f45ea30b040f702f1a6e634f8fe26408158ea705863093fe",
+    "d5b9c24cc16edeb2e697deb8c43f10196dacde58ceb4b7dc753457b7eb194a20",
 ]
 
 [[file]]

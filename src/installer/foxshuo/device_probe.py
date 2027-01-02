@@ -29,9 +29,29 @@ from . import lp
 
 LOOKUP_DIRS = (("block", "by-name"), ("disk", "by-partlabel"))
 REQUIRED = ("boot_a",)
-MODEM_NAMES = ("modem_a", "modem")
+MODEM_NAMES = ("modem_a", "modem", "modem_b")
 VENDOR_NAMES = ("vendor_a", "vendor", "vendor_b")
 SERIAL_PATHS = ("firmware/devicetree/base/serial-number",)
+
+
+def _active_slot_suffix(cmdline_path: Path = Path("/proc/cmdline"),
+                        bootconfig_path: Path = Path("/proc/bootconfig"),
+                        dt_slot_path: Path = Path("/sys/firmware/devicetree/base/firmware/android/slot_suffix")) -> str:
+    for path in (cmdline_path, bootconfig_path):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = re.search(r"androidboot\.slot_suffix\s*[=:]\s*[\"']?(_[ab])\b", text)
+        if m:
+            return m.group(1)
+    try:
+        dt = dt_slot_path.read_text(encoding="utf-8", errors="replace").strip("\x00\r\n ")
+        if dt in ("_a", "_b"):
+            return dt
+    except OSError:
+        pass
+    return "_a"
 
 
 class ProbeError(RuntimeError):
@@ -198,13 +218,17 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
             problems.append(f"cannot resolve the whole GPT disk that holds {anchor} "
                             f"(no parent disk node beside it and no sysfs entry)")
 
-    modem = _lookup(dev, MODEM_NAMES, part_map=part_map)
+    slot_suffix = _active_slot_suffix()
+    modem_names = ("modem_b", "modem", "modem_a") if slot_suffix == "_b" else MODEM_NAMES
+    vendor_names = ("vendor_b", "vendor", "vendor_a") if slot_suffix == "_b" else VENDOR_NAMES
+
+    modem = _lookup(dev, modem_names, part_map=part_map)
     if modem:
         result["modem_image"] = modem
     else:
-        problems.append("modem image not found (looked for modem_a / modem); firmware extraction needs it")
+        problems.append("modem image not found (looked for modem_a / modem / modem_b); firmware extraction needs it")
 
-    vendor = _lookup(dev, VENDOR_NAMES, part_map=part_map)
+    vendor = _lookup(dev, vendor_names, part_map=part_map)
     if vendor:
         result["vendor_image"] = vendor
         result["vendor_source"] = "partition"
@@ -223,7 +247,7 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
             if head is not None:
                 extents, last_error = None, None
                 try:
-                    picked, extents = lp.partition_extents_any(head, VENDOR_NAMES)
+                    picked, extents = lp.partition_extents_any(head, vendor_names)
                     result["vendor_source"] = f"super:{picked}"
                 except lp.LPError as exc:
                     last_error = exc

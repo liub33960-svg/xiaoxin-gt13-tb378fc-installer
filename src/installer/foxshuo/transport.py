@@ -41,7 +41,7 @@ from . import wire
 
 RULE_NAME = "70-foxshuo-tb378fc.rules"
 RULE_DIRS = ("/etc/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d")
-RULE_HELP = (f"  sudo install -m 644 resources/udev/{RULE_NAME} /etc/udev/rules.d/\n"
+RULE_HELP = (f"  sudo install -m 644 udev/{RULE_NAME} /etc/udev/rules.d/  # or resources/udev/{RULE_NAME} in source tree\n"
              "  sudo udevadm control --reload && sudo udevadm trigger")
 ACCESS_HELP = "This user cannot open the installer USB serial port. Install the udev rule once, then retry:\n" + RULE_HELP
 MODEM_HELP = ("ModemManager is running and would type AT commands into the installer shell. Install the udev\n"

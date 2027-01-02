@@ -307,6 +307,20 @@ class ProbeTests(unittest.TestCase):
         env_text = device_probe.to_env(res)
         self.assertIn("VENDOR_EXTENTS=25600:51200,512000:102400", env_text)
 
+    def test_slot_b_prefers_modem_b_and_vendor_b(self):
+        dev, sysroot = make_dev(
+            self.tmp,
+            entries={"boot_a": "sda17", "boot_b": "sda16", "userdata": "sda18",
+                     "modem_a": "sda1", "modem_b": "sda2", "vendor_a": "sda19", "vendor_b": "sda20"},
+            nodes=("sda", "sda1", "sda2", "sda16", "sda17", "sda18", "sda19", "sda20"),
+        )
+        from unittest import mock
+        with mock.patch.object(device_probe, "_active_slot_suffix", return_value="_b"):
+            res = device_probe.probe(dev, sysroot)
+        self.assertEqual(res["problems"], [])
+        self.assertEqual(Path(res["modem_image"]).name, "sda2")
+        self.assertEqual(Path(res["vendor_image"]).name, "sda20")
+
 
 if __name__ == "__main__":
     unittest.main()

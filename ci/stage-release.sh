@@ -74,6 +74,9 @@ assert "host-run" in sh and "find_python_pkg" in sh
 print("release tree ok:", sorted(p.name for p in root.iterdir()))
 PY
 
+[ ! -e "$RELEASE/foxshuo-backup" ] || fail "release dir contains stray foxshuo-backup"
+[ -z "$(find "$RELEASE" -name '__pycache__' -print -quit)" ] || fail "release dir contains __pycache__"
+
 log "compliance gate on release bundle"
 python3 ci/compliance_check.py "$RELEASE"
 log "release bundle ready in $RELEASE ($(du -sh "$RELEASE" | awk '{print $1}'))"

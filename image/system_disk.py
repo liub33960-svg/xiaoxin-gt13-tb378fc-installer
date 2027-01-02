@@ -126,7 +126,7 @@ def isc_container(tools, mkapfs, path, uuids):
     """The iBoot system container. mkapfs makes the first volume; its role is set in place."""
     with open(path, 'xb') as handle:
         handle.truncate(ISC_BYTES)
-    prefix = [] if os.name == 'posix' and os.uname().sysname == 'Darwin' else ['unshare', '-r']
+    prefix = [] if (os.name == 'posix' and os.uname().sysname == 'Darwin') or os.geteuid() == 0 else ['unshare', '-r']
     tools.subprocess.run([*prefix, str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
                          stdout=tools.subprocess.DEVNULL)
     image = tools.Image(path)

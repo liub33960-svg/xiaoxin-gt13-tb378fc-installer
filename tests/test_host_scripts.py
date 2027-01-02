@@ -100,8 +100,9 @@ class InstallShTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_new_port_and_boot_image_options_parse(self):
-        proc = run_sh("--dry-run", "--yes", "--mode", "C", "--release-dir", str(self.rel),
-                      "--port", "/dev/null", "--boot-image", "/dev/null")
+        proc = run_sh("--dry-run", "--yes", "--mode", "A", "--release-dir", str(self.rel),
+                      "--port", "/dev/null", "--boot-image", "/dev/null",
+                      "--macos-gib", "160", "--erase-userdata", "--allow-unlisted-firmware")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         # dry-run still never creates the work directory
         self.assertFalse((self.tmp / "work2").exists())

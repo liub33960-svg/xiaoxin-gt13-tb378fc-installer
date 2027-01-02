@@ -82,6 +82,10 @@ populate_basic_dev() {
   make_node /dev/kmsg 600 1 11
   make_node /dev/tty 666 5 0
   make_node /dev/ptmx 666 5 2
+  make_node /dev/loop-control 600 10 237
+  for _i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    [ -e "/dev/loop$_i" ] || mknod -m 660 "/dev/loop$_i" b 7 "$_i" 2>/dev/null || true
+  done
 }
 populate_basic_dev
 

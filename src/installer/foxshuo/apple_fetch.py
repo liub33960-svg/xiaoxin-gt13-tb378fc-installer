@@ -266,7 +266,10 @@ def ensure_fcs_key(member: dict, archive: Path, key_dest: Path, mirror: Path | N
         return key_dest
     key_dest.parent.mkdir(parents=True, exist_ok=True)
     if mirror:
-        for cand in (mirror / "keys" / f"{member['file']}.fcs.pem", mirror / f"{member['file']}.fcs.pem"):
+        for cand in (mirror / "keys" / f"{member['file']}.fcs.pem",
+                     mirror / DEFAULT_BUILD / "keys" / f"{member['file']}.fcs.pem",
+                     mirror / f"{member['file']}.fcs.pem",
+                     mirror / DEFAULT_BUILD / f"{member['file']}.fcs.pem"):
             if cand.is_file():
                 data = cand.read_bytes()
                 if hashlib.sha256(data).hexdigest() == want:

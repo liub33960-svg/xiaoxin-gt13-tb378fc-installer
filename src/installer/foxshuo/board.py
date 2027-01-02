@@ -37,6 +37,11 @@ class ProtectedPartition:
     last: int
     name: str
     type_guid: str  # canonical uppercase
+    alt_type_guid: str | None = None
+
+    @property
+    def accepted_type_guids(self) -> tuple[str, ...]:
+        return (self.type_guid, self.alt_type_guid) if self.alt_type_guid else (self.type_guid,)
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,7 @@ def load_board(path: Path | None = None) -> Board:
             last=int(p["last"]),
             name=str(p["name"]),
             type_guid=str(p["type"]).upper(),
+            alt_type_guid=str(p["alt_type"]).upper() if p.get("alt_type") else None,
         )
         for p in inst["protected"]
     )

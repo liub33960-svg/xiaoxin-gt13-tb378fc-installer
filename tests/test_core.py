@@ -96,6 +96,26 @@ class GptTests(TempDirCase):
         with self.assertRaises(PlanError):
             plan_install(table, b, macos_gib=64, userdata_used_bytes=10 * GIB)
 
+    def test_slot_b_swapped_type_guids_accepted_and_half_swap_refused(self):
+        b = load_board()
+        swapped = stock_table(b)
+        for a_idx, b_idx in ((11, 12), (16, 17)):
+            ea, eb = swapped.entries[a_idx - 1], swapped.entries[b_idx - 1]
+            swapped.set_entry(a_idx, Entry(eb.type_guid, ea.unique_guid, ea.first, ea.last, ea.attributes, ea.name))
+            swapped.set_entry(b_idx, Entry(ea.type_guid, eb.unique_guid, eb.first, eb.last, eb.attributes, eb.name))
+        info = inspect_table(swapped, b)
+        self.assertTrue(info.ok, info.problems)
+        self.assertEqual(info.layout, "stock")
+
+        # Half-swapped / duplicated Type GUID must still be rejected
+        half = stock_table(b)
+        e11 = half.entries[10]
+        e12 = half.entries[11]
+        half.set_entry(11, Entry(e12.type_guid, e11.unique_guid, e11.first, e11.last, e11.attributes, e11.name))
+        bad_info = inspect_table(half, b)
+        self.assertFalse(bad_info.ok)
+        self.assertTrue(any("partially swapped" in p for p in bad_info.problems))
+
     def test_wrong_disk_sector_count_refused(self):
         b = load_board()
         table = stock_table(b, total_sectors=50000000)
@@ -451,6 +471,13 @@ class FirmwareTests(unittest.TestCase):
             res2 = verify_dir(dst, allow_unlisted=True)
             self.assertTrue(res2["ok"], res2)
             self.assertEqual(res2["unlisted"], 1)
+            # size change in newer stock build also passes structurally when allow_unlisted=True
+            p.write_bytes(b"\x00" * 24300)
+            self.assertFalse(verify_dir(dst)["ok"])
+            res3 = verify_dir(dst, allow_unlisted=True)
+            self.assertTrue(res3["ok"], res3)
+            reg_row = [f for f in res3["files"] if f["path"].endswith("regdb.bin")][0]
+            self.assertIn("size 24300 !=", reg_row["detail"])
 
 
 class CliTests(TempDirCase):

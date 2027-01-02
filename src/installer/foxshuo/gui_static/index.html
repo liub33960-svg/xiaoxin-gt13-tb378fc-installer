@@ -126,6 +126,16 @@
       <div class="size-estimate" id="gib-estimate" aria-live="polite">macOS 分得 128 GiB / 安卓剩余约 -- GiB</div>
       <p class="size-capacity" id="gib-capacity">完成连接体检后，会按这台平板 userdata 的实际容量和已用空间，实时显示安卓剩余空间与 macOS 的安全上限。</p>
       <p class="gib-warning" id="gib-warning" hidden></p>
+      <div class="switch-row" id="erase-userdata-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
+        <div class="switch-text">
+          <strong>允许清空已加密的 Android userdata（仅首次格盘模式 A）</strong>
+          <span>若原厂安卓开启了全盘加密导致无法读取已用空间，必须勾选此项重建 userdata 后才能划出 macOS 分区（不会碰任何固件和基带分区）。</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="opt-erase-userdata">
+          <span class="track"><span class="knob"></span></span>
+        </label>
+      </div>
     </section>
 
     <section class="card apple-card" id="apple-panel" aria-labelledby="apple-title">
@@ -197,6 +207,16 @@
           <label class="field">
             <span>备份保存目录（留空使用默认目录）</span>
             <input type="text" id="opt-workdir" placeholder="例如 ./foxshuo-backup" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="switch-row" style="margin-top: 10px;">
+          <div class="switch-text">
+            <strong>允许未收录的原厂固件版本（实验性）</strong>
+            <span>当平板是最新原厂 OTA、驱动固件哈希尚未收录时开启，跳过指纹拦截继续构建。</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-unlisted-firmware">
+            <span class="track"><span class="knob"></span></span>
           </label>
         </div>
         <p class="adv-note">高级选项只提供安全范围内的设置。界面不提供跳过备份、切换启动槽或写入备用槽之类的选项。</p>

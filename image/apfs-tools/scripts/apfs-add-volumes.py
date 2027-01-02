@@ -23,6 +23,7 @@ checkpoint uses is written over: until the new checkpoint superblock is written 
 the new one. The free queues keep what they held; freed blocks go straight to the bitmaps. Block 0 is the superblock's copy.
 """
 import argparse
+import os
 import sys
 import bisect
 import importlib.util
@@ -705,7 +706,7 @@ def empty_volume(path, name, sensitive, volume_uuid):
     with open(path, 'wb') as handle:
         handle.truncate(64 << 20)
     # mkapfs gives the root directory its own euid and egid: run as root of a user namespace, so it is root:wheel as on a Mac
-    prefix = [] if sys.platform == 'darwin' else ['unshare', '-r']
+    prefix = [] if sys.platform == 'darwin' or os.geteuid() == 0 else ['unshare', '-r']
     subprocess.run([*prefix, str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
                    stdout=subprocess.DEVNULL)
     source = Blocks(Image(path))

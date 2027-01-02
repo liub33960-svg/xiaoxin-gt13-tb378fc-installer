@@ -42,7 +42,8 @@ def place_firmware(root, model=None):
         src = board()['FIRMWARE'] / 'WCN7860' / f['path']
         data = src.read_bytes()
         if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
-            raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')
+            if os.environ.get('FOXSHUO_ALLOW_UNLISTED_FIRMWARE') != '1':
+                raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')
         (fw / f['name']).write_bytes(data)
 
 

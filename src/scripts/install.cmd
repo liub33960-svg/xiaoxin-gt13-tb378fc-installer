@@ -45,6 +45,14 @@ $script:Port = ''
 $script:BootImage = ''
 $script:ReleaseDir = ''
 $script:WorkDir = ''
+$script:MacosGib = ''
+$script:EraseUserdata = $false
+$script:AppleMirror = ''
+$script:PrebuiltDir = ''
+$script:NoFlashBoot = $false
+$script:FlashOnly = $false
+$script:SaveBoot = ''
+$script:AllowUnlistedFw = $false
 $script:SelfTest = $false
 $script:ReleaseVersion = 'unknown'
 $script:ImageSha = ''
@@ -78,6 +86,14 @@ foxshuoInstaller v2 - 联想小新 Pad Pro GT 13 (TB378FC) 一键双系统安装
   -s, --serial S    指定 fastboot 序列号（多设备时必填）
   --port P          平板 installer.img 的 USB 串口（COM 口，如 COM7；默认自动探测）
   --boot-image F    已验证的 96 MiB boot_a 镜像（Release 内置 python-embed 走 host-run 时需要）
+  --macos-gib N     模式 A：macOS 分区容量（GiB，>= 64）
+  --erase-userdata  模式 A：若原厂安卓 userdata 已加密无法无损缩容，允许清空重建 userdata
+  --apple-mirror D  Apple IPSW 离线镜像/缓存目录（留空则联网下载）
+  --prebuilt-dir D  本机 prebuilt 包目录（留空自动探测 dist\ 或 out\dist\）
+  --no-flash-boot   只准备系统，先不写 boot_a（配合后续 --flash-only）
+  --flash-only      第二阶段：上传已验证 boot_a 并固化写入（可读取 work-dir 下 boot_a-pending.img）
+  --save-boot F     配合 --no-flash-boot 保存生成的 boot_a 镜像路径
+  --allow-unlisted-firmware  允许使用未收录的原厂固件指纹
   --self-test       运行脚本内置自测（不接触设备/网络）
   -h, --help        显示本帮助
 
@@ -131,6 +147,30 @@ function Parse-Args {
         $script:BootImage = [string]$a[$i + 1]; $i += 2; continue
       }
       '^--boot-image=(.+)$' { $script:BootImage = $Matches[1]; $i++; continue }
+      '^--macos-gib$' {
+        if ($i + 1 -ge $a.Count) { Die '--macos-gib 需要一个整数' 2 }
+        $script:MacosGib = [string]$a[$i + 1]; $i += 2; continue
+      }
+      '^--macos-gib=(.+)$' { $script:MacosGib = $Matches[1]; $i++; continue }
+      '^--erase-userdata$' { $script:EraseUserdata = $true; $i++; continue }
+      '^--apple-mirror$' {
+        if ($i + 1 -ge $a.Count) { Die '--apple-mirror 需要一个目录路径' 2 }
+        $script:AppleMirror = [string]$a[$i + 1]; $i += 2; continue
+      }
+      '^--apple-mirror=(.+)$' { $script:AppleMirror = $Matches[1]; $i++; continue }
+      '^--prebuilt-dir$' {
+        if ($i + 1 -ge $a.Count) { Die '--prebuilt-dir 需要一个目录路径' 2 }
+        $script:PrebuiltDir = [string]$a[$i + 1]; $i += 2; continue
+      }
+      '^--prebuilt-dir=(.+)$' { $script:PrebuiltDir = $Matches[1]; $i++; continue }
+      '^--no-flash-boot$' { $script:NoFlashBoot = $true; $i++; continue }
+      '^--flash-only$' { $script:FlashOnly = $true; $i++; continue }
+      '^--save-boot$' {
+        if ($i + 1 -ge $a.Count) { Die '--save-boot 需要一个文件路径' 2 }
+        $script:SaveBoot = [string]$a[$i + 1]; $i += 2; continue
+      }
+      '^--save-boot=(.+)$' { $script:SaveBoot = $Matches[1]; $i++; continue }
+      '^--allow-unlisted-firmware$' { $script:AllowUnlistedFw = $true; $i++; continue }
       '^--self-test$' { $script:SelfTest = $true; $i++; continue }
       '^(-h|--help|/\?)$' { Show-Usage; exit 0 }
       default { Die "未知参数 unknown option: $t（用 --help 查看用法）" 2 }
@@ -180,7 +220,7 @@ function Test-Release([string]$Dir) {
 function Get-DeviceProblems([string]$Product, [string]$Slot, [string]$Unlocked, [string]$Battery) {
   $out = @()
   if ($Product -notlike '*TB378FC*') { $out += "机型不匹配: 需要 TB378FC，检测到 '$Product'" }
-  if ($Slot -ne 'a') { $out += "当前槽位不是 a (current-slot=$Slot)；本工具只写入 slot a，绝不切换 slot b" }
+  if (@('a', 'b') -notcontains $Slot) { $out += "当前槽位异常 (current-slot=$Slot)；需要 a 或 b" }
   if ($Unlocked -ne 'yes') { $out += "Bootloader 未解锁 (unlocked=$Unlocked)；请先解锁并确认已备份" }
   if ($Battery -match '^\d+$') {
     if ([int]$Battery -lt 30) { $out += "电量过低 (${Battery}% < 30%)；请先充电到至少 30%" }
@@ -274,10 +314,18 @@ function Find-FoxshuoPkg {
 }
 
 function Invoke-HostRun([string]$Py, [string]$Pkg) {
-  $argv = @('-m', 'foxshuo', 'host-run', '--mode', $script:Mode, '--work-dir', $script:WorkDir)
+  $argv = @('-m', 'foxshuo', 'host-run', '--mode', $script:Mode, '--work-dir', $script:WorkDir, '--wait', '60')
   if ($script:Port) { $argv += @('--port', $script:Port) }
   if ($script:BootImage) { $argv += @('--boot-image', $script:BootImage) }
   if ($script:DebugBuild) { $argv += '--debug' }
+  if ($script:MacosGib) { $argv += @('--macos-gib', $script:MacosGib) }
+  if ($script:EraseUserdata) { $argv += '--erase-userdata' }
+  if ($script:AppleMirror) { $argv += @('--apple-mirror', $script:AppleMirror) }
+  if ($script:PrebuiltDir) { $argv += @('--prebuilt-dir', $script:PrebuiltDir) }
+  if ($script:NoFlashBoot) { $argv += '--no-flash-boot' }
+  if ($script:FlashOnly) { $argv += '--flash-only' }
+  if ($script:SaveBoot) { $argv += @('--save-boot', $script:SaveBoot) }
+  if ($script:AllowUnlistedFw) { $argv += '--allow-unlisted-firmware' }
   $prevPath = $env:PYTHONPATH
   $prevEnc = $env:PYTHONIOENCODING
   $env:PYTHONPATH = $Pkg
@@ -340,6 +388,7 @@ function Test-DeviceReal([string]$Fb) {
   $problems = @(Get-DeviceProblems $product $slot $unlocked $battery)
   if ($problems.Count -gt 0) { foreach ($p in $problems) { Warn $p }; return $false }
   Say "  设备检查通过: product=$product current-slot=$slot unlocked=$unlocked battery=$(if ($battery) { $battery } else { 'unknown' })"
+  if ($slot -eq 'b') { Say '  [提示] 当前活动槽位为 b；本安装器只写 boot_a，不影响槽位 b。' }
   return $true
 }
 
@@ -384,10 +433,10 @@ function Invoke-Real {
   if ($LASTEXITCODE -ne 0) { Warn $out.Trim(); Die 'fastboot boot 失败（未写入任何分区）' 4 }
   $py = Find-BundledPython
   $pkg = Find-FoxshuoPkg
-  if ($py -and $pkg -and ($script:BootImage -or $script:Mode -ne 'C')) {
+  if ($py -and $pkg -and ($script:BootImage -or $script:Mode -ne 'C' -or $script:FlashOnly)) {
     Say "[3/4] 经 USB 串口驱动平板事务代理（host-run，模式 $($script:Mode)）..."
     $rc = Invoke-HostRun $py $pkg
-    if ($rc -ne 0) { Warn "host-run 退出码 $rc（详见上方输出）" }
+    if ($rc -ne 0) { Warn "host-run 退出码 $rc（若平板仍在安装器界面可加 --port / --wait 60 重试；若报 userdata_unknown 请加 --erase-userdata）" }
     Say "[4/4] 备份与日志位于: $session"
     Show-DeskflowGuidance
     return
@@ -426,7 +475,8 @@ function Invoke-SelfTest {
     Check 'mode titles present' ((Mode-Title 'A') -like '*全新双系统安装*' -and (Mode-Title 'B') -like '*大版本升级*' -and (Mode-Title 'C') -like '*仅更新引导*')
     Check 'good device passes' (@(Get-DeviceProblems 'TB378FC' 'a' 'yes' '55').Count -eq 0)
     Check 'wrong product fails' (@(Get-DeviceProblems 'TB378XX' 'a' 'yes' '55').Count -ge 1)
-    Check 'slot b refused' (@(Get-DeviceProblems 'TB378FC' 'b' 'yes' '55')[0] -like '*当前槽位不是 a*')
+    Check 'slot b passes' (@(Get-DeviceProblems 'TB378FC' 'b' 'yes' '55').Count -eq 0)
+    Check 'invalid slot refused' (@(Get-DeviceProblems 'TB378FC' 'c' 'yes' '55')[0] -like '*当前槽位异常*')
     Check 'locked refused' (@(Get-DeviceProblems 'TB378FC' 'a' 'no' '55')[0] -like '*Bootloader 未解锁*')
     Check 'low battery refused' (@(Get-DeviceProblems 'TB378FC' 'a' 'yes' '12')[0] -like '*电量过低*')
     Check 'unknown battery ok' (@(Get-DeviceProblems 'TB378FC' 'a' 'yes' '').Count -eq 0)
@@ -455,8 +505,8 @@ function Invoke-SelfTest {
     Check 'shipping plan notes usb-shell excluded' ($src -like '*不含 usb-shell*')
     Check 'python-embed host-run route present' ($src -like '*python-embed*' -and $src -like '*host-run*')
     $script:Port = ''; $script:BootImage = ''
-    Parse-Args '--mode' 'c' '--port' 'COM12' '--boot-image' (Join-Path $tmp 'boot_a.img')
-    Check 'COM port + boot image parsed' ($script:Port -eq 'COM12' -and $script:BootImage -like '*boot_a.img')
+    Parse-Args '--mode' 'c' '--port' 'COM12' '--boot-image' (Join-Path $tmp 'boot_a.img') '--macos-gib' '160' '--erase-userdata' '--allow-unlisted-firmware'
+    Check 'COM port + boot image parsed' ($script:Port -eq 'COM12' -and $script:BootImage -like '*boot_a.img' -and $script:MacosGib -eq '160' -and $script:EraseUserdata -and $script:AllowUnlistedFw)
   } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }

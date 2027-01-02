@@ -74,22 +74,23 @@ def verify_dir(directory, *, allow_unlisted: bool = False, manifest: dict | None
             ok = False
             continue
         data = path.read_bytes()
-        if len(data) != item["size"]:
-            results.append(dict(path=item["path"], status="mismatch",
-                                detail=f"size {len(data)} != expected {item['size']}"))
-            ok = False
-            continue
         digest = hashlib.sha256(data).hexdigest()
-        if digest in accepted:
+        size_ok = len(data) == item["size"]
+        if digest in accepted and size_ok:
             results.append(dict(path=item["path"], status="ok", detail="",
                                 matched=digest, accepted=len(accepted)))
         elif allow_unlisted:
             good, detail = _structural_ok(item["path"], data)
+            size_note = "" if size_ok else f" (size {len(data)} != expected {item['size']})"
             results.append(dict(path=item["path"], status="unlisted" if good else "mismatch",
-                                detail=f"sha256 {digest} not in {len(accepted)} accepted digest(s); {detail}",
+                                detail=f"sha256 {digest} not in {len(accepted)} accepted digest(s){size_note}; {detail}",
                                 accepted=len(accepted)))
             if not good:
                 ok = False
+        elif not size_ok:
+            results.append(dict(path=item["path"], status="mismatch",
+                                detail=f"size {len(data)} != expected {item['size']}"))
+            ok = False
         else:
             results.append(dict(path=item["path"], status="mismatch",
                                 detail=f"sha256 {digest} not in {len(accepted)} accepted digest(s)",

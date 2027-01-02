@@ -97,6 +97,7 @@ first = 5988744
 last = 5988759
 name = "vbmeta_system_a"
 type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+alt_type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
 
 [[installer.protected]]
 number = 12
@@ -104,6 +105,7 @@ first = 5988760
 last = 5988775
 name = "vbmeta_system_b"
 type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+alt_type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
 
 [[installer.protected]]
 number = 13
@@ -132,6 +134,7 @@ first = 6103464
 last = 6234535
 name = "dataext_a"
 type = "A0F09A3A-2626-591D-9933-ED779B664CEF"
+alt_type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
 
 [[installer.protected]]
 number = 17
@@ -139,6 +142,7 @@ first = 6234536
 last = 6365607
 name = "dataext_b"
 type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+alt_type = "A0F09A3A-2626-591D-9933-ED779B664CEF"
 
 [[variants]]
 name = "tb378fc"

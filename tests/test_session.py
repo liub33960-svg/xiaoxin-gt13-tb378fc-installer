@@ -980,8 +980,37 @@ class ScratchAndFirmwareRpcTests(unittest.TestCase):
                 planned = rig.call("plan", {"mode": "A", "macos_gib": 96, "erase_userdata": True})
                 self.assertEqual(planned["mode"], "A")
                 self.assertTrue(any("userdata + metadata" in s or "wipe" in s for s in planned["shrink"]))
+                # dry_run session should succeed with estimate_only so user can inspect capacity before checking erase
+                dry = rig.session.run("A", dry_run=True, macos_gib=96)
+                self.assertTrue(dry["dry_run"])
+                self.assertTrue(dry["plan"]["requires_erase_userdata"])
+                # allow_existing_backup=True (used by --flash-only across tablet reboots) reuses backup safely
+                b1 = rig.session.backup()
+                self.assertEqual(b1["schema"], 1)
+                self.assertIn("boot_a", b1["items"])
+                b2 = rig.session.backup(allow_existing=True)
+                self.assertEqual(b2["items"]["boot_a"]["sha256"], b1["items"]["boot_a"]["sha256"])
             finally:
                 rig.close()
+
+    def test_64gib_scratch_layout_fits_peak_aea_decrypt(self):
+        from foxshuo.agent import TabletAgent
+        from foxshuo.disk import FileDisk
+        from foxshuo.store import StoreGeometry
+        with tempfile.TemporaryDirectory(prefix="foxshuo_64g_layout_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            disk = FileDisk(disk_path, writable=True)
+            try:
+                agent = TabletAgent(disk, BOARD, boot_a=MemDisk(BOOT_BYTES))
+                agent.geometry = StoreGeometry(64 * (1 << 30))
+                first_byte, workspace, scratch = agent._scratch_layout()
+                self.assertGreaterEqual(scratch, 28 * (1 << 30))
+                self.assertGreaterEqual(workspace, 30 * (1 << 30))
+                self.assertLessEqual(first_byte + workspace + scratch, 64 * (1 << 30))
+            finally:
+                disk.close()
 
     def test_collect_prebuilt_strips_installer_img_and_resolves_cwd(self):
         with tempfile.TemporaryDirectory(prefix="foxshuo_prebuilt_collect_") as td:

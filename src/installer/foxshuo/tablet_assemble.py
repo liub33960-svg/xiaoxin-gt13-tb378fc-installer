@@ -526,7 +526,8 @@ def link_kernel_collection(repo_dir: Path, build_dir: Path, out_lz4: Path, out_r
     if env_extra:
         env.update(env_extra)
     subprocess.run([sys.executable, str(repo_dir / "tools/build-support/collection.py"),
-                    str(build_dir), "--persistent-data"], check=True, env=env)
+                    str(build_dir), "--persistent-data"], check=True, env=env,
+                   stdout=subprocess.DEVNULL)
     kc_raw = build_dir / "kernelcollection-persistent.bin"
     if not kc_raw.is_file():
         raise AssembleError(f"collection.py did not produce {kc_raw}")
@@ -587,7 +588,7 @@ def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Pat
              "--root-volume-uuid", bp.canonical_uuid(system_uuid),
              "--unique-chip-id", boot_kc["PLACEHOLDER_ECID"],
              "--data", "--trust"],
-            check=True, env=env,
+            check=True, env=env, stdout=subprocess.DEVNULL,
         )
     return out_adt
 
@@ -648,6 +649,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
                        boot_out_dir: Path = Path("/run/foxshuo-boot"),
                        upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
                        apfs_ko: Path = APFS_KO, prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
+                       allow_unlisted_firmware: bool = False,
                        progress=None) -> dict:
     """Assemble macOS system disk in-place on the `macos` partition and synthesize 96 MiB `boot_a`."""
     try:
@@ -658,6 +660,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
             sector=sector, build=build, system_uuid=system_uuid, debug=debug, account=account,
             detach_scratch=detach_scratch, boot_out_dir=boot_out_dir, upstream_src=upstream_src,
             bin_dir=bin_dir, apfs_ko=apfs_ko, prebuilt_sums_pin=prebuilt_sums_pin,
+            allow_unlisted_firmware=allow_unlisted_firmware,
             progress=progress,
         )
     except SystemExit as exc:
@@ -673,6 +676,7 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
                              upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
                              apfs_ko: Path = APFS_KO,
                              prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
+                             allow_unlisted_firmware: bool = False,
                              progress=None) -> dict:
     if sector <= 0 or sector % 512:
         raise AssembleError(f"invalid sector size: {sector}")
@@ -712,6 +716,8 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
     repo_dir, build_dir, boot_dir = ws["repo_dir"], ws["build_dir"], ws["boot_dir"]
     if ws["foxshuo_slim"]:
         env_extra["FOXSHUO_SLIM"] = "1"
+    if allow_unlisted_firmware:
+        env_extra["FOXSHUO_ALLOW_UNLISTED_FIRMWARE"] = "1"
 
     # Import upstream image modules cleanly inside sys.path
     img_dir = str(repo_dir / "image")
@@ -791,7 +797,7 @@ def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_parti
         proj_mib = build_volumes.project_size_mib(recipe)
         build_volumes.empty(proj_img, proj_mib << 20)
         subprocess.run([str(mkapfs), "-L", "Project", "-u", build_volumes.UUID["Project"], str(proj_img)],
-                       check=True)
+                       check=True, stdout=subprocess.DEVNULL)
         build_volumes.project(tools, proj_img, proj_work, recipe)
         proj_packed = proj_work / "scratch-project.img"
         packed_ramdisk.pack(proj_img, proj_packed)

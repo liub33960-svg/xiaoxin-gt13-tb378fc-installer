@@ -382,11 +382,23 @@ class _FakeChannel:
 class _RecordingHostSession:
     """Stand-in for HostSession that records run(...) keyword arguments."""
 
+    next_state = "sealed"
+
     def __init__(self, channel, workdir=None, chunk=None):
         self.channel = channel
         self.workdir = workdir
         self.calls = []
         type(self).last = self
+
+    def call(self, method, params=None):
+        self.calls.append(("call", method, params))
+        if method == "status":
+            return {"state": self.next_state}
+        return {}
+
+    def flash_boot(self, boot_image, progress=None):
+        self.calls.append(("flash_boot", len(boot_image)))
+        return {"boot": {"done": True}, "final": {"done": True}, "plan": {}}
 
     def run(self, mode, **kwargs):
         self.calls.append((mode, kwargs))
@@ -518,6 +530,82 @@ class RealPathTests(GuiServerBase):
         self.assertEqual(job["pending"], "confirm_flash")
         self.assertIn("就地合成", job["detail"])
         self.assertIsNone(recorded[0][1]["boot_image"])
+
+    def test_apple_dir_does_not_overwrite_apple_mirror(self):
+        body = {"mode": "A", "options": {
+            "readonly_check": False, "verify_first": False, "macos_gib": 128,
+            "apple_dir": "/tmp/custom-apple-dl", "apple_mirror": "",
+        }, "ack_write": True}
+        job, recorded, _ = self._run_real(body, "apple dir separate")
+        self.assertEqual(job["status"], "done", job.get("error"))
+        _, kwargs = recorded[0]
+        self.assertEqual(kwargs["apple_dir"], Path("/tmp/custom-apple-dl"))
+        self.assertEqual(kwargs["apple_mirror"], "")
+
+    def test_erase_userdata_allowed_in_mode_a_rejected_in_mode_b(self):
+        st, err_data, _ = self.json_call("POST", "/api/run", {"mode": "B", "options": {"erase_userdata": True}})
+        self.assertEqual(st, 400)
+        self.assertEqual(err_data["error"]["code"], "bad_option")
+        body = {"mode": "A", "options": {
+            "readonly_check": False, "verify_first": False, "macos_gib": 128,
+            "erase_userdata": True, "allow_unlisted_firmware": True,
+        }, "ack_write": True}
+        job, recorded, _ = self._run_real(body, "mode A erase userdata")
+        self.assertEqual(job["status"], "done", job.get("error"))
+        _, kwargs = recorded[0]
+        self.assertTrue(kwargs["erase_userdata"])
+        self.assertTrue(kwargs["allow_unlisted_firmware"])
+
+    def test_confirm_flash_handles_both_sealed_and_new_states(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_gui_flash_") as td:
+            boot_path = Path(td) / "pending.img"
+            boot_path.write_bytes(b"\x5a" * (96 * 1024 * 1024))
+            for agent_state in ("sealed", "new"):
+                recorded_calls = []
+
+                class StatefulRecording(_RecordingHostSession):
+                    next_state = agent_state
+
+                    def call(self, method, params=None):
+                        res = super().call(method, params)
+                        recorded_calls.extend(self.calls[-1:])
+                        return res
+
+                    def flash_boot(self, boot_image, progress=None):
+                        res = super().flash_boot(boot_image, progress=progress)
+                        recorded_calls.extend(self.calls[-1:])
+                        return res
+
+                    def run(self, mode, **kwargs):
+                        out = super().run(mode, **kwargs)
+                        if not recorded_calls:
+                            out["pending_boot"] = True
+                            out["boot_a_pending_path"] = str(boot_path)
+                        else:
+                            out["pending_boot"] = False
+                        recorded_calls.append(("run", mode, dict(kwargs)))
+                        return out
+
+                channel = _FakeChannel()
+                body = {"mode": "A", "options": {
+                    "readonly_check": False, "verify_first": True, "macos_gib": 128,
+                }, "ack_write": True}
+                with mock.patch.object(transport, "preflight_for_port", return_value=[]), \
+                        mock.patch.object(transport, "open_channel", return_value=channel), \
+                        mock.patch.object(session_mod, "HostSession", StatefulRecording):
+                    st, data, _ = self.json_call("POST", "/api/run", body)
+                    self.assertEqual(st, 200, data)
+                    paused = self.wait_job(lambda j: j["status"] == "paused", label=f"pause-{agent_state}")
+                    self.assertEqual(paused["pending"], "confirm_flash")
+                    st2, data2, _ = self.json_call("POST", "/api/confirm-flash", {})
+                    self.assertEqual(st2, 200, data2)
+                    done = self.wait_job(lambda j: j["status"] in ("done", "error"), label=f"done-{agent_state}")
+                    self.assertEqual(done["status"], "done", done.get("error"))
+                if agent_state == "sealed":
+                    self.assertTrue(any(c[0] == "flash_boot" for c in recorded_calls), recorded_calls)
+                else:
+                    self.assertTrue(any(c[0] == "run" and c[1] == "C" and c[2].get("flash_boot") for c in recorded_calls),
+                                    recorded_calls)
 
 
 class CliHostRunTests(unittest.TestCase):
@@ -707,6 +795,8 @@ class SafetyRedLineTests(unittest.TestCase):
         for needle in ('/api/pick-dir', '/api/apple/select', '/api/apple/download', '/api/apple/cancel'):
             self.assertIn(needle, js, needle)
         self.assertIn(".apple-card", css)
+        self.assertIn('id="opt-erase-userdata"', html)
+        self.assertNotIn('$("#opt-apple-mirror").value =', js)
 
 
 if __name__ == "__main__":

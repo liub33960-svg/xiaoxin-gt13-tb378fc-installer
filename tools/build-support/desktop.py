@@ -140,7 +140,8 @@ def firmware_entries():
         data = src.read_bytes()
         actual = hashlib.sha256(data).digest()
         if not any(len(data) == length and actual == digest for length, digest in specs_list):
-            raise ValueError(f'GPU firmware differs from the board pin: {src}')
+            if os.environ.get('FOXSHUO_ALLOW_UNLISTED_FIRMWARE') != '1':
+                raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
 
 
@@ -155,7 +156,8 @@ def driver_firmware():
         data = src.read_bytes()
         accepted = [pin['sha256'], *pin.get('sha256_alt', ())]
         if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() not in accepted:
-            raise ValueError(f'Vendor firmware differs from its pin: {src}')
+            if os.environ.get('FOXSHUO_ALLOW_UNLISTED_FIRMWARE') != '1':
+                raise ValueError(f'Vendor firmware differs from its pin: {src}')
         yield src, 'Library/Firmware/' + member
 
 
