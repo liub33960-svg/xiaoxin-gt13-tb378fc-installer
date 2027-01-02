@@ -728,10 +728,21 @@ class InitScriptTests(unittest.TestCase):
         # result is logged individually to /dev/kmsg and a failure never aborts; without modules.load
         # the multi-pass fallback tries up to 24 passes
         for needle in ('/lib/modules/modules.load', 'while IFS= read -r line',
-                       'insmod "$ko" 2>/dev/null', 'say "insmod $m: ok"', 'say "insmod $m: failed"',
+                       'insmod "$ko" 2>/tmp/last.err', 'say "insmod $m: ok"',
+                       'say "insmod $m: failed rc=$rc:', 'err_text',
                        'say "modules.load: $mod_ok loaded, $mod_failed failed"',
                        'say "insmod ${ko##*/}: failed"', 'while [ -n "$pending" ] && [ "$pass" -le 24 ]',
                        'say "udc: ${udc_list:-<none>}"', "ls /sys/class/udc"):
+            self.assertIn(needle, self.text, needle)
+        # visible boot diagnostics: pstore/pmsg retention + probe/deferred/configfs error capture
+        for needle in ("/dev/pmsg0", "/sys/fs/pstore", "qcom_dynamic_ramoops", "save_prev_pstore",
+                       "make_pmsg_node", "enable_pmsg", "PMSG_READY", "prev-pstore-",
+                       "/sys/kernel/debug/devices_deferred", "devices_deferred",
+                       "/sys/class/extcon", "/sys/class/usb_role", "force_device_role",
+                       "usb_role: set", 'printf \'%s\' device > "$_r"',
+                       "state_after_bind", "dump_dmesg_summary", "cfs_write", "cfs_mkdir",
+                       "bcdUSB", "bcdDevice", "MaxPower", "configfs: write", "configfs: bind UDC",
+                       "configfs: symlink", "dump_udc_diag", "dump_supplier_diag"):
             self.assertIn(needle, self.text, needle)
         self.assertLess(self.text.index("/lib/modules/modules.load"), self.text.index("start_gadget ||"))
         # busybox applets needed by the init script are linked in the rootfs
@@ -902,12 +913,27 @@ class VendorModulesExtractorTests(unittest.TestCase):
             "lib/modules/gdsc-regulator.ko": b"\x7fELFgdsc no-of-alias\x00",
             "lib/modules/dep1.ko": b"\x7fELFdep\x00",
             "lib/modules/extra.ko": b"\x7fELFextra\x00",
+            "lib/modules/smem.ko": b"\x7fELFsmem alias=of:N*T*Cqcom,smem\x00",
+            "lib/modules/qcom_hwspinlock.ko": b"\x7fELFhwlock alias=of:N*T*Cqcom,tcsr-mutex\x00",
+            "lib/modules/qcom_dynamic_ramoops.ko": b"\x7fELFpstore alias=of:N*T*Cqcom,ramoops\x00",
+            "lib/modules/phy-generic.ko": b"\x7fELFphy-nop no-of-alias\x00",
+            "lib/modules/qti_pmic_glink.ko": b"\x7fELFpmic alias=of:N*T*Cqcom,qti-pmic-glink\x00",
+            "lib/modules/qcom-ipcc.ko": b"\x7fELFipcc alias=of:N*T*Cqcom,ipcc\x00",
             "lib/modules/modules.dep": (
                 "/lib/modules/usbmod.ko: /lib/modules/dep1.ko\n"
                 "/lib/modules/phy-msm-m31-eusb2.ko:\n"
                 "/lib/modules/gdsc-regulator.ko: /lib/modules/dep1.ko\n"
                 "/lib/modules/dep1.ko:\n"
-                "/lib/modules/extra.ko:\n").encode(),
+                "/lib/modules/extra.ko:\n"
+                "/lib/modules/smem.ko:\n"
+                "/lib/modules/qcom_hwspinlock.ko:\n"
+                "/lib/modules/qcom_dynamic_ramoops.ko:\n"
+                "/lib/modules/phy-generic.ko:\n"
+                "/lib/modules/qti_pmic_glink.ko:\n"
+                "/lib/modules/qcom-ipcc.ko:\n").encode(),
+            "lib/modules/modules.softdep": (
+                "softdep usbmod pre: phy-generic\n"
+                "softdep smem pre: qcom_hwspinlock\n").encode(),
             "lib/modules/modules.load": b"usbmod.ko\n",
         }
         cls.files = files
@@ -934,6 +960,26 @@ class VendorModulesExtractorTests(unittest.TestCase):
                     {"name": "gdsc@139004", "props": {
                         "compatible": b"qcom,gdsc\x00",
                         "phandle": struct.pack(">I", 7),
+                    }},
+                    {"name": "smem@81d00000", "props": {
+                        "compatible": b"qcom,smem\x00",
+                        "hwlocks": struct.pack(">II", 9, 3),
+                    }},
+                    {"name": "hwlock", "props": {
+                        "compatible": b"qcom,tcsr-mutex\x00",
+                        "phandle": struct.pack(">I", 9),
+                        "#hwlock-cells": struct.pack(">I", 1),
+                    }},
+                    {"name": "qcom,pmic_glink", "props": {
+                        "compatible": b"qcom,qti-pmic-glink\x00",
+                        "depends-on-supply": struct.pack(">I", 11),
+                    }},
+                    {"name": "qcom,ipcc@406000", "props": {
+                        "compatible": b"qcom,ipcc\x00",
+                        "phandle": struct.pack(">I", 11),
+                    }},
+                    {"name": "qcom_ramoops", "props": {
+                        "compatible": b"qcom,ramoops\x00",
                     }},
                 ],
             }],
@@ -973,29 +1019,41 @@ class VendorModulesExtractorTests(unittest.TestCase):
         out = self.tmp / "out_min"
         proc = self._run("--vendor-boot", str(self.vb), "--out", str(out), "--no-archive")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(sorted(p.name for p in out.glob("*.ko")),
-                         ["dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko"])
+        expected = sorted(["dep1.ko", "gdsc-regulator.ko", "phy-generic.ko", "phy-msm-m31-eusb2.ko",
+                           "qcom-ipcc.ko", "qcom_dynamic_ramoops.ko", "qcom_hwspinlock.ko",
+                           "qti_pmic_glink.ko", "smem.ko", "usbmod.ko"])
+        self.assertEqual(sorted(p.name for p in out.glob("*.ko")), expected)
         self.assertFalse((out / "extra.ko").exists())
         load = [ln.strip() for ln in (out / "modules.load").read_text().splitlines()
                 if ln.strip() and not ln.startswith("#")]
-        self.assertEqual(sorted(load), ["dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko"])
+        self.assertEqual(sorted(load), expected)
+        # pstore bridge is loaded first; hard deps, softdep pre: edges and DT supplier edges hold
+        self.assertEqual(load[0], "qcom_dynamic_ramoops.ko")
         self.assertLess(load.index("dep1.ko"), load.index("usbmod.ko"))
         self.assertLess(load.index("dep1.ko"), load.index("gdsc-regulator.ko"))
+        self.assertLess(load.index("qcom_hwspinlock.ko"), load.index("smem.ko"))
+        self.assertLess(load.index("phy-generic.ko"), load.index("usbmod.ko"))
+        self.assertLess(load.index("qcom-ipcc.ko"), load.index("qti_pmic_glink.ko"))
         meta = json.loads((out / "MODULES.json").read_text())
         self.assertEqual(meta["mode"], "usb-minimal")
-        self.assertEqual(meta["module_count"], 4)
+        self.assertEqual(meta["module_count"], 10)
         self.assertEqual(meta["source"], "vendor_boot.img")
+        self.assertEqual(meta["diagnostic_modules"], ["qcom_dynamic_ramoops"])
+        self.assertEqual(meta["ordering_pre"],
+                         {"qti_pmic_glink": ["qcom-ipcc"], "smem": ["qcom_hwspinlock"],
+                          "usbmod": ["phy-generic"]})
         self.assertIn("qcom,dwc-usb3-msm", meta["provider_compatibles"])
         self.assertIn("qcom,gdsc", meta["provider_compatibles"])
         self.assertIn("qcom,usb-m31-eusb2-phy", meta["provider_compatibles"])
+        self.assertIn("qcom,ramoops", meta["provider_compatibles"])
+        self.assertIn("qcom,ipcc", meta["provider_compatibles"])
         self.assertNotIn("/Users/", (out / "MODULES.json").read_text())
         # SHA256SUMS covers every output file and verifies
         sums = {}
         for line in (out / "SHA256SUMS").read_text().splitlines():
             digest, name = line.split("  ", 1)
             sums[name] = digest
-        self.assertEqual(set(sums), {"dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko",
-                                     "modules.load", "MODULES.json"})
+        self.assertEqual(set(sums), set(expected) | {"modules.load", "MODULES.json"})
         for name, digest in sums.items():
             self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest, name)
 
@@ -1003,14 +1061,18 @@ class VendorModulesExtractorTests(unittest.TestCase):
         out = self.tmp / "out_all"
         proc = self._run("--vendor-boot", str(self.vb), "--out", str(out), "--all", "--no-archive")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(len(list(out.glob("*.ko"))), 5)
+        self.assertEqual(len(list(out.glob("*.ko"))), 11)
         self.assertTrue((out / "extra.ko").is_file())
         meta = json.loads((out / "MODULES.json").read_text())
         self.assertEqual(meta["mode"], "all")
-        self.assertEqual(meta["module_count"], 5)
+        self.assertEqual(meta["module_count"], 11)
         load = [ln.strip() for ln in (out / "modules.load").read_text().splitlines()
                 if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(load[0], "qcom_dynamic_ramoops.ko")
         self.assertLess(load.index("dep1.ko"), load.index("usbmod.ko"))
+        self.assertLess(load.index("qcom_hwspinlock.ko"), load.index("smem.ko"))
+        self.assertLess(load.index("phy-generic.ko"), load.index("usbmod.ko"))
+        self.assertLess(load.index("qcom-ipcc.ko"), load.index("qti_pmic_glink.ko"))
 
     def test_archive_is_deterministic_and_verified(self):
         if not shutil.which("zstd"):
@@ -1055,13 +1117,17 @@ class VendorModulesExtractorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         meta = json.loads((out / "MODULES.json").read_text())
         self.assertEqual(meta["mode"], "usb-minimal")
-        self.assertGreaterEqual(meta["module_count"], 50)
+        self.assertEqual(meta["module_count"], 57)
+        self.assertEqual(meta["diagnostic_modules"], ["qcom_dynamic_ramoops"])
         load = [ln.strip()[:-3] for ln in (out / "modules.load").read_text().splitlines()
                 if ln.strip() and not ln.startswith("#")]
         self.assertEqual(len(load), meta["module_count"])
+        self.assertEqual(load[0], "qcom_dynamic_ramoops")
         for name in ("dwc3-msm", "phy-msm-m31-eusb2", "phy-msm-ssusb-qmp", "eud", "gcc-sun", "clk-rpmh",
                      "qcom-pdc", "rpmh-regulator", "qcom_rpmh", "cmd-db", "pinctrl-sun", "pinctrl-msm",
-                     "tcsrcc-sun", "qnoc-sun", "icc-rpmh", "arm_smmu", "gdsc-regulator", "qcom-scm"):
+                     "tcsrcc-sun", "qnoc-sun", "icc-rpmh", "arm_smmu", "gdsc-regulator", "qcom-scm",
+                     "qcom_hwspinlock", "qcom-ipcc", "qcom_dynamic_ramoops", "phy-generic", "smem",
+                     "qti_pmic_glink", "ucsi_qti_glink", "wcd_usbss_i2c"):
             self.assertIn(name, load)
         for dropped in ("debugcc-sun", "clk-dummy", "camcc-sun", "dispcc-sun", "msm_drm"):
             self.assertNotIn(dropped, load)
@@ -1074,6 +1140,14 @@ class VendorModulesExtractorTests(unittest.TestCase):
             for dep in deps.get(name, []):
                 if dep in pos:
                     self.assertLess(pos[dep], pos[name], f"{dep} must load before {name}")
+        # softdep pre: providers and DT supplier edges are ordered too
+        self.assertLess(pos["qcom_hwspinlock"], pos["smem"])
+        self.assertLess(pos["phy-generic"], pos["dwc3-msm"])
+        self.assertLess(pos["qcom-ipcc"], pos["qti_pmic_glink"])
+        self.assertLess(pos["qcom-pdc"], pos["pinctrl-msm"])
+        self.assertEqual(meta["ordering_pre"].get("smem"), ["qcom_hwspinlock"])
+        self.assertIn("qcom-ipcc", meta["ordering_pre"].get("qti_pmic_glink", []))
+        self.assertIn("phy-generic", meta["ordering_pre"].get("dwc3-msm", []))
         for line in (out / "SHA256SUMS").read_text().splitlines():
             digest, name = line.split("  ", 1)
             self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest, name)

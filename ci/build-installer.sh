@@ -14,7 +14,7 @@
 # Environment: REPO_ROOT, DIST, INSTALLER_OUT, INSTALLER_KERNEL (hybrid|mainline),
 #              INSTALLER_SYSROOT, INSTALLER_KERNEL_IMAGE, INSTALLER_DTB, INSTALLER_VENDOR_BOOT,
 #              STOCK_BOOT_A, INSTALLER_ALLOW_NO_DTB, INSTALLER_MODULES_DIR, VERSION
-#              INSTALLER_MODULES_DIR  directory with the 53 vendor .ko (+ modules.load) built by
+#              INSTALLER_MODULES_DIR  directory with the 57 vendor .ko (+ modules.load) built by
 #                                     ci/extract-vendor-modules.py; default out/vendor-modules when
 #                                     present (without modules the GKI kernel has no UDC driver and
 #                                     /dev/ttyGS0 never appears)

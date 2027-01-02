@@ -18,10 +18,22 @@ from a stock vendor_boot image (or --all for the full 322-module fallback):
      and the few SoC base nodes that are referenced implicitly (aoss, cmd-db, smem, tlmm)
   5. map every provider compatible to vendor modules via the modules' `alias=of:...` modinfo
      strings, with explicit overrides for drivers that ship no MODULE_DEVICE_TABLE alias
-     (qcom,gdsc -> gdsc-regulator, qcom,rpmh-{vrm,arc}-regulator -> rpmh-regulator)
-  6. close the set with the stock lib/modules/modules.dep dependency lists
-  7. write a deterministic, deps-first modules.load (init insmods in this order), MODULES.json
-     (no timestamps, no host paths) and SHA256SUMS; optionally pack a deterministic .tar.zst.
+     (qcom,gdsc -> gdsc-regulator, qcom,rpmh-{vrm,arc}-regulator -> rpmh-regulator).  The graph
+     also follows `hwlocks` (smem -> /soc/hwlock -> qcom_hwspinlock) and the PMIC-glink node's
+     `depends-on-supply` (qti_pmic_glink -> qcom,ipcc -> qcom-ipcc).
+  6. close the set with the stock lib/modules/modules.dep dependency lists AND the stock
+     lib/modules/modules.softdep "pre:" provider edges (smem -> qcom_hwspinlock,
+     dwc3-msm -> phy-generic, pinctrl-msm -> qcom-pdc, ...); missing softdep tokens that are
+     not shipped in this vendor ramdisk are ignored.
+  7. always add qcom_dynamic_ramoops (binds qcom,ramoops and registers the builtin "ramoops"
+     platform device) so the .278 kernel's PSTORE_RAM backend exposes /sys/fs/pstore and
+     /dev/pmsg0 for post-reboot diagnostics; it is placed first in modules.load.
+  8. write a deterministic, deps-first modules.load (hard deps + softdep pre: + DT supplier
+     edges; init insmods in this order), MODULES.json (no timestamps, no host paths) and
+     SHA256SUMS; optionally pack a deterministic .tar.zst.
+
+Default TB378FC output: 57 modules (53 USB/USB-supplier closure + qcom_hwspinlock + qcom-ipcc +
+phy-generic + qcom_dynamic_ramoops).
 
 --all skips steps 4-6 and ships every .ko found in the vendor ramdisk (fallback if a minimal set
 still fails to probe the UDC on hardware).
@@ -74,7 +86,13 @@ COMPAT_MODULE_OVERRIDES = {
 # TB378FC DTB compatibles of the USB controller nodes (the graph roots).
 USB_ROOT_COMPATIBLES = ("qcom,dwc-usb3-msm", "snps,dwc3")
 # SoC base nodes every provider stack needs but that are not phandle-referenced from USB nodes.
-BASE_COMPATIBLES = ("qcom,aoss-qmp", "qcom,cmd-db", "qcom,smem", "qcom,sun-tlmm")
+# qcom,qti-pmic-glink is the Type-C role/cable stack (its depends-on-supply points at qcom,ipcc).
+BASE_COMPATIBLES = ("qcom,aoss-qmp", "qcom,cmd-db", "qcom,smem", "qcom,sun-tlmm",
+                    "qcom,qti-pmic-glink")
+# Diagnostics bridge: qcom_dynamic_ramoops binds qcom,ramoops and registers the builtin "ramoops"
+# platform device so PSTORE_RAM exposes /sys/fs/pstore + /dev/pmsg0 for post-reboot log retention.
+DIAGNOSTIC_COMPATIBLES = ("qcom,ramoops",)
+DIAGNOSTIC_MODULES = ("qcom_dynamic_ramoops",)
 # Fixed contract: never write extracted binaries anywhere inside the repo except out/.
 OUTPUT_FILES = ("modules.load", "MODULES.json", "SHA256SUMS")
 
@@ -339,6 +357,7 @@ def usb_provider_graph(dtb: bytes) -> tuple[set[str], list[str], list[str]]:
         raise ExtractError("DTB has no USB controller node (compatible " +
                            " / ".join(USB_ROOT_COMPATIBLES) + ")")
     roots += [n for n in nodes if any(c in BASE_COMPATIBLES for c in _compatible(n))]
+    roots += [n for n in nodes if any(c in DIAGNOSTIC_COMPATIBLES for c in _compatible(n))]
 
     seen: dict[str, dict] = {}
     providers: set[str] = set()
@@ -356,7 +375,8 @@ def usb_provider_graph(dtb: bytes) -> tuple[set[str], list[str], list[str]]:
         queue.extend(refs(node))
     # removable nodes are matched by compatible; keep paths sorted for deterministic metadata
     return providers, sorted(seen), sorted({c for n in roots for c in _compatible(n)
-                                           if c in USB_ROOT_COMPATIBLES or c in BASE_COMPATIBLES})
+                                           if (c in USB_ROOT_COMPATIBLES or c in BASE_COMPATIBLES
+                                               or c in DIAGNOSTIC_COMPATIBLES)})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -393,6 +413,137 @@ def module_compat_map(modules: dict[str, bytes]) -> dict[str, set[str]]:
     return mapping
 
 
+def parse_modules_softdep(data: bytes) -> dict[str, list[str]]:
+    """Parse stock lib/modules/modules.softdep: module -> names required before it ("pre:")."""
+    out: dict[str, list[str]] = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line.startswith("softdep "):
+            continue
+        tokens = line.split()
+        if len(tokens) < 4:
+            continue
+        name, mode = tokens[1], None
+        for tok in tokens[2:]:
+            if tok == "pre:":
+                mode = "pre"
+            elif tok == "post:":
+                mode = None
+            elif mode == "pre":
+                out.setdefault(name, []).append(tok)
+    return out
+
+
+def resolve_module_token(token: str, modules: dict[str, bytes]) -> str | None:
+    """Map a softdep token (module name uses _ or -) to an actual .ko stem in the ramdisk."""
+    for cand in (token, token.replace("_", "-"), token.replace("-", "_")):
+        if cand in modules:
+            return cand
+    return None
+
+
+def build_module_softpre(modules: dict[str, bytes],
+                         softdep_blob: bytes | None) -> dict[str, list[str]]:
+    """Resolved hard ordering edges from MODULE_SOFTDEP pre: entries present in the ramdisk.
+
+    Stock modules.dep only lists symbol dependencies, so provider drivers loaded via softdep
+    (smem -> qcom_hwspinlock, dwc3-msm -> phy-generic, pinctrl-msm -> qcom-pdc, ...) must be
+    inserted explicitly before their consumers; missing tokens (not shipped in this vendor
+    ramdisk, e.g. phy-msm-snps-hs) are ignored."""
+    raw = parse_modules_softdep(softdep_blob) if softdep_blob else {}
+    entries: dict[str, list[str]] = {}
+    for raw_name, tokens in raw.items():
+        name = resolve_module_token(raw_name, modules)
+        if name is None:
+            continue
+        entries.setdefault(name, []).extend(tokens)
+    for name, data in modules.items():
+        if name in entries:
+            continue
+        for match in re.finditer(rb"softdep=([^\x00]+)\x00", data):
+            value = match.group(1).decode("utf-8", "replace")
+            tokens = []
+            mode = None
+            for tok in value.split():
+                if tok == "pre:":
+                    mode = "pre"
+                elif tok == "post:":
+                    mode = None
+                elif mode == "pre":
+                    tokens.append(tok)
+            if tokens:
+                entries.setdefault(name, []).extend(tokens)
+    resolved: dict[str, list[str]] = {}
+    for name, tokens in entries.items():
+        deps: list[str] = []
+        for tok in tokens:
+            dep = resolve_module_token(tok, modules)
+            if dep is not None and dep not in deps:
+                deps.append(dep)
+        if deps:
+            resolved[name] = deps
+    return resolved
+
+
+def dt_module_ordering(dtb: bytes, modules: dict[str, bytes]) -> dict[str, list[str]]:
+    """Extra pre-load edges from DT suppliers (hwlocks, depends-on-supply) between modules."""
+    nodes = parse_fdt_nodes(dtb)
+    by_phandle: dict[int, dict] = {}
+    for node in nodes:
+        ph = _u32(node["props"].get("phandle", b""))
+        if ph is not None:
+            by_phandle[ph] = node
+    compat_to_mod = module_compat_map(modules)
+
+    def modules_for(node: dict) -> list[str]:
+        out: list[str] = []
+        for compat in _compatible(node):
+            for mod in sorted(compat_to_mod.get(compat, ())):
+                if mod in modules and mod not in out:
+                    out.append(mod)
+        return out
+
+    edges: dict[str, list[str]] = {}
+    for node in nodes:
+        consumers = modules_for(node)
+        if not consumers:
+            continue
+        for prop, cells_key in (("depends-on-supply", None), ("hwlocks", "#hwlock-cells")):
+            raw = node["props"].get(prop)
+            if not raw:
+                continue
+            i = 0
+            while i + 4 <= len(raw):
+                tgt = by_phandle.get(struct.unpack_from(">I", raw, i)[0])
+                i += 4
+                if tgt is None:
+                    continue
+                if cells_key is None:
+                    cells = 0
+                else:
+                    cells = _u32(tgt["props"].get(cells_key, b"")) or 0
+                    i += 4 * cells
+                for consumer in consumers:
+                    for provider in modules_for(tgt):
+                        if provider == consumer:
+                            continue
+                        lst = edges.setdefault(consumer, [])
+                        if provider not in lst:
+                            lst.append(provider)
+    return edges
+
+
+def merge_pre_edges(*maps: dict[str, list[str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for mapping in maps:
+        for name, deps in mapping.items():
+            lst = out.setdefault(name, [])
+            for dep in deps:
+                if dep not in lst:
+                    lst.append(dep)
+    return out
+
+
 def parse_modules_dep(data: bytes) -> dict[str, list[str]]:
     deps: dict[str, list[str]] = {}
     for line in data.decode("utf-8", "replace").splitlines():
@@ -406,8 +557,9 @@ def parse_modules_dep(data: bytes) -> dict[str, list[str]]:
     return deps
 
 
-def topo_order(selected: set[str], deps: dict[str, list[str]]) -> list[str]:
-    """Dependencies first; deterministic (alphabetical tie-break)."""
+def topo_order(selected: set[str], deps: dict[str, list[str]],
+               softpre: dict[str, list[str]] | None = None) -> list[str]:
+    """Dependencies first (hard modules.dep deps and softdep pre: edges); deterministic."""
     order: list[str] = []
     state: dict[str, int] = {}
 
@@ -418,6 +570,9 @@ def topo_order(selected: set[str], deps: dict[str, list[str]]) -> list[str]:
         for dep in deps.get(name, []):
             if dep in selected:
                 visit(dep)
+        for dep in (softpre or {}).get(name, []):
+            if dep in selected:
+                visit(dep)
         state[name] = 2
         order.append(name)
 
@@ -426,10 +581,18 @@ def topo_order(selected: set[str], deps: dict[str, list[str]]) -> list[str]:
     return order
 
 
+def prioritize_diagnostics(order: list[str]) -> list[str]:
+    """Load the pstore bridge first so kernel probe output of later modules is captured too."""
+    front = [n for n in DIAGNOSTIC_MODULES if n in order]
+    return front + [n for n in order if n not in front]
+
+
 def select_modules(modules: dict[str, bytes], deps: dict[str, list[str]],
-                   providers: set[str], *, all_modules: bool) -> tuple[list[str], set[str]]:
+                   providers: set[str], *, all_modules: bool,
+                   softpre: dict[str, list[str]] | None = None) -> tuple[list[str], set[str]]:
+    softpre = softpre or {}
     if all_modules:
-        return topo_order(set(modules), deps), set()
+        return prioritize_diagnostics(topo_order(set(modules), deps, softpre)), set()
     compatible_to_modules = module_compat_map(modules)
     seeds: set[str] = set()
     for compat in sorted(providers):
@@ -448,10 +611,11 @@ def select_modules(modules: dict[str, bytes], deps: dict[str, list[str]],
             raise ExtractError(f"modules.dep closure needs {name}.ko which is missing from the vendor ramdisk")
         selected.add(name)
         queue.extend(d for d in deps.get(name, []) if d not in selected)
+        queue.extend(d for d in softpre.get(name, []) if d not in selected)
     missing_deps = sorted({d for n in selected for d in deps.get(n, []) if d not in selected})
     if missing_deps:
         raise ExtractError(f"modules.dep closure unresolved: {missing_deps}")
-    return topo_order(selected, deps), seeds
+    return prioritize_diagnostics(topo_order(selected, deps, softpre)), seeds
 
 
 # ---------------------------------------------------------------------------------------------
@@ -554,15 +718,19 @@ def run(args) -> dict:
     if dep_blob is None and not args.all:
         raise ExtractError("vendor ramdisk has no lib/modules/modules.dep (needed for the dependency closure)")
     deps = parse_modules_dep(dep_blob) if dep_blob is not None else {}
+    softpre = merge_pre_edges(
+        build_module_softpre(modules, entries.get("lib/modules/modules.softdep")),
+        dt_module_ordering(dtb, modules))
 
     if args.all:
-        order, seeds = select_modules(modules, deps, set(), all_modules=True)
+        order, seeds = select_modules(modules, deps, set(), all_modules=True, softpre=softpre)
         mode = "all"
         providers: list[str] = []
         nodes: list[str] = []
     else:
         providers_set, nodes, roots = usb_provider_graph(dtb)
-        order, seeds = select_modules(modules, deps, providers_set, all_modules=False)
+        order, seeds = select_modules(modules, deps, providers_set, all_modules=False,
+                                      softpre=softpre)
         mode = "usb-minimal"
         providers = sorted(providers_set)
 
@@ -577,9 +745,14 @@ def run(args) -> dict:
             "selected_index": dtb_info["selected_index"],
             "dtb_count": dtb_info["dtb_count"],
         },
-        "closure": ("all lib/modules/*.ko from the vendor ramdisk" if args.all else
-                    "DTB USB provider graph + stock modules.dep closure"),
+        "closure": ("all lib/modules/*.ko from the vendor ramdisk (softdep pre: ordering)"
+                    if args.all else
+                    "DTB USB provider graph (incl. hwlocks / PMIC-glink supplier) + stock "
+                    "modules.dep + softdep pre: closure + qcom_dynamic_ramoops pstore bridge"),
         "seed_modules": sorted(seeds),
+        "diagnostic_modules": [n for n in DIAGNOSTIC_MODULES if n in order],
+        "ordering_pre": {n: [d for d in softpre.get(n, []) if d in set(order)]
+                         for n in order if any(d in set(order) for d in softpre.get(n, []))},
         "provider_compatibles": providers,
         "graph_nodes": nodes,
     }

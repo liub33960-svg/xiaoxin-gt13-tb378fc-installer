@@ -8,10 +8,12 @@
 #
 #   1. mounts proc/sys, brings up /dev (devtmpfs if the kernel has it; the stock GKI kernel has
 #      CONFIG_DEVTMPFS=n, so fall back to tmpfs + mknod), loads modules shipped in /lib/modules
-#   2. brings up the USB CDC-ACM gadget through configfs -> /dev/ttyGS0 (UDC from the SoC USB
-#      controller; node created via /sys/class/tty/ttyGS0/dev when devtmpfs is unavailable)
-#   3. probes block devices read-only (foxshuo device-probe) -> /run/board.env
-#   4. execs `python3 -m foxshuo agent-serve --product TB378FC` with the FSW1 wire on /dev/ttyGS0
+#   2. enables pstore/pmsg diagnostics (qcom_dynamic_ramoops bridges qcom,ramoops to the builtin
+#      ramoops driver; every diagnostic line is mirrored to /dev/kmsg and /dev/pmsg0)
+#   3. forces usb_role to "device", brings up the USB CDC-ACM gadget through configfs ->
+#      /dev/ttyGS0 (node created via /sys/class/tty/ttyGS0/dev when devtmpfs is unavailable)
+#   4. probes block devices read-only (foxshuo device-probe) -> /run/board.env
+#   5. execs `python3 -m foxshuo agent-serve --product TB378FC` with the FSW1 wire on /dev/ttyGS0
 set -u
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -19,10 +21,24 @@ export PYTHONPATH=/opt/foxshuo/src
 export PYTHONDONTWRITEBYTECODE=1
 PY=/usr/bin/python3.12
 KMSG=/dev/kmsg
+PMSG=/dev/pmsg0
+PMSG_READY=""
+BACKLOG=""
 
 say() {
-  printf 'foxshuo-init: %s\n' "$*" > "$KMSG" 2>/dev/null || true
-  printf 'foxshuo-init: %s\n' "$*"
+  _msg="foxshuo-init: $*"
+  printf '%s\n' "$_msg" > "$KMSG" 2>/dev/null || true
+  if [ -n "${PMSG_READY:-}" ]; then
+    printf '%s\n' "$_msg" > "$PMSG" 2>/dev/null || true
+  else
+    BACKLOG="${BACKLOG}${_msg}
+"
+  fi
+  printf '%s\n' "$_msg"
+}
+
+err_text() {
+  tr '\n' ' ' < /tmp/last.err 2>/dev/null | cut -c1-180
 }
 
 die() {
@@ -68,12 +84,68 @@ populate_basic_dev() {
 populate_basic_dev
 
 say "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+say "kernel: $(cat /proc/version 2>/dev/null)"
+
+# Configfs helpers: capture the kernel error text of every failed write/mkdir for diagnostics.
+cfs_write() { # cfs_write <path> <value> <label>
+  if printf '%s' "$2" > "$1" 2>/tmp/last.err; then
+    return 0
+  fi
+  say "configfs: write $3 failed: $(err_text)"
+  return 1
+}
+
+cfs_mkdir() { # cfs_mkdir <path> <label>
+  if mkdir -p "$1" 2>/tmp/last.err; then
+    return 0
+  fi
+  say "configfs: mkdir $2 failed: $(err_text)"
+  return 1
+}
+
+# pmsg (pstore user-space frontend) node: devtmpfs is off, so create /dev/pmsg0 from sysfs.
+make_pmsg_node() {
+  [ -e "$PMSG" ] && return 0
+  _dev=""
+  for _f in /sys/class/pmsg/pmsg0/dev /sys/class/pmsg/*/dev /sys/devices/virtual/pmsg/*/dev \
+            /sys/class/misc/pmsg/dev; do
+    [ -r "$_f" ] || continue
+    _dev="$(cat "$_f" 2>/dev/null)" || continue
+    [ -n "$_dev" ] && break
+  done
+  [ -n "$_dev" ] || return 1
+  _maj="${_dev%%:*}"
+  _min="${_dev##*:}"
+  [ -n "$_maj" ] && [ -n "$_min" ] || return 1
+  mknod -m 600 "$PMSG" c "$_maj" "$_min" 2>/dev/null && return 0
+  return 1
+}
+
+enable_pmsg() {
+  [ -e "$PMSG" ] || return 1
+  if [ -n "${BACKLOG:-}" ]; then
+    _flush="$BACKLOG"
+    printf '%s' "$_flush" | while IFS= read -r _line || [ -n "$_line" ]; do
+      [ -n "$_line" ] || continue
+      printf '%s\n' "$_line" > "$PMSG" 2>/dev/null || true
+    done
+  fi
+  if printf 'foxshuo-init: pstore pmsg online\n' > "$PMSG" 2>/dev/null; then
+    PMSG_READY=1
+    BACKLOG=""
+    return 0
+  fi
+  return 1
+}
 
 # Optional modules (/lib/modules/*.ko).
 #   * Preferred: /lib/modules/modules.load lists the exact deps-first load order produced by
-#     ci/extract-vendor-modules.py (the GKI kernel has no UDC driver built in: dwc3-msm.ko and its
-#     clock / PHY / regulator / interconnect / IOMMU chain must be loaded for /sys/class/udc to
-#     appear).  Every insmod result is logged individually to /dev/kmsg; a failure never aborts.
+#     ci/extract-vendor-modules.py (hard modules.dep deps + softdep pre: + DT supplier edges).
+#     The GKI kernel has no UDC driver built in: dwc3-msm.ko and its clock / PHY / regulator /
+#     interconnect / IOMMU / hwspinlock chain must be loaded for /sys/class/udc to appear.
+#     Every insmod result (including the kernel's stderr text) is logged; a failure never aborts.
+#     qcom_dynamic_ramoops.ko is first: it registers the builtin ramoops/pstore backend so later
+#     probe messages and the init log survive a warm reboot in /sys/fs/pstore.
 #   * Fallback (no modules.load): repeated passes over the glob, up to 24 passes, because insmod
 #     does not resolve dependencies.
 if [ -d /lib/modules ]; then
@@ -90,11 +162,15 @@ if [ -d /lib/modules ]; then
         mod_failed=$((mod_failed + 1))
         continue
       fi
-      if insmod "$ko" 2>/dev/null; then
+      : > /tmp/last.err
+      insmod "$ko" 2>/tmp/last.err
+      rc=$?
+      if [ "$rc" -eq 0 ]; then
         say "insmod $m: ok"
         mod_ok=$((mod_ok + 1))
       else
-        say "insmod $m: failed"
+        err="$(err_text)"
+        say "insmod $m: failed rc=$rc: ${err:-no stderr}"
         mod_failed=$((mod_failed + 1))
       fi
     done < /lib/modules/modules.load
@@ -129,9 +205,94 @@ if [ -d /lib/modules ]; then
   fi
 fi
 
-# Report the UDC controllers visible to configfs (empty here means the USB probe chain failed).
-udc_list="$(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
-say "udc: ${udc_list:-<none>}"
+# --- pstore retention: snapshot previous records before writing new pmsg entries -------------
+# qcom_dynamic_ramoops.ko was loaded above; the builtin ramoops driver has now exposed any
+# records left by the previous boot under /sys/fs/pstore (readable again from a rooted Android
+# boot because the same 0xc2000000 reserved region is no-map in the stock DTB as well).
+save_prev_pstore() {
+  [ -d /sys/fs/pstore ] || { say "pstore: /sys/fs/pstore not present"; return 0; }
+  _found=0
+  for _f in /sys/fs/pstore/*; do
+    [ -f "$_f" ] || continue
+    _b="${_f##*/}"
+    if cat "$_f" > "/run/prev-pstore-${_b}" 2>/dev/null; then
+      _sz="$(wc -c < "/run/prev-pstore-${_b}" 2>/dev/null | tr -d ' ')"
+      say "pstore: previous ${_b} saved (${_sz:-?} B) to /run/prev-pstore-${_b}"
+      _found=1
+    fi
+  done
+  [ "$_found" = 1 ] || say "pstore: no previous records in /sys/fs/pstore"
+  ls -l /sys/fs/pstore 2>/dev/null | while IFS= read -r _line; do
+    say "pstore: ${_line}"
+  done
+}
+save_prev_pstore
+
+make_pmsg_node || true
+enable_pmsg || true
+if [ -n "${PMSG_READY:-}" ]; then
+  say "pstore: /dev/pmsg0 online; init log is mirrored to /sys/fs/pstore pmsg zone"
+else
+  say "pstore: /dev/pmsg0 unavailable (ramoops/pstore backend not registered)"
+fi
+
+# --- diagnostic snapshots (written to both /dev/kmsg and /dev/pmsg0) -------------------------
+dump_udc_diag() {
+  udc_list="$(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+  say "udc: ${udc_list:-<none>}"
+  for _d in /sys/class/udc/*; do
+    [ -e "$_d" ] || continue
+    say "diag: udc ${_d##*/} state=$(cat "$_d/state" 2>/dev/null)"
+  done
+}
+
+dump_supplier_diag() {
+  for _e in /sys/class/extcon/*; do
+    [ -e "$_e" ] || continue
+    say "diag: extcon ${_e##*/} state=$(cat "$_e/state" 2>/dev/null)"
+  done
+  for _r in /sys/class/usb_role/*; do
+    [ -e "$_r" ] || continue
+    say "diag: usb_role ${_r##*/} role=$(cat "$_r/role" 2>/dev/null)"
+  done
+  mkdir -p /sys/kernel/debug 2>/dev/null || true
+  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+  if [ -r /sys/kernel/debug/devices_deferred ]; then
+    _n=0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+      [ -n "$_line" ] || continue
+      say "deferred: $_line"
+      _n=$((_n + 1))
+    done < /sys/kernel/debug/devices_deferred
+    say "diag: deferred devices: $_n"
+  else
+    say "diag: /sys/kernel/debug/devices_deferred unavailable"
+  fi
+}
+
+force_device_role() {
+  for _r in /sys/class/usb_role/*/role; do
+    [ -e "$_r" ] || continue
+    if printf '%s' device > "$_r" 2>/tmp/last.err; then
+      say "usb_role: set ${_r} -> device"
+    else
+      say "usb_role: set ${_r} -> device failed: $(err_text)"
+    fi
+  done
+}
+
+dump_dmesg_summary() {
+  dmesg 2>/dev/null | grep -v 'foxshuo-init' \
+    | grep -i -E 'smem|hwspin|ipcc|glink|pmic|ucsi|eud|dwc|usb|phy-|rpmh|aoss|pinctrl|regulator|deferred|ramoops|pstore|gcc|qnoc|icc' \
+    | tail -n 120 | while IFS= read -r _line; do
+        [ -n "$_line" ] || continue
+        say "dmesg: $(printf '%s' "$_line" | cut -c1-200)"
+      done
+}
+
+dump_udc_diag
+dump_supplier_diag
+force_device_role
 
 # --- 2. USB CDC-ACM gadget (configfs) -> /dev/ttyGS0 ----------------------------------------
 # The stock kernel builds USB_CONFIGFS/USB_CONFIGFS_ACM/USB_F_ACM/USB_LIBCOMPOSITE in; the UDC is
@@ -175,23 +336,40 @@ make_ttygs_node() {
 
 start_gadget() {
   if [ ! -d /sys/kernel/config/usb_gadget ]; then
-    mount -t configfs none /sys/kernel/config 2>/dev/null || return 1
+    mkdir -p /sys/kernel/config 2>/dev/null || true
+    if ! mount -t configfs none /sys/kernel/config 2>/tmp/last.err; then
+      say "configfs: mount /sys/kernel/config failed: $(err_text)"
+      return 1
+    fi
+    say "configfs: mounted at /sys/kernel/config"
   fi
-  [ -d /sys/kernel/config/usb_gadget ] || return 1
+  [ -d /sys/kernel/config/usb_gadget ] || { say "configfs: /sys/kernel/config/usb_gadget missing"; return 1; }
   udc="$(wait_udc)" || { say "warning: no UDC in /sys/class/udc"; return 1; }
+  say "configfs: using UDC $udc"
   G=/sys/kernel/config/usb_gadget/foxshuo
-  mkdir -p "$G" || return 1
-  printf '%s' "${FOXSHUO_USB_VENDOR:-0x18d1}" > "$G/idVendor"
-  printf '%s' "${FOXSHUO_USB_PRODUCT:-0x4ee7}" > "$G/idProduct"
-  mkdir -p "$G/strings/0x409"
-  printf '%s' "${FOXSHUO_SERIAL:-TB378FC0000}" > "$G/strings/0x409/serialnumber"
-  printf 'foxshuo' > "$G/strings/0x409/manufacturer"
-  printf 'TB378FC installer' > "$G/strings/0x409/product"
-  mkdir -p "$G/configs/c.1/strings/0x409"
-  printf 'ACM serial' > "$G/configs/c.1/strings/0x409/configuration"
-  mkdir -p "$G/functions/acm.usb0" || return 1
-  [ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
-  printf '%s' "$udc" > "$G/UDC" || return 1
+  cfs_mkdir "$G" "gadget" || return 1
+  cfs_write "$G/idVendor" "${FOXSHUO_USB_VENDOR:-0x18d1}" idVendor || return 1
+  cfs_write "$G/idProduct" "${FOXSHUO_USB_PRODUCT:-0x4ee7}" idProduct || return 1
+  cfs_write "$G/bcdUSB" "0x0200" bcdUSB || true
+  cfs_write "$G/bcdDevice" "0x0100" bcdDevice || true
+  cfs_mkdir "$G/strings/0x409" "strings/0x409" || return 1
+  cfs_write "$G/strings/0x409/serialnumber" "${FOXSHUO_SERIAL:-TB378FC0000}" serialnumber || true
+  cfs_write "$G/strings/0x409/manufacturer" "foxshuo" manufacturer || true
+  cfs_write "$G/strings/0x409/product" "TB378FC installer" product || true
+  cfs_mkdir "$G/configs/c.1/strings/0x409" "configs/c.1/strings/0x409" || return 1
+  cfs_write "$G/configs/c.1/strings/0x409/configuration" "ACM serial" configuration || true
+  cfs_write "$G/configs/c.1/MaxPower" "250" MaxPower || true
+  cfs_mkdir "$G/functions/acm.usb0" "functions/acm.usb0" || return 1
+  if [ ! -e "$G/configs/c.1/acm.usb0" ]; then
+    if ! ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>/tmp/last.err; then
+      say "configfs: symlink acm.usb0 failed: $(err_text)"
+      return 1
+    fi
+  fi
+  if ! printf '%s' "$udc" > "$G/UDC" 2>/tmp/last.err; then
+    say "configfs: bind UDC $udc failed: $(err_text)"
+    return 1
+  fi
   say "USB CDC-ACM gadget bound to $udc"
   return 0
 }
@@ -207,7 +385,14 @@ while [ "$i" -lt 100 ]; do
 done
 if [ ! -e /dev/ttyGS0 ]; then
   say "warning: /dev/ttyGS0 not present; agent diagnostics will go to the console only"
+else
+  say "ttyGS0: /dev/ttyGS0 ready"
 fi
+for _d in /sys/class/udc/*; do
+  [ -e "$_d" ] || continue
+  say "diag: udc ${_d##*/} state_after_bind=$(cat "$_d/state" 2>/dev/null)"
+done
+dump_dmesg_summary
 
 # --- 3. read-only block device probe --------------------------------------------------------
 DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; MODEM_IMAGE=""; VENDOR_IMAGE=""
