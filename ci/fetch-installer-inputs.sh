@@ -6,6 +6,9 @@
 # Environment (all optional, at least one kernel source is required):
 #   INSTALLER_KERNEL_URL   arm64 Linux Image (plain or .gz)      -> INSTALLER_KERNEL_IMAGE
 #   INSTALLER_DTB_URL      TB378FC arm64 DTB                      -> INSTALLER_DTB
+#   INSTALLER_VENDOR_BOOT_URL  stock vendor_boot.img (carries the TB378FC Linux DTB)
+#                          -> INSTALLER_VENDOR_BOOT (and, when no INSTALLER_DTB_URL is given,
+#                             extracts + normalizes the DTB -> INSTALLER_DTB)
 #   STOCK_BOOT_A_URL       stock .278 boot_a image (hybrid)       -> STOCK_BOOT_A
 #   *_SHA256               expected SHA-256 for each (recommended; mismatch aborts)
 #   INSTALLER_INPUT_DIR    output directory (default out/installer-inputs)
@@ -68,9 +71,29 @@ if fetch "stock boot_a (hybrid)" "${STOCK_BOOT_A_URL:-}" "$OUT/boot_a_stock.img"
   found_kernel=1
 fi
 [ "$found_kernel" = 1 ] || fail "no kernel source: set INSTALLER_KERNEL_URL (mainline Image) or STOCK_BOOT_A_URL (stock .278 boot_a for the hybrid route) as repository secrets"
+found_dtb=0
 if fetch "TB378FC DTB" "${INSTALLER_DTB_URL:-}" "$OUT/tb378fc.dtb" "${INSTALLER_DTB_SHA256:-}"; then
   emit INSTALLER_DTB "$OUT/tb378fc.dtb"
-else
-  echo "warning: no INSTALLER_DTB_URL; build-installer.sh will require INSTALLER_ALLOW_NO_DTB=1 to proceed" >&2
+  found_dtb=1
+fi
+if fetch "stock vendor_boot (TB378FC DTB source)" "${INSTALLER_VENDOR_BOOT_URL:-}" \
+     "$OUT/vendor_boot.img" "${INSTALLER_VENDOR_BOOT_SHA256:-}"; then
+  emit INSTALLER_VENDOR_BOOT "$OUT/vendor_boot.img"
+  if [ "$found_dtb" = 0 ] && [ -f "$REPO_ROOT/installer-build/build_installer.py" ]; then
+    log "extract TB378FC DTB from vendor_boot.img (SunP tree, qcom,msm-id normalized)"
+    if python3 "$REPO_ROOT/installer-build/build_installer.py" \
+         --extract-dtb-from-vendor-boot "$OUT/vendor_boot.img" --dtb-out "$OUT/tb378fc.dtb" \
+         > "$OUT/extract-dtb.log" 2>&1; then
+      emit INSTALLER_DTB "$OUT/tb378fc.dtb"
+      found_dtb=1
+      dtb_sha="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$OUT/tb378fc.dtb")"
+      log "TB378FC DTB extracted ($dtb_sha)"
+    else
+      echo "warning: could not extract DTB from vendor_boot.img (see $OUT/extract-dtb.log); build-installer.sh can still pass INSTALLER_VENDOR_BOOT directly" >&2
+    fi
+  fi
+fi
+if [ "$found_dtb" = 0 ]; then
+  echo "warning: no INSTALLER_DTB_URL / INSTALLER_VENDOR_BOOT_URL; build-installer.sh will require INSTALLER_ALLOW_NO_DTB=1 to proceed (boot v2 needs a DTB on real hardware)" >&2
 fi
 log "installer inputs ready in $OUT"

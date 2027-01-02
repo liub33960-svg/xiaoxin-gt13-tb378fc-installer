@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the TB378FC RAM installer image: installer.img (Android boot v4, AVB signed, <= 96 MiB).
+"""Build the TB378FC RAM installer image: installer.img (Android boot v2, AVB signed, <= 96 MiB).
+
+Android boot header v2 (NOT v4): on Android 15 / TB378FC the Qualcomm ABL treats a boot v4 image as
+a GKI boot image and forces loading the on-disk vendor_boot_a + init_boot_a, ignoring the ramdisk
+inside installer.img (the tablet just boots stock Android).  A self-contained in-RAM installer
+must use boot header v2 with kernel + ramdisk + an independent DTB section (same as upstream
+tools/boot-hook.py write_v2_boot); the DTB comes from --dtb FILE or is extracted from a stock
+vendor_boot image with --vendor-boot FILE (pure Python, nothing stock is stored in Git).
 
 What goes into the ramdisk (staged from an Ubuntu arm64 sysroot, no host tools needed):
     /bin/busybox (+ applets)            shell + coreutils
@@ -14,13 +21,22 @@ What goes into the ramdisk (staged from an Ubuntu arm64 sysroot, no host tools n
 Kernel / DTB injection contract (nothing is bundled in Git):
     --kernel FILE       | env TB378FC_KERNEL   arm64 Linux Image (plain or gzip)
     --stock-boot-a FILE                        take the kernel out of a stock boot v4 image (hybrid route)
-    --dtb FILE          | env TB378FC_DTB      arm64 DTB, appended to the kernel (8-byte aligned) unless
-                                               --dtb-mode none; missing DTB is a hard error unless --allow-no-dtb.
-A missing kernel aborts with an explicit message naming both routes and the environment variables.
+    --dtb FILE          | env TB378FC_DTB      arm64 DTB placed in the boot v2 DTB section
+    --vendor-boot FILE  | env TB378FC_VENDOR_BOOT
+                                               stock vendor_boot image; its SunP Linux DTB is extracted
+                                               automatically and its qcom,msm-id normalized to the four
+                                               TB378FC SoC pairs (see boot_v2.extract_dtb_from_vendor_boot)
+    --dtb-mode embed|none                      embed (default) puts the DTB in the v2 dtb section;
+                                               none records it only (experiment; ABL will not boot it)
+    --extract-dtb-from-vendor-boot FILE --dtb-out FILE
+                                               standalone helper: extract + normalize the DTB and exit
+A missing kernel or DTB aborts with an explicit message naming every route and environment variable.
 
-Verification built in: boot signature vbmeta + AVB footer are produced in pure Python
-(foxshuo.boot_pack), and the finished image is re-verified (hash, RSA signature, boot signature,
-kernel/ramdisk presence, embedded SUMS, hard 96 MiB limit) before the command exits 0.
+Verification built in: the boot v2 header (id SHA-1 over sections, header_version=2, header_size=1660,
+clean kernel without appended DTB), independent dtb section, gzip ramdisk, embedded
+PREBUILT-SHA256SUMS and the AVB footer are produced/checked in pure Python (foxshuo.boot_pack), and
+the finished image is re-verified (hash, RSA signature, sections, embedded SUMS, hard 96 MiB limit)
+before the command exits 0.
 """
 from __future__ import annotations
 
@@ -40,6 +56,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(REPO / "src" / "installer"))
 sys.path.insert(0, str(HERE))
 
+import boot_v2  # noqa: E402
 import boot_v4  # noqa: E402
 from foxshuo import boot_pack  # noqa: E402
 from foxshuo import __version__ as FOXSHUO_VERSION  # noqa: E402
@@ -47,13 +64,21 @@ from foxshuo import __version__ as FOXSHUO_VERSION  # noqa: E402
 HARD_LIMIT = 96 * 1024 * 1024          # boot_a partition size on TB378FC (100,663,296 B)
 DEFAULT_BOOT_BYTES = HARD_LIMIT
 AVB_RESERVE = 64 * 1024
-DEFAULT_CMDLINE = ("rdinit=/init foxshuo.installer=1 console=tty0 panic=10 softlockup_panic=1 "
-                   "cpuidle.off=1 loglevel=7")
+# Stock .278 GKI kernel notes (checked against its embedded IKCONFIG):
+#   * CONFIG_BLK_DEV_INITRD=y + CONFIG_RD_GZIP=y: rdinit=/init runs our /init from the gzip initramfs.
+#   * CONFIG_VT=n / CONFIG_FB=n: there is no tty0 console; the GKI built-in cmdline already carries
+#     console=ttynull, so we keep it plus console=tty0 for non-GKI kernels.
+#   * CONFIG_DEVTMPFS=n: /init must create device nodes itself (tmpfs + mknod) - see installer-build/init.
+#   * CONFIG_USB_CONFIGFS=y + CONFIG_USB_CONFIGFS_ACM=y + CONFIG_USB_F_ACM=y + CONFIG_USB_LIBCOMPOSITE=y:
+#     the configfs CDC-ACM gadget is built into the kernel; the UDC itself comes from the SoC USB driver.
+#   * Android boot v2 cmdline field is 512 bytes (max 511); this string is ~110 bytes.
+DEFAULT_CMDLINE = ("rdinit=/init foxshuo.installer=1 console=ttynull console=tty0 loglevel=7 "
+                   "panic=10 softlockup_panic=1 cpuidle.off=1")
 
 APPLETS = ("sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty watchdog blockdev dd "
            "base64 gzip gunzip sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod "
            "modprobe readlink ls ip udhcpc date chown du env grep cut wc kill ps pidof dmesg chmod "
-           "touch mktemp timeout hexdump find sort uniq df free seq losetup blkid mountpoint "
+           "touch mktemp timeout hexdump find sort uniq df free seq losetup blkid mountpoint mknod "
            "switch_root").split()
 
 # name -> candidate paths inside the sysroot (relative)
@@ -113,7 +138,10 @@ def resolve_kernel(kernel_arg: str | None, stock_boot_a: str | None = None, *,
             "  For the TB378FC installer you must supply the arm64 Linux kernel (not bundled in Git):\n"
             "    --kernel <Image>            (or env TB378FC_KERNEL=/path/to/Image; plain or gzip)\n"
             "    --stock-boot-a <boot_a.img> (hybrid route: reuse the kernel inside the stock .278 boot image)\n"
-            "  and the matching DTB with --dtb <zhiyu.dtb> or TB378FC_DTB=/path/to/zhiyu.dtb.")
+            "  and the matching DTB with --dtb <zhiyu.dtb> (env TB378FC_DTB) or extracted from a stock\n"
+            "  vendor_boot image with --vendor-boot <vendor_boot.img> (env TB378FC_VENDOR_BOOT).\n"
+            "  To produce the standalone DTB file first:\n"
+            "    python3 installer-build/build_installer.py --extract-dtb-from-vendor-boot vendor_boot.img --dtb-out tb378fc.dtb")
     if blob[:2] == b"\x1f\x8b":
         try:
             blob = gzip.decompress(blob)
@@ -128,8 +156,25 @@ def resolve_kernel(kernel_arg: str | None, stock_boot_a: str | None = None, *,
     return blob, origin
 
 
-def resolve_dtb(dtb_arg: str | None, *, allow_no_dtb: bool = False,
-                environ: dict | None = None) -> tuple[bytes | None, str]:
+def extract_dtb_from_vendor_boot_file(vendor_boot: str | Path, *, socs=boot_v2.TB378FC_SOCS
+                                      ) -> tuple[bytes, dict]:
+    """Read a stock vendor_boot image and return (normalized TB378FC DTB bytes, metadata)."""
+    path = Path(vendor_boot)
+    if not path.is_file():
+        raise BuildError(f"--vendor-boot file not found: {path}")
+    try:
+        return boot_v2.extract_dtb_from_vendor_boot(path.read_bytes(), socs=socs)
+    except boot_v2.BootV2Error as exc:
+        raise BuildError(f"cannot extract TB378FC DTB from {path.name}: {exc}") from None
+
+
+def resolve_dtb(dtb_arg: str | None, *, vendor_boot_arg: str | None = None,
+                allow_no_dtb: bool = False, environ: dict | None = None) -> tuple[bytes | None, str]:
+    """Return (arm64 DTB bytes | None, origin description).
+
+    Precedence: --dtb / TB378FC_DTB  >  --vendor-boot / TB378FC_VENDOR_BOOT (extract + normalize
+    the SunP DTB from a stock vendor_boot image)  >  --allow-no-dtb (experiment only).
+    """
     env = os.environ if environ is None else environ
     blob, origin = None, "none"
     if dtb_arg:
@@ -142,22 +187,32 @@ def resolve_dtb(dtb_arg: str | None, *, allow_no_dtb: bool = False,
         if not path.is_file():
             raise BuildError(f"TB378FC_DTB points to a missing file: {path}")
         blob, origin = path.read_bytes(), f"TB378FC_DTB {path.name}"
+    if blob is not None and blob[:8] == boot_v2.VENDOR_BOOT_MAGIC:
+        raise BuildError(
+            f"{origin} is a vendor_boot image (VNDRBOOT), not a standalone DTB: pass it with "
+            "--vendor-boot <vendor_boot.img> (or env TB378FC_VENDOR_BOOT) to extract the TB378FC DTB")
+    if blob is None:
+        vb_arg = vendor_boot_arg or env.get("TB378FC_VENDOR_BOOT")
+        if vb_arg:
+            path = Path(vb_arg)
+            label = "--vendor-boot" if vendor_boot_arg else "TB378FC_VENDOR_BOOT"
+            blob, info = extract_dtb_from_vendor_boot_file(path)
+            origin = (f"{label} {path.name} (stock SunP DTB #{info['selected_index']} "
+                      f"{info['selected_model']!r}, {info['dtb_count']} dtb(s); "
+                      f"qcom,msm-id normalized to {len(info['normalized_msm_id'])} TB378FC SoC pairs)")
     if blob is None:
         if allow_no_dtb:
             return None, "none (--allow-no-dtb)"
         raise BuildError(
-            "no DTB given: pass --dtb <tb378fc.dtb> or set TB378FC_DTB=/path/to/tb378fc.dtb\n"
-            "  (the TB378FC Linux DTB is not bundled in Git; for an experiment without one, add --allow-no-dtb)")
+            "no DTB given: pass --dtb <tb378fc.dtb> / TB378FC_DTB=/path/to/tb378fc.dtb, or\n"
+            "  --vendor-boot <vendor_boot.img> / TB378FC_VENDOR_BOOT=/path/to/vendor_boot.img to extract\n"
+            "  the stock TB378FC Linux DTB automatically (it is never stored in Git). For an experiment\n"
+            "  without a DTB, add --allow-no-dtb.\n"
+            "  Standalone extraction: python3 installer-build/build_installer.py \\\n"
+            "    --extract-dtb-from-vendor-boot vendor_boot.img --dtb-out tb378fc.dtb")
     if blob[:4] != b"\xd0\x0d\xfe\xed":
         raise BuildError(f"DTB from {origin} does not start with the FDT magic d00dfeed")
     return blob, origin
-
-
-def append_dtb(kernel: bytes, dtb: bytes, align: int = 8) -> tuple[bytes, int]:
-    """Append DTB to the arm64 Image (8-byte aligned, the usual CONFIG_ARM64_APPENDED_DTB layout)."""
-    offset = len(kernel) + (-len(kernel) % align)
-    out = kernel + b"\x00" * (offset - len(kernel)) + dtb
-    return out, offset
 
 
 # ---------------------------------------------------------------------------------------------
@@ -349,43 +404,46 @@ def build_initramfs(root: Path, work: Path) -> tuple[bytes, bytes]:
 
 def build_boot_image(kernel: bytes, dtb: bytes | None, *, dtb_mode: str, initramfs: bytes, cmdline: str,
                      key_pem: str | bytes, boot_bytes: int, salt: bytes = b"\x00" * 32,
-                     props=boot_pack.AVB_DEFAULT_PROPS, dtb_align: int = 8) -> dict:
-    """Assemble header + kernel (+dtb) + ramdisk + boot signature + AVB footer. Returns parts."""
+                     props=boot_pack.AVB_DEFAULT_PROPS) -> dict:
+    """Assemble an Android boot v2 payload (header + kernel + ramdisk + independent DTB section)
+    and seal it with a pure-Python signed AVB hash footer into the boot partition size."""
     if boot_bytes > HARD_LIMIT:
         raise BuildError(f"boot_bytes {boot_bytes} exceeds the 96 MiB boot_a limit ({HARD_LIMIT})")
     if boot_bytes % 4096:
         raise BuildError("boot_bytes must be a multiple of 4096")
-    boot_kernel, dtb_offset = kernel, None
-    if dtb is not None and dtb_mode == "embed":
-        boot_kernel, dtb_offset = append_dtb(kernel, dtb, dtb_align)
-    prefix = boot_v4.build_prefix(boot_kernel, initramfs, cmdline=cmdline)
-    sig_vbmeta = boot_pack.avb_make_vbmeta(prefix, partition_name="boot", key_pem=key_pem,
-                                           props=props, salt=salt)
-    image = boot_v4.attach_signature(prefix, sig_vbmeta)
+    dtb_section = dtb if (dtb is not None and dtb_mode == "embed") else b""
+    try:
+        payload = boot_v2.build_boot_v2(kernel, initramfs, dtb_section, cmdline=cmdline)
+    except boot_v2.BootV2Error as exc:
+        raise BuildError(f"cannot build Android boot v2 image: {exc}") from None
+    parsed_header = boot_v2.parse_boot_v2(payload, verify_id=True)
+    if parsed_header["kernel"] != kernel or parsed_header["ramdisk"] != initramfs \
+            or parsed_header["dtb"] != dtb_section:
+        raise BuildError("boot v2 payload self-check failed: section bytes differ from inputs")
     budget = boot_bytes - AVB_RESERVE
-    if len(image) > budget:
+    if len(payload) > budget:
         raise BuildError(
             "installer.img does not fit into the boot partition:\n"
-            f"  header page        4096 B\n"
-            f"  kernel              {len(kernel)} B (arm64 Image)"
-            + (f" + dtb {len(dtb)} B" if dtb is not None and dtb_mode == "embed" else "") + "\n"
+            f"  header page        4096 B (Android boot v2, header_size {boot_v2.HEADER_V2_SIZE})\n"
+            f"  kernel              {len(kernel)} B (arm64 Image)\n"
             f"  ramdisk             {len(initramfs)} B (gzip initramfs)\n"
-            f"  boot signature     16384 B (4-page vbmeta)\n"
-            f"  total image        {len(image)} B vs budget {budget} B "
+            f"  dtb section         {len(dtb_section)} B (v2 dtb_size; independent of the kernel)\n"
+            f"  total payload       {len(payload)} B vs budget {budget} B "
             f"(boot partition {boot_bytes} B - 64 KiB AVB reserve); "
             f"shrink the sysroot (drop unused .so files / stdlib) or free space in the kernel")
     try:
-        sealed = boot_pack.avb_add_hash_footer(image, partition_size=boot_bytes, partition_name="boot",
+        sealed = boot_pack.avb_add_hash_footer(payload, partition_size=boot_bytes, partition_name="boot",
                                                key_pem=key_pem, props=props, salt=salt)
     except boot_pack.BootPackError as exc:
         raise BuildError(f"AVB sealing failed: {exc}") from None
-    return dict(sealed=sealed, image=image, prefix=prefix, sig_vbmeta=sig_vbmeta,
-                boot_kernel=boot_kernel, dtb_offset=dtb_offset)
+    return dict(sealed=sealed, payload=payload, dtb_section=dtb_section,
+                dtb_offset=parsed_header["dtb_off"] if dtb_section else None,
+                parsed=parsed_header)
 
 
 def verify_installer(image: bytes, *, key_pem: str | bytes, expect_sums: bytes | None = None,
-                     limit: int = HARD_LIMIT) -> dict:
-    """Re-verify a finished installer.img; raises BuildError on any inconsistency."""
+                     limit: int = HARD_LIMIT, require_dtb: bool | None = None) -> dict:
+    """Re-verify a finished installer.img (Android boot v2 + AVB footer); raises BuildError."""
     problems: list[str] = []
     if len(image) > limit:
         problems.append(f"image {len(image)} B exceeds the limit {limit} B")
@@ -394,20 +452,32 @@ def verify_installer(image: bytes, *, key_pem: str | bytes, expect_sums: bytes |
     avb = boot_pack.avb_verify(image, key_pem)
     if not avb["ok"]:
         problems.extend(f"AVB footer: {p}" for p in avb["problems"])
-    parsed = boot_v4.parse_boot_v4(image)
+    try:
+        parsed = boot_v2.parse_boot_v2(image)
+    except boot_v2.BootV2Error as exc:
+        raise BuildError(f"installer.img verification failed:\n  not a boot v2 image: {exc}") from None
+    if parsed["header_version"] != 2 or parsed["header_size"] != boot_v2.HEADER_V2_SIZE:
+        problems.append(f"unexpected boot header v{parsed['header_version']} / size {parsed['header_size']}")
     if parsed["kernel_size"] == 0:
         problems.append("kernel_size is 0")
     if parsed["ramdisk_size"] == 0:
         problems.append("ramdisk_size is 0 (initramfs missing)")
     if not parsed["ramdisk"].startswith(b"\x1f\x8b"):
         problems.append("ramdisk is not gzip compressed")
-    sig = parsed["boot_signature"]
-    if len(sig) != boot_v4.SIGNATURE_SIZE:
-        problems.append(f"boot signature is {len(sig)} B, expected {boot_v4.SIGNATURE_SIZE}")
+    if not boot_v2.is_arm64_image(parsed["kernel"]):
+        problems.append("kernel section is not an arm64 Linux Image")
+    if parsed["dtb_size"]:
+        if parsed["dtb"][:4] != b"\xd0\x0d\xfe\xed":
+            problems.append("dtb section does not start with the FDT magic d00dfeed")
+        if not parsed["id_ok"]:
+            problems.append("boot v2 header id (SHA-1 of kernel/ramdisk/dtb) is stale")
     else:
-        sig_check = boot_pack.avb_verify_vbmeta(sig, key_pem)
-        if not sig_check["ok"]:
-            problems.extend(f"boot signature: {p}" for p in sig_check["problems"])
+        if require_dtb is True:
+            problems.append("dtb_size is 0 (independent boot v2 DTB section missing)")
+        if any(parsed["dtb"]):
+            problems.append("dtb section has bytes but dtb_size is 0")
+    if parsed["dtb_size"] and not parsed["dtb"]:
+        problems.append("dtb_size exceeds the image")
     if expect_sums is not None:
         try:
             raw_cpio = gzip.decompress(parsed["ramdisk"]) if parsed["ramdisk"].startswith(b"\x1f\x8b") else b""
@@ -418,8 +488,7 @@ def verify_installer(image: bytes, *, key_pem: str | bytes, expect_sums: bytes |
             problems.append("embedded PREBUILT-SHA256SUMS not found inside the initramfs")
     if problems:
         raise BuildError("installer.img verification failed:\n  " + "\n  ".join(problems))
-    return dict(boot_signature=sig_check if len(sig) == boot_v4.SIGNATURE_SIZE else None,
-                parsed=parsed, avb=avb)
+    return dict(parsed=parsed, avb=avb)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -427,6 +496,10 @@ def verify_installer(image: bytes, *, key_pem: str | bytes, expect_sums: bytes |
 # ---------------------------------------------------------------------------------------------
 
 def build_installer(args) -> dict:
+    if not getattr(args, "sysroot", None):
+        raise BuildError("--sysroot is required to build installer.img")
+    if not getattr(args, "out", None):
+        raise BuildError("--out is required to build installer.img")
     sysroot = Path(args.sysroot).resolve()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -434,14 +507,16 @@ def build_installer(args) -> dict:
     release_base = args.release_base
 
     kernel, kernel_origin = resolve_kernel(args.kernel, args.stock_boot_a)
-    dtb, dtb_origin = resolve_dtb(args.dtb, allow_no_dtb=args.allow_no_dtb)
+    dtb, dtb_origin = resolve_dtb(args.dtb, vendor_boot_arg=getattr(args, "vendor_boot", None),
+                                  allow_no_dtb=args.allow_no_dtb)
     key_pem = Path(args.key).read_text(encoding="utf-8")
     salt = bytes.fromhex(args.salt_hex) if args.salt_hex else b"\x00" * 32
     if len(salt) != 32:
         raise BuildError("--salt must be exactly 32 bytes of hex")
     cmdline = args.cmdline or DEFAULT_CMDLINE
-    if len(cmdline.encode()) > boot_v4.CMDLINE_SIZE:
-        raise BuildError(f"cmdline is too long ({len(cmdline.encode())} > {boot_v4.CMDLINE_SIZE})")
+    if len(cmdline.encode()) > boot_v2.MAX_CMDLINE_BYTES:
+        raise BuildError(f"cmdline is too long ({len(cmdline.encode())} > {boot_v2.MAX_CMDLINE_BYTES} "
+                         "bytes; Android boot v2 cmdline field is 512 bytes including NUL)")
     sums_path = Path(args.prebuilt_sums) if args.prebuilt_sums else None
     expect_sums = sums_path.read_bytes() if sums_path else None
 
@@ -458,23 +533,29 @@ def build_installer(args) -> dict:
     parts = build_boot_image(kernel, dtb, dtb_mode=args.dtb_mode, initramfs=initramfs, cmdline=cmdline,
                              key_pem=key_pem, boot_bytes=args.boot_bytes, salt=salt)
     sealed = parts["sealed"]
-    checks = verify_installer(sealed, key_pem=key_pem, expect_sums=expect_sums, limit=HARD_LIMIT)
+    checks = verify_installer(sealed, key_pem=key_pem, expect_sums=expect_sums, limit=HARD_LIMIT,
+                              require_dtb=(dtb is not None and args.dtb_mode == "embed"))
 
     image_path = out / "installer.img"
     image_path.write_bytes(sealed)
     dtb_sha = hashlib.sha256(dtb).hexdigest() if dtb is not None else None
+    parsed = parts["parsed"]
     summary = dict(
         version=version, image=image_path.name, image_bytes=len(sealed),
         image_sha256=hashlib.sha256(sealed).hexdigest(),
-        boot_bytes=args.boot_bytes, limit_bytes=HARD_LIMIT,
+        boot_header="android-v2", boot_header_size=boot_v2.HEADER_V2_SIZE,
+        boot_bytes=args.boot_bytes, limit_bytes=HARD_LIMIT, payload_bytes=len(parts["payload"]),
         kernel_source=args.kernel_source, kernel_origin=kernel_origin,
         kernel_sha256=hashlib.sha256(kernel).hexdigest(), kernel_bytes=len(kernel),
+        kernel_addr=parsed["kernel_addr"], ramdisk_addr=parsed["ramdisk_addr"],
+        tags_addr=parsed["tags_addr"], dtb_addr=parsed["dtb_addr"],
         dtb_origin=dtb_origin, dtb_sha256=dtb_sha, dtb_bytes=len(dtb) if dtb is not None else 0,
-        dtb_mode=args.dtb_mode, dtb_offset=parts["dtb_offset"],
+        dtb_mode=args.dtb_mode, dtb_section_bytes=len(parts["dtb_section"]),
+        dtb_offset=parts["dtb_offset"],
         cmdline=cmdline, cmdline_bytes=len(cmdline.encode()),
         initramfs_gz_bytes=len(initramfs), initramfs_raw_bytes=raw_size,
         initramfs_sha256=hashlib.sha256(initramfs).hexdigest(),
-        boot_signature_vbmeta_bytes=len(parts["sig_vbmeta"]),
+        avb_partition_bytes=args.boot_bytes,
         embedded_sums_sha256=stage["sums_sha256"],
         foxshuo_version=FOXSHUO_VERSION, tools=stage["tools"],
         rootfs=dict(libs=stage["libs"], modules=stage["modules"], stdlib_files=stage["stdlib_files"]),
@@ -483,22 +564,53 @@ def build_installer(args) -> dict:
     return summary
 
 
+def run_extract_dtb(args) -> dict:
+    """Standalone: extract + normalize the TB378FC DTB from a stock vendor_boot image."""
+    dtb, info = extract_dtb_from_vendor_boot_file(args.extract_dtb_from_vendor_boot)
+    target = args.dtb_out
+    if not target:
+        if not args.out:
+            raise BuildError("--extract-dtb-from-vendor-boot needs --dtb-out FILE (or --out DIR)")
+        target = str(Path(args.out) / "tb378fc.dtb")
+    out_path = Path(target)
+    if out_path.is_dir():
+        out_path = out_path / "tb378fc.dtb"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(dtb)
+    summary = dict(
+        action="extract-dtb",
+        dtb_file=out_path.name, dtb_bytes=len(dtb), dtb_sha256=info["sha256"],
+        selected_dtb_index=info["selected_index"], available_dtbs=info["dtb_count"],
+        selected_model=info["selected_model"], selected_compatible=info["selected_compatible"],
+        source_msm_id=info["selected_msm_id"], msm_id=info["normalized_msm_id"],
+        source_dtb_offset=info["source_dtb_offset"],
+    )
+    (out_path.parent / (out_path.name + ".json")).write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return summary
+
+
 def make_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--sysroot", required=True, help="Ubuntu arm64 sysroot (busybox, python3.12, e2fsprogs, f2fs-tools)")
+    p.add_argument("--sysroot", help="Ubuntu arm64 sysroot (busybox, python3.12, e2fsprogs, f2fs-tools)")
     p.add_argument("--kernel", help="arm64 Linux Image (plain or gzip); env TB378FC_KERNEL")
     p.add_argument("--stock-boot-a", help="stock boot v4 image to take the kernel from (hybrid route)")
-    p.add_argument("--dtb", help="arm64 DTB; env TB378FC_DTB")
+    p.add_argument("--dtb", help="arm64 DTB placed in the boot v2 dtb section; env TB378FC_DTB")
+    p.add_argument("--vendor-boot", help="stock vendor_boot v3/v4 image to extract the TB378FC DTB "
+                   "from (SunP tree, qcom,msm-id normalized); env TB378FC_VENDOR_BOOT")
     p.add_argument("--dtb-mode", choices=("embed", "none"), default="embed",
-                   help="embed = append the DTB to the kernel (default); none = record it only")
+                   help="embed = put the DTB in the boot v2 dtb section (default); none = omit it (experiment)")
     p.add_argument("--allow-no-dtb", action="store_true", help="build without a DTB (experiment only)")
+    p.add_argument("--extract-dtb-from-vendor-boot", metavar="VENDOR_BOOT",
+                   help="standalone: extract + normalize the TB378FC DTB and exit (no sysroot needed)")
+    p.add_argument("--dtb-out", help="output DTB path for --extract-dtb-from-vendor-boot")
     p.add_argument("--modules", help="directory with *.ko to ship in /lib/modules")
     p.add_argument("--prebuilt-sums", help="PREBUILT-SHA256SUMS to embed at /opt/foxshuo/prebuilt.sha256")
     p.add_argument("--foxshuo-src", default=str(REPO / "src" / "installer"), help="directory holding foxshuo/")
     p.add_argument("--init", default=str(HERE / "init"), help="init script to place at /init")
     p.add_argument("--key", default=str(REPO / "resources" / "keys" / "avb_testkey_rsa4096.pem"),
                    help="AVB RSA-4096 signing key (PEM)")
-    p.add_argument("--out", required=True, help="output directory (installer.img + build.json)")
+    p.add_argument("--out", help="output directory (installer.img + build.json)")
     p.add_argument("--version", default="0.0.0-dev")
     p.add_argument("--release-base", help="URL prefix where this release's assets live")
     p.add_argument("--kernel-source", choices=("hybrid", "mainline"), default="hybrid")
@@ -511,6 +623,12 @@ def make_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = make_parser().parse_args(argv)
     try:
+        if args.extract_dtb_from_vendor_boot:
+            summary = run_extract_dtb(args)
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            print(f"\nwrote {summary['dtb_file']}: {summary['dtb_bytes']} B, "
+                  f"sha256={summary['dtb_sha256']} ({summary['selected_model']})")
+            return 0
         summary = build_installer(args)
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)

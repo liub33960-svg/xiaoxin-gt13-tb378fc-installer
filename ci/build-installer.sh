@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Build installer.img (<= 96 MiB, Android boot v4 for `fastboot boot`, zero flash) with the
+# Build installer.img (<= 96 MiB, Android boot header v2 for `fastboot boot`, zero flash) with the
 # PREBUILT-SHA256SUMS of the current prebuilt dist embedded, then append it to the SUMS and re-run
-# the compliance gate.
+# the compliance gate.  Boot v2 is required: a boot v4 image makes TB378FC's ABL load the on-disk
+# stock vendor_boot/init_boot and ignore our ramdisk (it boots stock Android instead).
 #
-# The builder lives in installer-build/ (build_installer.py + boot_v4.py + init):
+# The builder lives in installer-build/ (build_installer.py + boot_v2.py + boot_v4.py + init):
 #   * "hybrid"   (default): kernel taken from the stock .278 boot_a (--stock-boot-a), our slim
-#                initramfs; needs the TB378FC DTB (INSTALLER_DTB) unless INSTALLER_ALLOW_NO_DTB=1.
-#   * "mainline": INSTALLER_KERNEL_IMAGE (arm64 Image, plain or gzip) + TB378FC DTB.
+#                initramfs; DTB from INSTALLER_DTB or extracted from INSTALLER_VENDOR_BOOT, unless
+#                INSTALLER_ALLOW_NO_DTB=1 (experiment only).
+#   * "mainline": INSTALLER_KERNEL_IMAGE (arm64 Image, plain or gzip) + same DTB sources.
 #
 # Environment: REPO_ROOT, DIST, INSTALLER_OUT, INSTALLER_KERNEL (hybrid|mainline),
-#              INSTALLER_SYSROOT, INSTALLER_KERNEL_IMAGE, INSTALLER_DTB, STOCK_BOOT_A,
-#              INSTALLER_ALLOW_NO_DTB, VERSION
+#              INSTALLER_SYSROOT, INSTALLER_KERNEL_IMAGE, INSTALLER_DTB, INSTALLER_VENDOR_BOOT,
+#              STOCK_BOOT_A, INSTALLER_ALLOW_NO_DTB, VERSION
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,6 +51,7 @@ fi
 ARGS=(--sysroot "$SYSROOT" --out "$INSTALLER_OUT" --version "$VERSION"
       --kernel-source "$INSTALLER_KERNEL" --prebuilt-sums "$INSTALLER_OUT/prebuilt.sha256")
 [ -n "${INSTALLER_DTB:-}" ] && ARGS+=(--dtb "$INSTALLER_DTB")
+[ -n "${INSTALLER_VENDOR_BOOT:-}" ] && ARGS+=(--vendor-boot "$INSTALLER_VENDOR_BOOT")
 if [ "$INSTALLER_KERNEL" = "hybrid" ]; then
   [ -n "${STOCK_BOOT_A:-}" ] || fail "hybrid route needs STOCK_BOOT_A=<stock .278 boot_a image> (never committed; see docs/GITHUB_CI_FIRST_RUN.md)"
   ARGS+=(--stock-boot-a "$STOCK_BOOT_A")
@@ -73,11 +76,17 @@ log "installer.img size: $size bytes ($(awk -v s="$size" 'BEGIN{printf "%.2f", s
 python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" <<'PY'
 import hashlib, json, sys
 meta = json.load(open(sys.argv[1]))
+if meta.get("boot_header") != "android-v2":
+    raise SystemExit(f"installer.img is not Android boot v2: boot_header={meta.get('boot_header')!r} "
+                     "(boot v4 makes TB378FC ABL fall back to stock vendor_boot)")
+if meta.get("dtb_mode") == "embed" and not meta.get("dtb_section_bytes"):
+    raise SystemExit("boot v2 dtb section is empty (DTB not embedded)")
 want = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
 got = meta.get("embedded_sums_sha256")
 if got != want:
     raise SystemExit(f"embedded SUMS mismatch: image has {got}, expected {want}")
-print(f"embedded SUMS verified (sha256={got[:16]}...)")
+print(f"embedded SUMS verified (sha256={got[:16]}...), boot_header=android-v2, "
+      f"dtb_section={meta.get('dtb_section_bytes')} B")
 PY
 
 cp "$IMG" "$DIST/installer.img"

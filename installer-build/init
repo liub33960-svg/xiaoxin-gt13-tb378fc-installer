@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # foxshuoInstaller v2 — TB378FC installer.img /init (busybox ash, runs as PID 1 in the RAM env)
 #
-#   1. mounts proc/sys/devtmpfs/tmpfs, loads modules shipped in /lib/modules
-#   2. brings up the USB CDC-ACM gadget through configfs -> /dev/ttyGS0
+# Booted from an Android boot v2 image (standalone RAM installer, independent DTB section) with
+# the stock .278 GKI kernel;  nothing is written to any partition until the host acknowledges a
+# complete backup (see foxshuo/agent.py).
+#
+#   1. mounts proc/sys, brings up /dev (devtmpfs if the kernel has it; the stock GKI kernel has
+#      CONFIG_DEVTMPFS=n, so fall back to tmpfs + mknod), loads modules shipped in /lib/modules
+#   2. brings up the USB CDC-ACM gadget through configfs -> /dev/ttyGS0 (UDC from the SoC USB
+#      controller; node created via /sys/class/tty/ttyGS0/dev when devtmpfs is unavailable)
 #   3. probes block devices read-only (foxshuo device-probe) -> /run/board.env
 #   4. execs `python3 -m foxshuo agent-serve --product TB378FC` with the FSW1 wire on /dev/ttyGS0
-#
-# Nothing here writes to any partition: the agent refuses writes until the host has acknowledged
-# a complete backup of GPT + boot_a (+ boot_b) (see foxshuo/agent.py).
 set -u
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
@@ -31,27 +34,118 @@ die() {
   while :; do sleep 3600; done
 }
 
-# --- 1. pseudo filesystems -------------------------------------------------------------------
+# --- 1. pseudo filesystems + /dev ------------------------------------------------------------
 mount -t proc proc /proc 2>/dev/null || say "warning: /proc mount failed"
 mount -t sysfs sysfs /sys 2>/dev/null || say "warning: /sys mount failed"
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || say "warning: devtmpfs mount failed"
-mkdir -p /dev/pts /dev/block /run /tmp /mnt
+mkdir -p /dev /dev/pts /dev/block /run /tmp /mnt
+if mount -t devtmpfs devtmpfs /dev 2>/dev/null; then
+  say "devtmpfs mounted"
+else
+  # Stock GKI kernel has CONFIG_DEVTMPFS=n: use tmpfs and create the nodes ourselves.
+  mount -t tmpfs -o mode=0755 tmpfs /dev 2>/dev/null || say "warning: /dev tmpfs mount failed"
+fi
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o mode=0755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
 
-for ko in /lib/modules/*.ko; do
-  [ -f "$ko" ] || continue
-  say "loading module $ko"
-  insmod "$ko" 2>/dev/null || say "warning: insmod $ko failed"
-done
+make_node() { # make_node <path> <mode> <major> <minor>
+  [ -e "$1" ] && return 0
+  mknod -m "$2" "$1" c "$3" "$4" 2>/dev/null && return 0
+  return 1
+}
+
+populate_basic_dev() {
+  make_node /dev/console 600 5 1
+  make_node /dev/null 666 1 3
+  make_node /dev/zero 666 1 5
+  make_node /dev/full 666 1 7
+  make_node /dev/random 666 1 8
+  make_node /dev/urandom 666 1 9
+  make_node /dev/kmsg 600 1 11
+  make_node /dev/tty 666 5 0
+  make_node /dev/ptmx 666 5 2
+}
+populate_basic_dev
+
+say "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+
+# Optional modules (/lib/modules/*.ko).  insmod does not resolve dependencies, so load in
+# repeated passes until nothing new succeeds (works with or without modules.dep).
+if [ -d /lib/modules ]; then
+  any_ko=0
+  for ko in /lib/modules/*.ko; do [ -f "$ko" ] && any_ko=1; done
+  if [ "$any_ko" = 1 ]; then
+    pending=""
+    for ko in /lib/modules/*.ko; do [ -f "$ko" ] && pending="$pending $ko"; done
+    pass=1
+    while [ -n "$pending" ] && [ "$pass" -le 6 ]; do
+      next=""
+      progressed=0
+      for ko in $pending; do
+        if insmod "$ko" 2>/dev/null; then
+          progressed=1
+        else
+          next="$next $ko"
+        fi
+      done
+      [ "$progressed" = 1 ] || break
+      pending="$next"
+      pass=$((pass + 1))
+    done
+    if [ -n "$pending" ]; then
+      say "warning: modules failed to load:$pending"
+    else
+      say "modules loaded"
+    fi
+  fi
+fi
 
 # --- 2. USB CDC-ACM gadget (configfs) -> /dev/ttyGS0 ----------------------------------------
+# The stock kernel builds USB_CONFIGFS/USB_CONFIGFS_ACM/USB_F_ACM/USB_LIBCOMPOSITE in; the UDC is
+# provided by the SoC USB controller (vendor_boot bootconfig names it a600000.dwc3).  On the GKI
+# kernel the UDC may take a moment to probe, so wait for /sys/class/udc before binding.
+find_udc() {
+  want=""
+  for u in /sys/class/udc/*; do
+    [ -e "$u" ] || continue
+    name="${u##*/}"
+    case "$name" in
+      *a600000*) printf '%s\n' "$name"; return 0 ;;
+    esac
+    [ -n "$want" ] || want="$name"
+  done
+  [ -n "$want" ] || return 1
+  printf '%s\n' "$want"
+  return 0
+}
+
+wait_udc() {
+  i=0
+  while [ "$i" -lt 100 ]; do
+    udc="$(find_udc)" && { printf '%s\n' "$udc"; return 0; }
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+make_ttygs_node() {
+  [ -e /dev/ttyGS0 ] && return 0
+  [ -r /sys/class/tty/ttyGS0/dev ] || return 1
+  dev="$(cat /sys/class/tty/ttyGS0/dev 2>/dev/null)" || return 1
+  maj="${dev%%:*}"
+  min="${dev##*:}"
+  [ -n "$maj" ] && [ -n "$min" ] || return 1
+  mknod -m 660 /dev/ttyGS0 c "$maj" "$min" 2>/dev/null && return 0
+  return 1
+}
+
 start_gadget() {
   if [ ! -d /sys/kernel/config/usb_gadget ]; then
     mount -t configfs none /sys/kernel/config 2>/dev/null || return 1
   fi
   [ -d /sys/kernel/config/usb_gadget ] || return 1
+  udc="$(wait_udc)" || { say "warning: no UDC in /sys/class/udc"; return 1; }
   G=/sys/kernel/config/usb_gadget/foxshuo
   mkdir -p "$G" || return 1
   printf '%s' "${FOXSHUO_USB_VENDOR:-0x18d1}" > "$G/idVendor"
@@ -64,8 +158,6 @@ start_gadget() {
   printf 'ACM serial' > "$G/configs/c.1/strings/0x409/configuration"
   mkdir -p "$G/functions/acm.usb0" || return 1
   [ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" || return 1
-  udc="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
-  [ -n "$udc" ] || { say "warning: no UDC in /sys/class/udc"; return 1; }
   printf '%s' "$udc" > "$G/UDC" || return 1
   say "USB CDC-ACM gadget bound to $udc"
   return 0
@@ -74,7 +166,9 @@ start_gadget() {
 start_gadget || say "warning: CDC-ACM gadget setup failed; waiting for an existing /dev/ttyGS0"
 
 i=0
-while [ ! -e /dev/ttyGS0 ] && [ "$i" -lt 100 ]; do
+while [ "$i" -lt 100 ]; do
+  make_ttygs_node && break
+  [ -e /dev/ttyGS0 ] && break
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done

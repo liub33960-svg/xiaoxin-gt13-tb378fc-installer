@@ -1,7 +1,7 @@
 # Phase 7 进展与说明（上线收口：installer-build + Windows python-embed + 设备探测 + CI 对齐）
 
 > 更新：2027-01-01 深夜　目录：`stage4/foxshuoInstaller_v2/`（未改动 `stage4/foxshuoInstaller/`、`voiddel_26c91/`、`原厂备份/`；未连接真机，无任何 fastboot 操作）
-> 验证：`python3 -m unittest discover -s tests -p "test_*.py"` → **191 tests OK（1 skipped：本机无 PyYAML），约 74 s**；`python3 ci/compliance_check.py src resources ci pins installer-build` 在存在 `__pycache__` 时 PASS。
+> 验证：`python3 -m unittest discover -s tests -p "test_*.py"` → **265 tests OK（1 skipped：本机无 PyYAML），约 109 s**；`python3 ci/compliance_check.py src resources ci pins installer-build` 在存在 `__pycache__` 时 PASS。
 > 首次 CI 试跑请直接看 [`docs/GITHUB_CI_FIRST_RUN.md`](GITHUB_CI_FIRST_RUN.md)。
 
 ## 1. 两个拍板决策的落地
@@ -25,9 +25,16 @@
 
 ## 2. `installer-build/`（TB378FC 专用 installer.img 构建）
 
-新增三个文件，全部纯 Python/标准库，无 Docker、无 mkbootimg、无 avbtool：
+新增文件全部纯 Python/标准库，无 Docker、无 mkbootimg、无 avbtool。**2027-01-02 真机实测后已从 boot v4 切换为 Android boot header v2**（真机 `fastboot boot` 一个 boot v4 镜像时，TB378FC 的 ABL 会强制加载磁盘上的原厂 `vendor_boot_a`+`init_boot_a` 并忽略镜像内 ramdisk，直接进入原厂 Android；独立内存安装器必须用自带独立 DTB 段的 boot v2）。
 
-### 2.1 `installer-build/boot_v4.py` — Android boot v4 镜像
+### 2.1 `installer-build/boot_v2.py` — Android boot v2 镜像 + vendor_boot DTB 提取
+
+- `build_boot_v2(kernel, ramdisk, dtb, cmdline=…, os_version=0, addresses=(0x8000,0x1000000,0x100,0x1f00000))`：header 页（`ANDROID!`、`header_version=2`、`header_size=1660`、cmdline 512 B 字段、SHA-1 `id` 覆盖 kernel/ramdisk/second/recovery_dtbo/dtb、`dtb_size@1648`/`dtb_addr@1652`）+ kernel 页对齐 + ramdisk 页对齐 + **独立 DTB 段**（页对齐，不再拼到 kernel 末尾）。字段布局与上游 `tools/boot-hook.py::write_v2_boot` 一致。
+- `parse_boot_v2(data, verify_id=…)`：解析 header/各段偏移与字节，校验 `header_version==2`、`header_size==1660`、无 second、`id` SHA-1；遇到 v4 明确报错（指出 v4 会让 ABL 回退原厂 vendor_boot）。
+- `parse_vendor_boot(data)`：纯 Python 解析 `vendor_boot` v3/v4（`VNDRBOOT`，page 4096，header 2112/2128，提取 cmdline/vendor_ramdisk/dtb 段偏移）。
+- `extract_dtb_from_vendor_boot(data, socs=TB378FC_SOCS)`：遍历 dtb 段内串联的 FDT（本机 `vendor_boot_b.img` 有 15 棵：Kera/Sun/SunP/Tuna），按根节点 `qcom,msm-id` 选出 TB378FC 的 **SunP** 树（`[639,65536]`，`compatible=["qcom,sunp"]`），再用 `list_socs()` 把根 `qcom,msm-id` 改写为上游 `boards/zhiyu/board.toml [boot] socs` 的四组 `[[639,65536],[639,131072],[16777855,65536],[16777855,131072]]`（同 `boot-hook.py::list_socs`，ABL 才能在任意 TB378FC SoC 修订上接受这棵树）。本机实测：选中 index 7 `Qualcomm Technologies, Inc. SunP SoC`，归一化后 509,324 B。
+
+### 2.1b `installer-build/boot_v4.py` — Android boot v4（仅保留用于解析原厂 `boot_a_278.img`）
 
 - `build_prefix(kernel, ramdisk, cmdline=…, os_version=0, page_size=4096, signature_size=0)`：header 页（1584 B 头，`header_version=4`，`cmdline` 1536 B）+ kernel 页对齐 + ramdisk 页对齐。
 - `attach_signature(prefix, vbmeta)`：追加 4 页（16 KiB）boot signature vbmeta（零填充）。
@@ -39,18 +46,21 @@
 
 - **内核/DTB 注入契约**（都不入库）：
   - kernel：`--kernel FILE` / env `TB378FC_KERNEL`（plain 或 gzip，自动解压并校验 `ARM\x64`）；或 `--stock-boot-a FILE`（hybrid 路线，从原厂 boot v4 镜像里取 kernel，忽略其 ramdisk）。
-  - dtb：`--dtb FILE` / env `TB378FC_DTB`（校验 `d00dfeed` 魔数）；默认 `--dtb-mode embed` 以 8 字节对齐追加到 kernel 末尾并记录 `dtb_offset`；`--dtb-mode none` 只登记不追加；确需无 DTB 实验时须显式 `--allow-no-dtb`。
-  - **缺失时报错明确**：没有 kernel 时一次性列出 `--kernel`、`TB378FC_KERNEL`、`--stock-boot-a`、`--dtb`、`TB378FC_DTB` 以及“完整 boot 镜像不能当 kernel，请用 `--stock-boot-a`”的提示；把 boot 镜像误传给 `--kernel` 也会得到同样指引。
+  - dtb：`--dtb FILE` / env `TB378FC_DTB`（校验 `d00dfeed` 魔数）；或 `--vendor-boot FILE` / env `TB378FC_VENDOR_BOOT`（自动从原厂 vendor_boot 提取 SunP DTB 并归一化 `qcom,msm-id`；把 VNDRBOOT 镜像误传给 `--dtb` 会得到明确指引）。默认 `--dtb-mode embed` 把 DTB 放进 boot v2 的独立 `dtb` 段并记录 `dtb_offset`；`--dtb-mode none` 省略该段（仅实验）；确需无 DTB 实验时须显式 `--allow-no-dtb`。优先级：`--dtb`/`TB378FC_DTB` > `--vendor-boot`/`TB378FC_VENDOR_BOOT` > `--allow-no-dtb`。
+  - 独立提取命令（无需 sysroot，不写死任何路径）：`python3 installer-build/build_installer.py --extract-dtb-from-vendor-boot <vendor_boot.img> --dtb-out <out.dtb>` → 写出归一化 DTB + 同名 `.json` 元数据（选中 index/model/源 msm-id/归一化 msm-id/sha256）。**任何原厂镜像/DTB 都不入库**。
+  - **缺失时报错明确**：没有 kernel 时一次性列出 `--kernel`、`TB378FC_KERNEL`、`--stock-boot-a`、`--dtb`、`TB378FC_DTB`、`--vendor-boot`、`TB378FC_VENDOR_BOOT` 及提取命令；把 boot 镜像误传给 `--kernel` 也会得到同样指引。
 - **ramdisk 内容**（`stage_rootfs`）：`/bin/busybox` + 约 70 个 applet 链接、`/usr/bin/python3.12` + 标准库（剔除 `test/idlelib/tkinter/unittest/venv/...`，忽略 `__pycache__`）、`/usr/sbin/{e2fsck,resize2fs,debugfs}` 与 `resize.f2fs`、`/lib/aarch64-linux-gnu/*.so*`（解引用为实体文件）与 `ld-linux-aarch64.so.1` 链接、`/lib/modules/*.ko`（可选）、`/opt/foxshuo/src/foxshuo`（整个包）、`/opt/foxshuo/prebuilt.sha256`、`/opt/foxshuo/release.json`、`/etc/{hosts,passwd,group,nsswitch.conf}`、`/init`。缺工具时报告缺哪些工具 + 对应的 Ubuntu 包名（`busybox-static python3.12-minimal e2fsprogs f2fs-tools`）。
 - **initramfs**：确定性 newc cpio（排序、mtime=0、uid/gid=0）→ `gzip.compress(level=9, mtime=0)`。
-- **镜像合成与签名**：boot v4 prefix → `boot_pack.avb_make_vbmeta(prefix, ...)` 生成 boot signature（4 页）→ `avb_add_hash_footer(image, partition_size=boot_bytes, partition_name="boot", ...)`（纯 Python RSA-4096 / `SHA256_RSA4096`）→ 重新 `verify_installer()` 自检（AVB 校验、boot signature 校验、kernel/ramdisk 非空、ramdisk 为 gzip、**解压 initramfs 查找嵌入的 PREBUILT-SHA256SUMS**、`<= 96 MiB` 硬上限）。超预算时报错会列出 header/kernel/dtb/ramdisk/boot signature 各项字节数与预算对比。
-- 预算与产物：`installer.img` 恰为 `boot_bytes`（默认 100,663,296 B = 96.00 MiB），同时写出 `build.json`（记录各部件 sha256/字节数、kernel 来源、dtb 偏移、cmdline、嵌入 SUMS 的 sha256；**不写构建机绝对路径**，避免触发合规 BUILD-PATH）。同输入二次构建逐字节一致（有测试）。
-- 本机实测（合成 sysroot + 合成 arm64 kernel + 合成 DTB + 夹具 SUMS）：hybrid 路线 `--stock-boot-a` 可取 kernel；`installer.img` = 96.00 MiB、AVB 校验通过、boot signature 校验通过、initramfs 内 20 个 foxshuo 模块齐全；单测覆盖 21 项。
+- **镜像合成与签名**：`boot_v2.build_boot_v2(...)` 生成 v2 payload（v2 没有 4 页 boot signature）→ `boot_pack.avb_add_hash_footer(payload, partition_size=boot_bytes, partition_name="boot", ...)`（纯 Python RSA-4096 / `SHA256_RSA4096`）→ 重新 `verify_installer()` 自检（AVB 校验、`parse_boot_v2(verify_id=True)`、header_version=2/header_size=1660、kernel 为 arm64 Image 且**不含追加 DTB**、dtb 段以 `d00dfeed` 开头、ramdisk 为 gzip、**解压 initramfs 查找嵌入的 PREBUILT-SHA256SUMS**、`<= 96 MiB` 硬上限）。超预算时报错会列出 header/kernel/ramdisk/dtb 段各项字节数与预算对比。
+- 预算与产物：`installer.img` 恰为 `boot_bytes`（默认 100,663,296 B = 96.00 MiB），同时写出 `build.json`（`boot_header="android-v2"`、`boot_header_size=1660`、各段 sha256/字节数、kernel/dtb 来源、`dtb_section_bytes`/`dtb_offset`、load addresses、cmdline、payload 字节数、嵌入 SUMS 的 sha256；**不写构建机绝对路径**，避免触发合规 BUILD-PATH）。同输入二次构建逐字节一致（有测试）。
+- **原厂 `.278` GKI 内核实测核对（从 `boot_a_278.img` 内嵌 IKCONFIG 解出）**：`CONFIG_BLK_DEV_INITRD=y`/`CONFIG_RD_GZIP=y`（`rdinit=/init` 可拉起 gzip initramfs）；`CONFIG_USB_CONFIGFS=y` + `CONFIG_USB_CONFIGFS_ACM=y` + `CONFIG_USB_F_ACM=y` + `CONFIG_USB_LIBCOMPOSITE=y`（configfs CDC-ACM gadget 编进内核）；**`CONFIG_DEVTMPFS=n`、`CONFIG_VT=n`、`CONFIG_FB=n`**（无 devtmpfs/无 tty0，`/dev` 需自己建、console 用 `ttynull`）；`CONFIG_USB_DWC3_QCOM=y` 只匹配 `qcom,dwc3`，而原厂 DTB 里 USB 节点 compatible 是 `qcom,dwc-usb3-msm`（驱动是 vendor_boot 的 `dwc3-msm.ko` 模块，且依赖 gcc-sun/clk-rpmh/rpmh-regulator/phy-msm-*-eusb2 等 vendor 模块）→ boot v2 启动后若未带入这些模块 `/sys/class/udc` 可能为空，需真机确认；`--modules DIR` 已可随 initramfs 带入 `.ko`，init 会多轮 `insmod` 解决顺序依赖。
+- 本机实测（合成 sysroot + 合成 arm64 kernel + 合成 DTB + 夹具 SUMS）：hybrid 路线 `--stock-boot-a` 可取 kernel；`installer.img` = 96.00 MiB、AVB 校验通过、boot v2 解析/`id` 校验通过、initramfs 内 foxshuo 模块齐全；`--vendor-boot` / `--extract-dtb-from-vendor-boot` 在真实 `原厂备份/vendor_boot_b.img` 上实测选出 SunP DTB（509,324 B，sha256 `0a02660e…`）；单测 29 项。
 
 ### 2.3 `installer-build/init`（busybox ash，PID 1）
 
-- 挂载 proc/sys/devtmpfs/devpts/tmpfs；如有 `/lib/modules/*.ko` 则 `insmod`。
-- **USB CDC-ACM gadget**：configfs 建 `usb_gadget/foxshuo`（`idVendor=0x18d1`、`idProduct=0x4ee7` 可被环境变量覆盖，serial `TB378FC0000`）、`functions/acm.usb0` 绑到配置、写 `/sys/class/udc` 第一个 UDC → 等 `/dev/ttyGS0`（最长约 10 s）。
+- 挂载 proc/sys；`devtmpfs` 挂载失败（原厂 GKI `CONFIG_DEVTMPFS=n`）时退回 `tmpfs /dev` 并 `mknod` 建 console/null/zero/full/random/urandom/kmsg/tty/ptmx；`/sys/class/tty/ttyGS0/dev` 出现后用 `mknod` 建 `/dev/ttyGS0`。启动时把 `/proc/cmdline` 打到 kmsg。
+- 如有 `/lib/modules/*.ko`：最多 6 轮 `insmod`（每轮加载上一轮失败的模块，解决无 `modules.dep` 时的依赖顺序），失败模块名打到 kmsg。
+- **USB CDC-ACM gadget**：configfs 建 `usb_gadget/foxshuo`（`idVendor=0x18d1`、`idProduct=0x4ee7` 可被环境变量覆盖，serial `TB378FC0000`）、`functions/acm.usb0` 绑到配置；先等 UDC 出现（最长 ~10 s，优先选名字含 `a600000` 的 `a600000.dwc3`，与 vendor_boot bootconfig 一致，否则取第一个）再写 `/sys/class/udc/.../UDC` → 等 `/dev/ttyGS0`（最长约 10 s，含 mknod 兜底）。
 - **设备探测**：`python3 -m foxshuo device-probe --env-file /run/board.env`，失败时把问题逐行打到 `/dev/kmsg`，但不中断（只要 DISK/BOOT_A 齐全就继续）；两者缺失则 `die` 打印缺失项并等待/落入救援 shell。
 - **拉事务代理**：`exec python3 -m foxshuo agent-serve --disk $DISK --boot-a $BOOT_A [--boot-b …] [--userdata-node …] [--serial …] --product TB378FC`；stdin/stdout 绑同一个 `/dev/ttyGS0` fd（`exec 3<>`），**stderr 只去 `/dev/kmsg`，绝不与 FSW1 线缆混流**。
 - 脚本中没有任何 `fastboot`/`dd`/`mkfs`（测试断言）。
@@ -73,9 +83,9 @@
 
 ## 5. CI 对齐与文档
 
-- `ci/build-installer.sh` 重写：改为调用 `installer-build/build_installer.py`（`--sysroot/--kernel 或 --stock-boot-a/--dtb/--prebuilt-sums/--out/--version/--kernel-source`），先算 `prebuilt.sha256`，再按 hybrid/mainline 组装参数；校验 `installer.img` 存在、`<= 96 MiB`、`build.json.embedded_sums_sha256` 与 `prebuilt.sha256` 一致（不再用“SUMS 原文出现在镜像里”这种对 gzip ramdisk 失效的检查）；追加 `installer.img` 到 `PREBUILT-SHA256SUMS`，复制 `installer-build.json`，最后跑合规与 selfcheck。
+- `ci/build-installer.sh` 重写：改为调用 `installer-build/build_installer.py`（`--sysroot/--kernel 或 --stock-boot-a/--dtb 或 --vendor-boot/--prebuilt-sums/--out/--version/--kernel-source`），并校验 `build.json.boot_header == "android-v2"` 与 dtb 段非空，先算 `prebuilt.sha256`，再按 hybrid/mainline 组装参数；校验 `installer.img` 存在、`<= 96 MiB`、`build.json.embedded_sums_sha256` 与 `prebuilt.sha256` 一致（不再用“SUMS 原文出现在镜像里”这种对 gzip ramdisk 失效的检查）；追加 `installer.img` 到 `PREBUILT-SHA256SUMS`，复制 `installer-build.json`，最后跑合规与 selfcheck。
 - 新增 `ci/fetch-installer-sysroot.sh`：CI 上 `dpkg --add-architecture arm64` + ports 源 + `apt-get download` 解析 busybox-static/python3.12-minimal/e2fsprogs/f2fs-tools/libssl3t64 等依赖闭包 → `dpkg-deb -x` 到 `out/installer-sysroot` → 裁剪 docs/man/locale → 校验六个必需工具存在；可用 `INSTALLER_SYSROOT` 复用预置 sysroot。
-- 新增 `ci/fetch-installer-inputs.sh`：从 `INSTALLER_KERNEL_URL` / `STOCK_BOOT_A_URL` / `INSTALLER_DTB_URL`（本地路径或 URL）+ 可选 `*_SHA256` 拉取私有输入到 `out/installer-inputs`，并向 `$GITHUB_ENV` 导出 `INSTALLER_KERNEL_IMAGE` / `STOCK_BOOT_A` / `INSTALLER_DTB`。
+- 新增 `ci/fetch-installer-inputs.sh`：从 `INSTALLER_KERNEL_URL` / `STOCK_BOOT_A_URL` / `INSTALLER_DTB_URL`（本地路径或 URL）+ 可选 `*_SHA256` 拉取私有输入到 `out/installer-inputs`，并支持 `INSTALLER_VENDOR_BOOT_URL`（导出 `INSTALLER_VENDOR_BOOT`；未给 `INSTALLER_DTB_URL` 时顺带提取归一化 DTB 并导出 `INSTALLER_DTB`）；向 `$GITHUB_ENV` 导出 `INSTALLER_KERNEL_IMAGE` / `STOCK_BOOT_A` / `INSTALLER_DTB`。
 - `.github/workflows/prebuilt.yml`：`build-installer` 增加“拉取私有输入”步骤（secrets/vars 注入）与 `INSTALLER_KERNEL` 变量；新增 `stage-release` 作业（下载 `release-dist` → `ci/stage-release.sh` → 上传 `release-bundle`）；`release` 改为依赖 `stage-release` 并发布 `release-bundle`。YAML 已用 Ruby 解析校验。
 - `.github/workflows/installer.yml`：`bash -n` 覆盖全部新脚本；源树合规范围扩为 `resources ci pins installer-build src`。
 - 跨重启固化（原 PHASE6 缺口 6）按拍板直接复用模式 C，见 §1.2。
