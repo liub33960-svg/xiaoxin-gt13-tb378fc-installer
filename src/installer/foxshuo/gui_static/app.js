@@ -16,8 +16,14 @@
     demoStop: false,
     polling: false,
     lastLogs: "",
-    booted: false
+    booted: false,
+    capacity: null
   };
+
+  const GIB = 1024 * 1024 * 1024;
+  const MIN_GIB = 64;
+  const HARD_MAX_GIB = 1024;
+  const GIB_PRESETS = [64, 96, 128, 160];
 
   // keep the session token out of the address bar / history once loaded
   if (state.token && window.history && window.history.replaceState) {
@@ -114,6 +120,93 @@
     else sel.value = "";
   }
 
+  // ------------------------------------------------------------------ macOS size (mode A)
+  function maxMacosGib() {
+    const cap = state.capacity;
+    if (cap && Number.isFinite(cap.max_macos_gib) && cap.max_macos_gib > 0) {
+      return Math.min(HARD_MAX_GIB, Math.floor(cap.max_macos_gib));
+    }
+    return HARD_MAX_GIB;
+  }
+
+  function selectedGib() {
+    const raw = parseInt($("#opt-gib").value, 10);
+    return Number.isFinite(raw) ? raw : null;
+  }
+
+  function renderGibUI() {
+    const num = $("#opt-gib");
+    const range = $("#opt-gib-range");
+    if (!num || !range) return;
+    const max = maxMacosGib();
+    const value = selectedGib();
+    range.min = String(MIN_GIB);
+    range.max = String(Math.max(MIN_GIB, max));
+    if (value !== null && value >= MIN_GIB && value <= Math.max(MIN_GIB, max)) {
+      range.value = String(value);
+    }
+    $$("#gib-presets .gib-preset").forEach((btn) => {
+      const g = parseInt(btn.getAttribute("data-gib"), 10);
+      btn.classList.toggle("selected", value === g);
+      btn.disabled = g > max;
+    });
+    const warn = $("#gib-warning");
+    let message = "";
+    if (value === null) {
+      message = "请填写整数 GiB（至少 " + MIN_GIB + " GiB）。";
+    } else if (value < MIN_GIB) {
+      message = "macOS 分区至少需要 " + MIN_GIB + " GiB（当前 " + value + " GiB）。";
+    } else if (value > max) {
+      if (state.capacity && Number.isFinite(state.capacity.max_macos_gib)) {
+        message = "这台平板当前最多只能给 macOS 分 " + max + " GiB（再多会挤压安卓数据与系统空间）。";
+      } else {
+        message = "macOS 分区最多 " + HARD_MAX_GIB + " GiB。";
+      }
+    }
+    if (warn) {
+      warn.hidden = !message;
+      warn.textContent = message;
+    }
+    const chosen = value !== null && value > 0 ? value : 0;
+    let remainText = "--";
+    const estimate = $("#gib-estimate");
+    const capacityLine = $("#gib-capacity");
+    const cap = state.capacity;
+    if (cap && Number.isFinite(cap.userdata_total_bytes) && cap.userdata_total_bytes > 0) {
+      const totalGib = cap.userdata_total_bytes / GIB;
+      const remain = Math.max(0, totalGib - chosen);
+      remainText = remain.toFixed(1);
+      let line = "安卓数据分区共约 " + totalGib.toFixed(1) + " GiB";
+      if (Number.isFinite(cap.required_keep_bytes) && cap.required_keep_bytes > 0) {
+        line += "，其中安卓需保留约 " + (cap.required_keep_bytes / GIB).toFixed(1) + " GiB";
+      }
+      if (Number.isFinite(cap.max_macos_gib)) {
+        line += "；安全上限 " + cap.max_macos_gib + " GiB";
+      }
+      line += "。";
+      if (capacityLine) capacityLine.textContent = line;
+    } else if (capacityLine) {
+      capacityLine.textContent = "完成连接体检后，会按这台平板 userdata 的实际容量和已用空间，实时显示安卓剩余空间与 macOS 的安全上限。";
+    }
+    if (estimate) {
+      const suffix = remainText === "--" ? "-- GiB（体检后显示）" : remainText + " GiB";
+      estimate.textContent = "macOS 分得 " + chosen + " GiB / 安卓剩余约 " + suffix;
+      estimate.classList.toggle("bad", !!message);
+    }
+    num.setAttribute("aria-invalid", message ? "true" : "false");
+  }
+
+  function setGib(value, clamp) {
+    const num = $("#opt-gib");
+    const max = maxMacosGib();
+    let v = parseInt(value, 10);
+    if (!Number.isFinite(v)) v = 128;
+    if (clamp) v = Math.max(MIN_GIB, Math.min(Math.max(MIN_GIB, max), v));
+    if (v < 0) v = 0;
+    num.value = String(v);
+    renderGibUI();
+  }
+
   function renderJob(job) {
     const labels = STEP_LABELS[state.mode] || STEP_LABELS.A;
     const lis = $$("#timeline li");
@@ -196,12 +289,25 @@
       if ($("#logs").open) pre.scrollTop = pre.scrollHeight;
     }
 
+    // checkup result: pick up userdata capacity / safe ceiling for the mode A size card
+    if (job && job.result && job.result.capacity) {
+      state.capacity = job.result.capacity;
+      const cur = selectedGib();
+      if (cur === null || cur < MIN_GIB || cur > maxMacosGib()) {
+        if (cur !== null) setGib(cur, true);
+        else renderGibUI();
+      } else {
+        renderGibUI();
+      }
+    }
+
     // buttons
     const startBtn = $("#start-btn");
     const demoBtn = $("#demo-btn");
     const cancelBtn = $("#cancel-btn");
     const readonly = $("#opt-readonly").checked;
-    startBtn.disabled = busy || state.demoRunning;
+    const gibBad = state.mode === "A" && (selectedGib() === null || selectedGib() < MIN_GIB || selectedGib() > maxMacosGib());
+    startBtn.disabled = busy || state.demoRunning || gibBad;
     startBtn.textContent = readonly ? "开始只读体检" : "开始安装…";
     demoBtn.disabled = busy || state.demoRunning;
     demoBtn.textContent = state.demoRunning ? "演示进行中…" : "观看 A→B→C 演示（合成盘，不连真机）";
@@ -302,6 +408,8 @@
       port: $("#opt-port").value.trim(),
       boot_image: $("#opt-boot-image").value.trim(),
       macos_gib: Number.isFinite(gibRaw) ? gibRaw : 128,
+      apple_mirror: $("#opt-apple-mirror").value.trim(),
+      prebuilt_dir: $("#opt-prebuilt-dir").value.trim(),
       work_dir: $("#opt-workdir").value.trim()
     };
   }
@@ -378,8 +486,11 @@
       card.classList.toggle("selected", on);
       card.setAttribute("aria-checked", on ? "true" : "false");
     });
+    const sizeCard = $("#mode-a-size");
+    if (sizeCard) sizeCard.hidden = mode !== "A";
     const gib = $("#opt-gib");
     gib.disabled = mode !== "A";
+    renderGibUI();
     renderJob(state.status && state.status.job);
   }
 
@@ -403,6 +514,18 @@
 
   async function onStartClick() {
     const readonly = $("#opt-readonly").checked;
+    if (state.mode === "A") {
+      const gib = selectedGib();
+      const max = maxMacosGib();
+      if (gib === null || gib < MIN_GIB || gib > max) {
+        renderGibUI();
+        const hint = (state.capacity && Number.isFinite(state.capacity.max_macos_gib))
+          ? "当前这台平板最多可给 macOS 分 " + max + " GiB，最少 " + MIN_GIB + " GiB。"
+          : "请先完成只读体检，或把容量填写在 " + MIN_GIB + "–" + HARD_MAX_GIB + " GiB 之间。";
+        showClientError({ title: "macOS 分区大小不在允许范围内", message: "请调整 macOS 分区大小后再开始。", hint: hint });
+        return;
+      }
+    }
     const body = { mode: state.mode, options: optionsPayload() };
     if (state.status && state.status.demo_only) body.demo = true;
     if (readonly) {
@@ -505,6 +628,25 @@
     $("#opt-port-select").addEventListener("change", (ev) => {
       $("#opt-port").value = ev.target.value;
     });
+    $$("#gib-presets .gib-preset").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        setGib(btn.getAttribute("data-gib"), true);
+      });
+    });
+    $("#opt-gib-range").addEventListener("input", (ev) => {
+      $("#opt-gib").value = String(parseInt(ev.target.value, 10));
+      renderGibUI();
+    });
+    $("#opt-gib").addEventListener("input", () => {
+      const raw = parseInt($("#opt-gib").value, 10);
+      if (Number.isFinite(raw)) {
+        const range = $("#opt-gib-range");
+        range.value = String(Math.max(MIN_GIB, Math.min(HARD_MAX_GIB, raw)));
+      }
+      renderGibUI();
+    });
+    $("#opt-gib").addEventListener("change", () => { setGib($("#opt-gib").value, true); });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && modalOpen()) {
         const cfg = state.modal;

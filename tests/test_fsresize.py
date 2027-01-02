@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(V2 / "src" / "installer"))
 
 import disk_fixture  # noqa: E402
-from foxshuo import fsresize  # noqa: E402
+from foxshuo import fsprobe, fsresize  # noqa: E402
 from foxshuo.agent import TabletAgent  # noqa: E402
 from foxshuo.disk import FileDisk  # noqa: E402
 from foxshuo.gpt import read_table  # noqa: E402
@@ -155,6 +155,32 @@ class AgentIntegrationTests(unittest.TestCase):
                 self.assertEqual(inspect_table(read_table(disk, sector=BOARD.sector_bytes), BOARD).layout,
                                  "stock")
             agent.disk.close()
+
+
+class F2fsProbeTests(unittest.TestCase):
+    def test_parse_dump_f2fs_and_probe_partition(self):
+        sample = (
+            "Info: Segments per section = 1\n"
+            "Info: log_blocksize = 12\n"
+            "valid_block_count                    \t: 5242880\n"
+        )
+        self.assertEqual(fsprobe.parse_dump_f2fs(sample), 5242880 * 4096)
+        self.assertIsNone(fsprobe.parse_dump_f2fs("no counts here"))
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "f2fs.img"
+            buf = bytearray(8192)
+            import struct
+            struct.pack_into("<I", buf, 1024, fsprobe.F2FS_MAGIC)
+            img.write_bytes(bytes(buf))
+            with FileDisk(img) as disk:
+                class _Proc:
+                    returncode = 0
+                    stdout = sample
+                    stderr = ""
+                info = fsprobe.probe_partition(disk, 0, node_path="/dev/sde18", runner=lambda _c: _Proc())
+                self.assertEqual(info["fs"], "f2fs")
+                self.assertEqual(info["used_bytes"], 5242880 * 4096)
 
 
 if __name__ == "__main__":

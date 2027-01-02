@@ -41,6 +41,15 @@ cp -R src/installer/foxshuo "$RELEASE/installer/foxshuo"
 find "$RELEASE/installer" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$RELEASE/installer" -name '*.pyc' -delete
 
+log "copy resources + pinned apple lock"
+mkdir -p "$RELEASE/resources" "$RELEASE/pins"
+for sub in boards firmware keys; do
+  if [ -d "resources/$sub" ]; then
+    cp -R "resources/$sub" "$RELEASE/resources/$sub"
+  fi
+done
+[ -f pins/apple.lock.toml ] && cp pins/apple.lock.toml "$RELEASE/pins/apple.lock.toml"
+
 log "copy Linux udev rule"
 mkdir -p "$RELEASE/udev"
 cp resources/udev/70-foxshuo-tb378fc.rules "$RELEASE/udev/"

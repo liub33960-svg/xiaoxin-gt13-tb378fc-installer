@@ -16,7 +16,7 @@
 #   5. execs `python3 -m foxshuo agent-serve --product TB378FC` with the FSW1 wire on /dev/ttyGS0
 set -u
 
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH=/opt/foxshuo/bin:/bin:/sbin:/usr/bin:/usr/sbin
 export PYTHONPATH=/opt/foxshuo/src
 export PYTHONDONTWRITEBYTECODE=1
 PY=/usr/bin/python3.12
@@ -424,7 +424,7 @@ populate_by_partlabel() {
 populate_by_partlabel
 
 DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; MODEM_IMAGE=""; VENDOR_IMAGE=""
-if $PY -m foxshuo device-probe --env-file /run/board.env 2>/run/probe.err; then
+if $PY -m foxshuo device-probe --attach-loop --env-file /run/board.env 2>/run/probe.err; then
   # shellcheck disable=SC1091
   [ -f /run/board.env ] && . /run/board.env
 else
@@ -446,6 +446,8 @@ say "board: DISK=$DISK BOOT_A=$BOOT_A BOOT_B=${BOOT_B:-none} USERDATA=${USERDATA
 set -- "$PY" -m foxshuo agent-serve --disk "$DISK" --boot-a "$BOOT_A" --product TB378FC
 [ -n "${BOOT_B:-}" ] && set -- "$@" --boot-b "$BOOT_B"
 [ -n "${USERDATA_NODE:-}" ] && set -- "$@" --userdata-node "$USERDATA_NODE"
+[ -n "${MODEM_IMAGE:-}" ] && set -- "$@" --modem-image "$MODEM_IMAGE"
+[ -n "${VENDOR_IMAGE:-}" ] && set -- "$@" --vendor-image "$VENDOR_IMAGE"
 [ -n "${SERIAL:-}" ] && set -- "$@" --serial "$SERIAL"
 
 say "starting: $*"

@@ -528,6 +528,26 @@ class ReferenceFixtureTests(unittest.TestCase):
         self.assertTrue(all(cmd_lo <= i < cmd_hi or i >= vb_lo for i in diff2))
         self.assertTrue(any(cmd_lo <= i < cmd_hi for i in diff2))
 
+    def test_extract_stock_boot_a_recovers_orig_code1_across_mode_b_rebuilds(self):
+        stock = synth_stock_boot()
+        orig_code1 = struct.unpack_from("<I", stock, bp.PAGE + 4)[0]
+        parts = dict(
+            stage0_blob=synth_stage0(),
+            frame_macos=bytes([0x11]) * bp.FRAME_BYTES,
+            frame_android=bytes([0x22]) * bp.FRAME_BYTES,
+            payload=synth_payload(adt=synth_adt()),
+        )
+        first = bp.build_boot_a(stock, key_pem=KEY, partition_bytes=SYNTH_PARTITION, **parts)
+        self.assertNotEqual(struct.unpack_from("<I", first, bp.PAGE + 4)[0], orig_code1)
+
+        # Pass already-dual-boot image into extract_stock_boot_a (as Mode B does)
+        recovered = bp.extract_stock_boot_a(first)
+        self.assertEqual(struct.unpack_from("<I", recovered, bp.PAGE + 4)[0], orig_code1)
+        second = bp.build_boot_a(recovered, key_pem=KEY, partition_bytes=SYNTH_PARTITION, **parts)
+        parsed = bp.parse_boot_a(second)
+        self.assertEqual(parsed["stage0"]["orig_code1"], orig_code1)
+        self.assertTrue(bp.avb_verify(second, KEY)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

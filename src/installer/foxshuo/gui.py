@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import hmac
+import inspect
 import json
 import platform
 import secrets
@@ -43,7 +44,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "gui_static"
 HOST = "127.0.0.1"
 ALLOWED_MODES = ("A", "B", "C")
 TOP_KEYS = frozenset({"mode", "demo", "auto", "options", "ack_write"})
-OPTION_KEYS = frozenset({"readonly_check", "verify_first", "port", "boot_image", "work_dir", "macos_gib"})
+OPTION_KEYS = frozenset({"readonly_check", "verify_first", "port", "boot_image", "work_dir", "macos_gib",
+                         "apple_mirror", "prebuilt_dir"})
 MAX_BODY = 64 * 1024
 MAX_GIB = 1024
 MIN_GIB = 64
@@ -110,6 +112,8 @@ def validate_run_request(payload, *, demo_only: bool = False) -> dict:
     out["port"] = _clean_text(opts.get("port"), "串口", 200, allow_empty=True)
     out["boot_image"] = _clean_text(opts.get("boot_image"), "引导镜像路径", 4096, allow_empty=True)
     out["work_dir"] = _clean_text(opts.get("work_dir"), "工作目录", 4096, allow_empty=True)
+    out["apple_mirror"] = _clean_text(opts.get("apple_mirror"), "Apple 离线镜像目录", 4096, allow_empty=True)
+    out["prebuilt_dir"] = _clean_text(opts.get("prebuilt_dir"), "prebuilt 包目录", 4096, allow_empty=True)
     gib = opts.get("macos_gib")
     if gib is None or gib == "":
         out["macos_gib"] = 128
@@ -151,6 +155,44 @@ def _clean_text(value, label: str, max_len: int, *, allow_empty: bool = False) -
     if not allow_empty and not text:
         raise BadRequest("bad_option", f"请填写{label}", "")
     return text
+
+
+def _session_run_kwargs(run_callable, kwargs: dict) -> dict:
+    """Forward agreed keyword arguments to session.run when the host session supports them.
+
+    Newer HostSession.run() accepts apple_mirror / prebuilt_dir; older ones only know
+    macos_gib.  Filtering by signature keeps both working while still passing every agreed
+    key through to any implementation that declares it (or takes **kwargs, e.g. test doubles).
+    """
+    try:
+        params = inspect.signature(run_callable).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
+def capacity_summary(result: dict) -> dict:
+    """Extract userdata total / required keep / safe macOS ceiling from a dry-run result."""
+    plan = result.get("plan") or {}
+    inspection = result.get("inspect") or {}
+    userdata = inspection.get("userdata") or {}
+    total = userdata.get("size_bytes")
+    max_gib = plan.get("max_macos_gib")
+    keep = plan.get("required_keep_bytes")
+    macos = plan.get("macos") or {}
+    planned = macos.get("size_bytes")
+    out: dict = {}
+    if isinstance(total, int) and total > 0:
+        out["userdata_total_bytes"] = total
+    if isinstance(max_gib, int) and max_gib >= 0:
+        out["max_macos_gib"] = max_gib
+    if isinstance(keep, int) and keep > 0:
+        out["required_keep_bytes"] = keep
+    if isinstance(planned, int) and planned > 0:
+        out["planned_macos_bytes"] = planned
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -217,8 +259,8 @@ def summarize_plan(mode: str, plan: dict) -> list[str]:
         elif mode == "B":
             if macos.get("size_bytes"):
                 lines.append(f"现有 macOS 空间约 {macos['size_bytes'] / (1024 ** 3):.1f} GiB")
-            lines.append("分区表与安卓数据都不会改动")
-            lines.append("会重新写入 macOS 系统盘并更新引导")
+            lines.append("安卓数据和分区表完全不动")
+            lines.append("仅重写 macOS 系统盘并更新引导")
         else:
             lines.append("分区表、macOS 系统盘与所有数据都不会改动")
             lines.append("只更新引导（boot）与驱动参数")
@@ -567,9 +609,9 @@ class GuiController:
             dict(id="A", name="全新双系统", tagline="保留安卓，新建 macOS",
                  desc="无损缩小安卓数据空间，保留安卓系统，新建 macOS 空间。适合第一次安装。",
                  risks=["首次安装推荐", "会调整分区（不改受保护分区）"]),
-            dict(id="B", name="升级 macOS", tagline="只更新 macOS 与引导",
-                 desc="不动分区表和安卓数据，只重新写入 macOS 系统盘与引导。",
-                 risks=["已有双系统时使用", "不会改动分区表"]),
+            dict(id="B", name="升级 macOS", tagline="只重写 macOS 系统盘与引导",
+                 desc="安卓数据和分区表完全不动，仅重写 macOS 系统盘并更新引导。",
+                 risks=["已有双系统时使用", "安卓数据与分区表完全不动"]),
             dict(id="C", name="仅更新引导", tagline="几秒完成，最轻量",
                  desc="不动系统盘与数据，只更新引导和驱动参数。",
                  risks=["最安全", "不触碰系统盘"]),
@@ -750,21 +792,29 @@ class GuiController:
     def _worker_demo_dry(self, req: dict) -> None:
         job = self._job
         runtime = None
+        opts = req["options"]
         try:
             runtime = _DemoRuntime(req["mode"])
             self._log(job, f"演示模式：合成盘准备完成（模式 {req['mode']}）")
             progress = lambda ph, fr, det="": self._demo_progress(job, ph, fr, det)
-            kwargs = {}
+            kwargs = dict(macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
+                          apple_mirror=opts.get("apple_mirror") or "",
+                          prebuilt_dir=opts.get("prebuilt_dir") or "")
             if req["mode"] == "A":
                 kwargs.update(userdata_used_bytes=_DEMO_USED, userdata_fs="ext4")
-            result = runtime.session.run(req["mode"], dry_run=True, progress=progress, **kwargs)
+            result = runtime.session.run(req["mode"], dry_run=True, progress=progress,
+                                         **_session_run_kwargs(runtime.session.run, kwargs))
             summary = summarize_plan(req["mode"], result.get("plan") or {})
+            result_payload = dict(mode=req["mode"], dry_run=True)
+            cap = capacity_summary(result)
+            if cap:
+                result_payload["capacity"] = cap
             self._log(job, "只读体检完成：没有写入任何数据")
             with self._lock:
                 job.update(status="paused", pending="confirm_write", step=1, percent=18,
                            message="只读体检完成，一切正常。要现在开始写入吗？",
                            detail="接下来会写入分区/引导，可能需要几分钟。点“继续写入”后会再确认一次。",
-                           summary=summary, result=dict(mode=req["mode"], dry_run=True))
+                           summary=summary, result=result_payload)
         except _Stopped:
             with self._lock:
                 job.update(status="stopped", pending=None, message="已停止：没有写入任何数据。", finished_at=time.time())
@@ -783,11 +833,13 @@ class GuiController:
             progress = lambda ph, fr, det="": self._demo_progress(job, ph, fr, det)
             opts = req["options"]
             kwargs = dict(store=runtime.store, boot_image=runtime.boot_image, progress=progress,
-                          flash_boot=(not opts["verify_first"]) or bool(req.get("force_flash")))
+                          flash_boot=(not opts["verify_first"]) or bool(req.get("force_flash")),
+                          macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
+                          apple_mirror=opts.get("apple_mirror") or "",
+                          prebuilt_dir=opts.get("prebuilt_dir") or "")
             if req["mode"] == "A":
-                kwargs.update(userdata_used_bytes=_DEMO_USED, userdata_fs="ext4",
-                              macos_gib=opts.get("macos_gib") or 128)
-            result = runtime.session.run(req["mode"], **kwargs)
+                kwargs.update(userdata_used_bytes=_DEMO_USED, userdata_fs="ext4")
+            result = runtime.session.run(req["mode"], **_session_run_kwargs(runtime.session.run, kwargs))
             if result.get("pending_boot"):
                 with self._lock:
                     self._pending_demo = runtime
@@ -887,12 +939,11 @@ class GuiController:
             if problems:
                 raise PermissionError("\n".join(problems))
             boot_image = self._read_boot_image(opts.get("boot_image") or "")
-            if write and req["mode"] in ("A", "B"):
-                raise BadRequest("real_ab_unsupported", "真机写入目前只开放“模式 C”与“只读体检”",
-                                 "模式 A/B 的完整真机写入还在完善中；现在可以先用“演示模式”体验完整流程，或用只读体检查看方案。", 409)
-            if write and boot_image is None:
+            # Modes A/B synthesise boot_a on the tablet itself, so no local --boot-image is
+            # required.  Mode C only updates the boot partition and still needs a verified image.
+            if write and req["mode"] == "C" and boot_image is None:
                 raise BadRequest("boot_image_missing", "还缺少引导镜像",
-                                 "请展开“高级选项”，在“引导镜像”里选择 96 MiB 的 .img 文件。")
+                                 "模式 C 需要上传 96 MiB 引导镜像：请展开“高级选项”，在“引导镜像”里选择 .img 文件。")
             self._log(job, f"正在连接平板串口：{port or '自动检测'}")
             channel = open_channel(port, timeout=20.0, wait=0.0)
             with self._lock:
@@ -900,15 +951,19 @@ class GuiController:
             workdir = self._real_workdir(opts.get("work_dir") or "", req["mode"]) if write else None
             session = HostSession(channel, workdir=workdir, chunk=1024 * 1024)
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
-            kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress)
-            if req["mode"] == "A":
-                kwargs.update(macos_gib=opts.get("macos_gib") or 128)
+            kwargs = dict(boot_image=boot_image, dry_run=not write, progress=progress,
+                          macos_gib=(opts.get("macos_gib") or 128) if req["mode"] == "A" else None,
+                          apple_mirror=opts.get("apple_mirror") or "",
+                          prebuilt_dir=opts.get("prebuilt_dir") or "")
             if write:
                 kwargs["flash_boot"] = (not opts["verify_first"]) or bool(req.get("force_flash"))
-            result = session.run(req["mode"], **kwargs)
+            result = session.run(req["mode"], **_session_run_kwargs(session.run, kwargs))
             if result.get("pending_boot"):
                 saved = None
-                if boot_image is not None and workdir is not None:
+                pending_pulled = result.get("boot_a_pending_path")
+                if pending_pulled and Path(pending_pulled).is_file():
+                    saved = Path(pending_pulled)
+                elif boot_image is not None and workdir is not None:
                     try:
                         workdir.mkdir(parents=True, exist_ok=True)
                         saved = workdir / "verified_boot_a.img"
@@ -919,6 +974,8 @@ class GuiController:
                           "确认平板能进系统后，再点下方按钮继续固化引导。")
                 if saved is not None:
                     detail += f" 已保存一份到：{saved}"
+                elif boot_image is None:
+                    detail += " 本次引导镜像由平板就地合成，请按平板屏幕提示完成免刷验证。"
                 with self._lock:
                     job.update(status="paused", pending="confirm_flash", step=4, percent=76,
                                message="已停在写入引导之前（安全）", detail=detail,
@@ -930,11 +987,15 @@ class GuiController:
                              ["真实备份已保存到工作目录", "引导写入并回读校验通过"])
             else:
                 summary = summarize_plan(req["mode"], result.get("plan") or {})
+                result_payload = dict(mode=req["mode"], dry_run=True)
+                cap = capacity_summary(result)
+                if cap:
+                    result_payload["capacity"] = cap
                 with self._lock:
                     job.update(status="paused", pending="confirm_write", step=1, percent=18,
                                message="只读体检完成，没有写入任何数据。要现在继续吗？",
                                detail="点“继续写入”后会再弹出一次确认。",
-                               summary=summary, result=dict(mode=req["mode"], dry_run=True))
+                               summary=summary, result=result_payload)
                 self._log(job, "只读体检完成：没有写入任何数据")
         except Exception as exc:
             self._fail(job, exc)

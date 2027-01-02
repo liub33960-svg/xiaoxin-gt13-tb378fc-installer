@@ -72,11 +72,11 @@
           <div class="mode-body">
             <span class="mode-kicker">模式 B</span>
             <h3>升级 macOS</h3>
-            <p class="mode-tagline">只更新系统盘与引导</p>
-            <p class="mode-desc">不动分区表与安卓数据，只重新写入 macOS 系统盘和引导。</p>
+            <p class="mode-tagline">只重写 macOS 系统盘与引导</p>
+            <p class="mode-desc">安卓数据和分区表完全不动，仅重写 macOS 系统盘并更新引导。</p>
             <div class="mode-tags">
               <span class="tag neutral">已有双系统时使用</span>
-              <span class="tag good">不改分区表</span>
+              <span class="tag good">安卓数据与分区表完全不动</span>
             </div>
           </div>
         </button>
@@ -100,6 +100,32 @@
           </div>
         </button>
       </div>
+    </section>
+
+    <section class="card size-card" id="mode-a-size" aria-labelledby="size-card-title">
+      <div class="size-head">
+        <div>
+          <h3 id="size-card-title">macOS 分区大小</h3>
+          <p class="subtle">只有「全新双系统」需要选择：从安卓数据空间里划出一块给 macOS，安卓原有数据不会丢。</p>
+        </div>
+        <span class="tag neutral">仅模式 A</span>
+      </div>
+      <div class="gib-presets" id="gib-presets" role="group" aria-label="快捷容量档位">
+        <button class="gib-preset" type="button" data-gib="64">64 GiB</button>
+        <button class="gib-preset" type="button" data-gib="96">96 GiB</button>
+        <button class="gib-preset selected" type="button" data-gib="128">128 GiB</button>
+        <button class="gib-preset" type="button" data-gib="160">160 GiB</button>
+      </div>
+      <div class="size-controls">
+        <input type="range" id="opt-gib-range" min="64" max="1024" step="1" value="128" aria-label="macOS 分区大小滑块（GiB）">
+        <label class="gib-input" for="opt-gib">
+          <input type="number" id="opt-gib" value="128" min="64" max="1024" step="1" inputmode="numeric" aria-label="macOS 分区大小（GiB）">
+          <span>GiB</span>
+        </label>
+      </div>
+      <div class="size-estimate" id="gib-estimate" aria-live="polite">macOS 分得 128 GiB / 安卓剩余约 -- GiB</div>
+      <p class="size-capacity" id="gib-capacity">完成连接体检后，会按这台平板 userdata 的实际容量和已用空间，实时显示安卓剩余空间与 macOS 的安全上限。</p>
+      <p class="gib-warning" id="gib-warning" hidden></p>
     </section>
 
     <section class="card safety">
@@ -137,12 +163,16 @@
             <input type="text" id="opt-port" placeholder="例如 /dev/cu.usbmodem1101 或 COM3" autocomplete="off" spellcheck="false">
           </label>
           <label class="field">
-            <span>引导镜像（--boot-image）</span>
-            <input type="text" id="opt-boot-image" placeholder="选择一个 96 MiB 的 .img 文件路径" autocomplete="off" spellcheck="false">
+            <span>引导镜像（可选，仅模式 C 需要 / --boot-image）</span>
+            <input type="text" id="opt-boot-image" placeholder="模式 C 需要 96 MiB 的 .img 文件；模式 A/B 由平板就地合成" autocomplete="off" spellcheck="false">
           </label>
           <label class="field">
-            <span>macOS 目标容量（GiB，仅模式 A 生效）</span>
-            <input type="number" id="opt-gib" value="128" min="64" max="1024" step="1" inputmode="numeric">
+            <span>Apple 离线镜像 / 缓存目录（可选，--apple-mirror）</span>
+            <input type="text" id="opt-apple-mirror" placeholder="留空则联网下载；可填本地 IPSW 缓存目录" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>本机 prebuilt 包目录（可选，--prebuilt-dir）</span>
+            <input type="text" id="opt-prebuilt-dir" placeholder="留空自动探测发布包旁的 dist/ 或 out/dist/" autocomplete="off" spellcheck="false">
           </label>
           <label class="field">
             <span>备份保存目录（留空使用默认目录）</span>

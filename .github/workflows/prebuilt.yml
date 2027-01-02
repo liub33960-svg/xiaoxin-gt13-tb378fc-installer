@@ -454,7 +454,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev dwarves git patch cpio lz4 kmod python3-dev >/dev/null
+      - name: Restore tablet tools + mainline 7.4 kernel / apfs.ko cache
+        id: tablet-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: out/tablet-tools
+          key: tablet-tools-${{ hashFiles('pins/image-tools.lock.toml', 'installer-build/apfs-tools/**', 'ci/build-tablet-tools.sh') }}
+      - name: Build static arm64 tablet tools + matched 7.4 Image/DTB/apfs.ko
+        if: steps.tablet-tools-cache.outputs.cache-hit != 'true'
+        run: |
+          bash ci/build-tablet-tools.sh --with-kernel
+          rm -rf out/tablet-tools-work
       - name: Download prebuilt-dist (from current run)
         if: needs.build-prebuilt.result == 'success'
         uses: actions/download-artifact@v4
@@ -491,7 +502,12 @@ jobs:
         env:
           INSTALLER_KERNEL: ${{ vars.INSTALLER_KERNEL || 'mainline' }}
           INSTALLER_ALLOW_NO_DTB: ${{ vars.INSTALLER_ALLOW_NO_DTB || '' }}
-        run: bash ci/build-installer.sh
+        run: |
+          if [ "$INSTALLER_KERNEL" = "mainline" ] && [ -f "$PWD/out/tablet-tools/Image" ]; then
+            export INSTALLER_KERNEL_IMAGE="$PWD/out/tablet-tools/Image"
+            export INSTALLER_DTB="$PWD/out/tablet-tools/tb378fc.dtb"
+          fi
+          bash ci/build-installer.sh
       - name: Compliance gate (final dist)
         run: python3 ci/compliance_check.py out/dist
       - name: Self-check final SUMS (with installer.img)

@@ -52,10 +52,31 @@ if [ ! -f "$SYSROOT/usr/bin/busybox" ] && [ -z "${INSTALLER_SYSROOT:-}" ]; then
 fi
 [ -x "$SYSROOT/usr/bin/busybox" ] || fail "installer sysroot at $SYSROOT is missing usr/bin/busybox (run ci/fetch-installer-sysroot.sh or set INSTALLER_SYSROOT to a prepared sysroot)"
 
+TABLET_TOOLS_DIR="${TABLET_TOOLS_DIR:-$REPO_ROOT/out/tablet-tools}"
+if [ "$INSTALLER_KERNEL" = "mainline" ] && [ -z "${INSTALLER_KERNEL_IMAGE:-}" ] && [ -f "$TABLET_TOOLS_DIR/Image" ]; then
+  INSTALLER_KERNEL_IMAGE="$TABLET_TOOLS_DIR/Image"
+fi
+if [ "$INSTALLER_KERNEL" = "mainline" ] && [ -z "${INSTALLER_DTB:-}" ] && [ -z "${INSTALLER_VENDOR_BOOT:-}" ] && [ -f "$TABLET_TOOLS_DIR/tb378fc.dtb" ]; then
+  INSTALLER_DTB="$TABLET_TOOLS_DIR/tb378fc.dtb"
+fi
+
 ARGS=(--sysroot "$SYSROOT" --out "$INSTALLER_OUT" --version "$VERSION"
       --kernel-source "$INSTALLER_KERNEL" --prebuilt-sums "$INSTALLER_OUT/prebuilt.sha256")
 [ -n "${INSTALLER_DTB:-}" ] && ARGS+=(--dtb "$INSTALLER_DTB")
 [ -n "${INSTALLER_VENDOR_BOOT:-}" ] && ARGS+=(--vendor-boot "$INSTALLER_VENDOR_BOOT")
+if [ -d "$TABLET_TOOLS_DIR/bin" ] && [ -f "$TABLET_TOOLS_DIR/bin/mkapfs" ]; then
+  ARGS+=(--tablet-tools "$TABLET_TOOLS_DIR/bin")
+  log "ship tablet APFS tools from $TABLET_TOOLS_DIR/bin"
+fi
+APFS_KO_PATH="${APFS_KO:-$TABLET_TOOLS_DIR/apfs.ko}"
+if [ "$INSTALLER_KERNEL" = "mainline" ] && [ -f "$APFS_KO_PATH" ]; then
+  ARGS+=(--apfs-ko "$APFS_KO_PATH")
+  log "ship linux-apfs-rw module from $APFS_KO_PATH"
+fi
+if [ -f "$REPO_ROOT/image/system_disk.py" ] && [ -f "$REPO_ROOT/tools/board.py" ]; then
+  ARGS+=(--upstream "$REPO_ROOT")
+  log "ship upstream assembly runtime from $REPO_ROOT"
+fi
 if [ "$INSTALLER_KERNEL" = "hybrid" ]; then
   [ -n "${STOCK_BOOT_A:-}" ] || fail "hybrid route needs STOCK_BOOT_A=<stock .278 boot_a image> (never committed; see docs/GITHUB_CI_FIRST_RUN.md)"
   ARGS+=(--stock-boot-a "$STOCK_BOOT_A")

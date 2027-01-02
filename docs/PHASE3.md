@@ -30,7 +30,7 @@
 ### 验证结果（本机实测）
 
 - **逐字节复现已验证的 `zhiyu-boot-26C91-foxshuo-dualboot-boxmenu-avb.img`**：用原厂 `boot_a_278.img` + `stage0_bento_zhiyu.bin` + 两张 RGB565 帧 + 参考镜像里的 ZHYB 载荷与 salt + `debug=True`（1003 B cmdline）→ 产物与参考镜像 **100,663,296 字节完全一致**，SHA-256 = `019ba2a9c36275234066a5eada2d9986bc1f9bdf0b5582943de7c0ea5f1b7ae3`。
-- **从原始部件重建 ZHYB 再重建整图**：用 `kernelcollection-persistent.bin`（114,884,608 B）+ 参考 ADT + seed + trustcache 调 `build_zhyb()`，压缩后的 kernel 数据与参考 **逐字节一致**（23,959,578 B），拼出的整张 `boot_a` 同样与参考完全一致。
+- **从原始部件重建 ZHYB 再重建整图**：用当前 `kernelcollection-persistent.bin`（114,884,608 B，22:24 重建后）+ 参考 ADT + seed + trustcache 调 `build_zhyb()`，压缩后的 kernel 数据（23,959,921 B）与由同一 KC 重新生成的参考镜像 `zhiyu-boot-26C91-tm130-dualboot-boxmenu-avb.img`（22:36，SHA-256 = `de1fd60d368cd8c9ecb4b8bfe1d7544f7fbdad992069c23230262a950125ba30`）**逐字节一致**，拼出的整张 `boot_a` 同样与该参考完全一致；旧的 18:45 `boxmenu-avb.img`（对应重建前 KC，压缩数据 23,959,578 B）仍用于历史逐字节复现用例。
 - **AVB 交叉验证**：本机 `stage4/voiddel_26c91/tools/build-support/avbtool.py verify_image --key resources/keys/avb_testkey_rsa4096.pem` 对合成镜像返回 `Successfully verified footer and SHA256_RSA4096 vbmeta struct` 与 `Successfully verified sha256 hash`；公钥 sha1 = `56edcd4e3249982cc961ef62b20f5f4af9d94c5d` 与 avbtool `info_image` 一致。
 - **默认（发布）重建**：同一输入不传 `--debug` → 长度 96.00 MiB 不变、ZHYB cmdline 984 B 且无 `sm8750-usb-shell`、其余布局与非 cmdline/vbmeta 区域逐字节不变、`avb_verify` 通过；传 `--system-uuid` 后 ADT 内 UUID 替换且旧 UUID 不再出现。
 - **单测**：`tests/test_boot_pack.py` 25 个用例（cmdline 策略、ZHYB、UUID、AVB 篡改/换钥/参数错误、合成布局与坏输入、参考逐字节复现），全绿。

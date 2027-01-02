@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Tests for on-tablet Option 2 orchestration (`tablet_assemble.py`) and end-to-end session wiring."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+V2 = HERE.parent
+import sys
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(V2 / "src" / "installer"))
+
+import disk_fixture  # noqa: E402
+import test_boot_pack as tbp  # noqa: E402
+from foxshuo import apple_fetch, boot_pack as bp, boot_parts, store as store_mod, tablet_assemble  # noqa: E402
+from test_session import BOARD, BOOT_BYTES, Rig, USED_20G, UUID_A, make_dual_disk, synth_parts  # noqa: E402
+
+
+def _write_tar_zst(archive: Path, files: dict[str, bytes]) -> str:
+    zstd = shutil.which("zstd")
+    if not zstd:
+        raise unittest.SkipTest("zstd CLI required")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel, data in sorted(files.items()):
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(data)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(data))
+    proc = subprocess.run([zstd, "-q", "-c", "-"], input=buf.getvalue(), capture_output=True, check=True)
+    archive.write_bytes(proc.stdout)
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _make_fake_prebuilt_dir(pdir: Path) -> Path:
+    pdir.mkdir(parents=True, exist_ok=True)
+    pkgs = {}
+    role_contents = {
+        "boot": {"stage0_bento_zhiyu.bin": b"stage0"},
+        "kernel": {"kernel.macho": b"macho"},
+        "kexts": {"native-kexts/Foo.json": b"{}"},
+        "userland": {"graphics/adreno-firmware": b"bin"},
+    }
+    for role, content in role_contents.items():
+        fname = f"zhiyu-prebuilt-{role}.tar.zst"
+        fpath = pdir / fname
+        sha = _write_tar_zst(fpath, content)
+        pkgs[role] = {"file": fname, "bytes": fpath.stat().st_size, "sha256": sha}
+    manifest = {"schema": 1, "version": "2.1.0-test", "commit": "abc123def456",
+                "source_date_epoch": 1794009600, "packages": pkgs}
+    mpath = pdir / "prebuilt-manifest.json"
+    mpath.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    msha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+    lines = [f"{pkgs[r]['sha256']}  {pkgs[r]['file']}" for r in ("boot", "kernel", "kexts", "userland")]
+    lines.append(f"{msha}  prebuilt-manifest.json")
+    (pdir / "PREBUILT-SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return pdir
+
+
+class TabletAssembleUnitTests(unittest.TestCase):
+    def test_verify_and_unpack_prebuilts_and_reject_tampering(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = _make_fake_prebuilt_dir(root / "prebuilt")
+            pin = root / "pinned.sums"
+            pin.write_bytes((pdir / "PREBUILT-SHA256SUMS").read_bytes())
+
+            manifest, dirs = tablet_assemble.verify_and_unpack_prebuilts(
+                pdir, root / "unpacked", expected_sums_file=pin,
+            )
+            self.assertEqual(manifest["version"], "2.1.0-test")
+            self.assertEqual((dirs["boot"] / "stage0_bento_zhiyu.bin").read_bytes(), b"stage0")
+            self.assertEqual((dirs["kernel"] / "kernel.macho").read_bytes(), b"macho")
+            self.assertTrue((dirs["kexts"] / "native-kexts/Foo.json").is_file())
+
+            # Tampered pinned sums rejected before touching anything
+            bad_pin = root / "bad.sums"
+            bad_pin.write_text("0" * 64 + "  fake\n", encoding="utf-8")
+            with self.assertRaises(tablet_assemble.AssembleError):
+                tablet_assemble.verify_and_unpack_prebuilts(pdir, root / "unpacked2", expected_sums_file=bad_pin)
+
+            # Archive corruption rejected
+            (pdir / "zhiyu-prebuilt-boot.tar.zst").write_bytes(b"corrupt")
+            with self.assertRaises(tablet_assemble.AssembleError):
+                tablet_assemble.verify_and_unpack_prebuilts(pdir, root / "unpacked3", expected_sums_file=pin)
+
+    def test_seal_store_inplace_ignores_unscanned_scratch_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "disk.img"
+            part_bytes = 64 * (1 << 20)
+            geom = store_mod.StoreGeometry(part_bytes)
+            disk_fixture.FileDisk  # smoke check import path
+            from foxshuo.disk import FileDisk
+            img.write_bytes(b"\x00" * part_bytes)
+            first_byte = geom.first_page_block * store_mod.PAGE
+            with FileDisk(img, writable=True) as disk:
+                # Write simulated APFS metadata in pages 0..3 and a backup GPT page near end
+                disk.write(first_byte + 0 * 4096, b"GPT0" + b"\x11" * 4092)
+                disk.write(first_byte + 2 * 4096, b"APFS" + b"\x22" * 4092)
+                finish_page = geom.pages - 1
+                disk.write(first_byte + finish_page * 4096, b"BGPT" + b"\x33" * 4092)
+                # Dirty ext4-like garbage in scratch tail (page 500) NOT in finish_pages and > scan_limit
+                disk.write(first_byte + 500 * 4096, b"EXT4SCRATCH" + b"\xee" * 4085)
+
+                seal = tablet_assemble.seal_store_inplace(
+                    disk, 0, geom, scan_limit_byte=16 * 4096, extra_pages={finish_page}, sector=512,
+                )
+                self.assertEqual(seal["present_pages"], 3)
+                v = store_mod.verify_store(disk, 0, part_bytes, sector=512)
+                self.assertTrue(v["valid"], v["errors"])
+                # Page 500 (scratch tail) must NOT be marked present in the store bitmap!
+                bmp = disk.read(store_mod.PAGE, geom.bitmap_blocks * store_mod.PAGE)
+                self.assertEqual((bmp[500 >> 3] >> (500 & 7)) & 1, 0)
+                self.assertEqual((bmp[finish_page >> 3] >> (finish_page & 7)) & 1, 1)
+
+    def test_host_session_mode_a_two_phase_on_tablet_assembly(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_opt2_e2e_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "stock.img"
+            disk_fixture.make_disk(disk_path, BOARD)
+            stock_boot = tbp.synth_stock_boot()
+            boot_a = tmp / "boot_a.bin"
+            boot_a.write_bytes(stock_boot + bytes(BOOT_BYTES - len(stock_boot)))
+            boot_b = tmp / "boot_b.bin"
+            boot_b.write_bytes(stock_boot + bytes(BOOT_BYTES - len(stock_boot)))
+            prebuilt_dir = _make_fake_prebuilt_dir(tmp / "dist")
+
+            # Prepare fake Apple lock + mirror with 7 small valid members
+            from test_apple_fetch import _make_fake_zip, _write_lock
+            entries = [(comp, f"apple-{comp}".encode() * 8, 0) for comp in apple_fetch.COMPONENTS]
+            blob, members = _make_fake_zip(entries)
+            lock_path = tmp / "apple.lock.toml"
+            _write_lock(lock_path, blob, members, "https://updates.cdn-apple.com/test/package.bin")
+            mirror = tmp / "mirror"
+            mirror.mkdir()
+            for m, (_, plain, _) in zip(members, entries):
+                (mirror / m["file"]).write_bytes(plain)
+
+            parts = synth_parts()
+            expected_boot = boot_parts.assemble_boot_a(parts, stock_boot, system_uuid=UUID_A)
+            boot_sha = hashlib.sha256(expected_boot).hexdigest()
+
+            calls = []
+
+            def fake_assembler(*, disk, macos_first_sector, macos_partition_bytes, workspace_bytes,
+                               scratch_dir, firmware_dir, stock_boot_a, build, system_uuid, debug,
+                               account, detach_scratch, boot_out_dir, **_kw):
+                calls.append(dict(
+                    macos_first_sector=macos_first_sector,
+                    macos_partition_bytes=macos_partition_bytes,
+                    has_apple=len(list((scratch_dir / "apple").glob("*.bin"))) == 7,
+                    has_prebuilt=(scratch_dir / "prebuilt/PREBUILT-SHA256SUMS").is_file(),
+                    has_fw=(firmware_dir / "FIRMWARE.json").is_file(),
+                ))
+                geom = store_mod.StoreGeometry(macos_partition_bytes)
+                first_byte = geom.first_page_block * store_mod.PAGE
+                part_base = macos_first_sector * BOARD.sector_bytes
+                disk.write(part_base + first_byte, b"OK" + b"\x00" * 4094)
+                detach_scratch()
+                tablet_assemble.seal_store_inplace(
+                    disk, macos_first_sector, geom, scan_limit_byte=4096, extra_pages=set(), sector=BOARD.sector_bytes,
+                )
+                boot_out_dir.mkdir(parents=True, exist_ok=True)
+                out_boot = boot_out_dir / "boot_a.img"
+                out_boot.write_bytes(expected_boot)
+                return dict(
+                    ok=True,
+                    system_uuid=UUID_A,
+                    boot_a_path=str(out_boot),
+                    boot_a_sha256=boot_sha,
+                    boot_a_bytes=len(expected_boot),
+                    store=dict(pages=geom.pages, present_pages=1),
+                    store_verify=store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes,
+                                                        sector=BOARD.sector_bytes),
+                    foxshuo_slim=True,
+                )
+
+            from test_session import MemDisk
+            boot_a_disk = MemDisk(BOOT_BYTES)
+            boot_a_disk.write(0, boot_a.read_bytes())
+            boot_b_disk = MemDisk(BOOT_BYTES)
+            boot_b_disk.write(0, boot_b.read_bytes())
+
+            rig = Rig(disk_path, boot_a=boot_a_disk, boot_b=boot_b_disk, workdir=tmp / "work")
+            rig.agent.scratch_dir_override = tmp / "scratch_mnt"
+            rig.agent.work_root = str(tmp / "agent_work")
+            rig.agent.assembler = fake_assembler
+            # Seed FIRMWARE.json as op_extract_firmware would produce
+            fw_dir = Path(rig.agent.work_root) / "firmware"
+            fw_dir.mkdir(parents=True)
+            (fw_dir / "FIRMWARE.json").write_text("{}\n", encoding="utf-8")
+
+            from unittest import mock
+            orig_load = apple_fetch.load_apple_members
+            try:
+                with mock.patch.object(apple_fetch, "load_apple_members",
+                                       side_effect=lambda b="26C91", lp=None: orig_load(b, lock_path)):
+                    # Phase 1: flash_boot=False -> seals store, pulls pending boot_a back, boot_a UNTOUCHED
+                    before_boot = boot_a_disk.read(0, 128)
+                    res1 = rig.session.run(
+                        "A",
+                        macos_gib=96,
+                        userdata_used_bytes=USED_20G,
+                        system_uuid=UUID_A,
+                        apple_mirror=mirror,
+                        prebuilt_dir=prebuilt_dir,
+                        flash_boot=False,
+                    )
+                self.assertTrue(res1["pending_boot"])
+                self.assertEqual(res1["boot_a_sha256"], boot_sha)
+                self.assertTrue(Path(res1["boot_a_pending_path"]).is_file())
+                self.assertEqual(boot_a_disk.read(0, 128), before_boot)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(calls[0]["has_apple"] and calls[0]["has_prebuilt"] and calls[0]["has_fw"])
+
+                # Phase 2: user confirms -> flash_boot commits the pulled image & finalizes
+                fin = rig.session.flash_boot(Path(res1["boot_a_pending_path"]).read_bytes())
+                self.assertTrue(fin["boot"]["verified"])
+                self.assertTrue(fin["final"]["done"])
+                self.assertEqual(boot_a_disk.read(0, 8), bp.BOOT_MAGIC)
+            finally:
+                rig.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

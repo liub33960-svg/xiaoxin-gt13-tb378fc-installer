@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -864,6 +865,94 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("SIMULATION OK: mode A dry_run=True", res.stdout)
         self.assertIn("macos", res.stdout)
+
+
+class ScratchAndFirmwareRpcTests(unittest.TestCase):
+    def test_scratch_stream_resume_and_security_guards(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_scratch_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            scratch_dir = tmp / "scratch_mount"
+            boot_a_img = tbp.synth_stock_boot()
+            boot_a_disk = MemDisk(bp.PARTITION_BYTES)
+            boot_a_disk.write(0, boot_a_img)
+            rig = Rig(disk_path, boot_a=boot_a_disk, workdir=tmp / "work")
+            rig.agent.scratch_dir_override = scratch_dir
+            try:
+                # Must backup + plan first
+                rig.session.hello()
+                rig.session.inspect()
+                rig.session.plan("B")
+                rig.session.backup()
+
+                # Seed a fake header at macos partition block 0 so we verify op_scratch_prepare clears it
+                part_base = rig.agent.macos_first * BOARD.sector_bytes
+                rig.disk.write(part_base, b"SHNGDATA" + b"\x11" * 64)
+                prep = rig.call("scratch_prepare", {"build": "26C91"})
+                self.assertEqual(prep["state"], "override")
+                self.assertGreaterEqual(prep["scratch_bytes"], 20 * (1 << 30))
+                self.assertEqual(rig.disk.read(part_base, 8), b"\x00" * 8)
+
+                # Path traversal rejected
+                with self.assertRaises(wire.RemoteError):
+                    rig.call("scratch_open", {"name": "../escape", "size": 4, "sha256": "0" * 64})
+
+                # Stream two files via HostSession.upload_scratch_files
+                src_dir = tmp / "host_src"
+                src_dir.mkdir()
+                f1 = src_dir / "a.bin"
+                f1.write_bytes(b"hello-scratch-" * 50)
+                f2 = src_dir / "sub.bin"
+                f2.write_bytes(b"second-file-" * 30)
+                res = rig.session.upload_scratch_files({"apple/a.bin": f1, "prebuilt/sub.bin": f2})
+                self.assertEqual(res["count"], 2)
+                self.assertEqual((scratch_dir / "apple/a.bin").read_bytes(), f1.read_bytes())
+                self.assertEqual((scratch_dir / "prebuilt/sub.bin").read_bytes(), f2.read_bytes())
+
+                # Simulate partial upload resume for a new file
+                f3 = src_dir / "resume.bin"
+                data3 = b"ABCDEFGH" * 256
+                f3.write_bytes(data3)
+                import hashlib
+                sha3 = hashlib.sha256(data3).hexdigest()
+                (scratch_dir / "apple/resume.bin.part").write_bytes(data3[:512])
+                opened = rig.call("scratch_open", {"name": "apple/resume.bin", "size": len(data3), "sha256": sha3})
+                self.assertFalse(opened["already_present"])
+                self.assertEqual(opened["received"], 512)
+                rig.call("scratch_chunk", {"name": "apple/resume.bin", "offset": 512}, blob=data3[512:])
+                fin = rig.call("scratch_finish", {"name": "apple/resume.bin"})
+                self.assertTrue(fin["ok"])
+                self.assertEqual((scratch_dir / "apple/resume.bin").read_bytes(), data3)
+
+                # Already-present short circuit
+                opened2 = rig.call("scratch_open", {"name": "apple/resume.bin", "size": len(data3), "sha256": sha3})
+                self.assertTrue(opened2["already_present"])
+            finally:
+                rig.close()
+
+    def test_extract_firmware_rpc_reports_missing_and_extracts(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_fw_rpc_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            boot_a_img = tbp.synth_stock_boot()
+            boot_a_disk = MemDisk(bp.PARTITION_BYTES)
+            boot_a_disk.write(0, boot_a_img)
+            rig = Rig(disk_path, boot_a=boot_a_disk, workdir=tmp / "work")
+            try:
+                with self.assertRaises(wire.RemoteError) as ctx:
+                    rig.call("extract_firmware", {})
+                self.assertEqual(ctx.exception.code, "firmware_source_missing")
+
+                # Verify op_extract_firmware delegates cleanly to firmware_extract
+                fake_summary = {"ok": True, "files": [{"name": "a.mbn"}]}
+                with mock.patch("foxshuo.firmware_extract.extract_firmware", return_value=fake_summary) as m:
+                    out = rig.call("extract_firmware", {"modem_image": "/dev/loop0", "vendor_image": "/dev/loop1"})
+                self.assertEqual(out, fake_summary)
+                m.assert_called_once()
+            finally:
+                rig.close()
 
 
 if __name__ == "__main__":

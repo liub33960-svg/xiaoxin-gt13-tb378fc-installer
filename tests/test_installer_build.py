@@ -1289,6 +1289,30 @@ class VendorModulesExtractorTests(unittest.TestCase):
             digest, name = line.split("  ", 1)
             self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest, name)
 
+    def test_upstream_staging_populates_opt_foxshuo_upstream(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "rootfs"
+            sysroot = make_sysroot(Path(td) / "sysroot")
+            up = Path(td) / "upstream"
+            for rel in ("VERSION", "LICENSE", "image/system_disk.py", "tools/board.py",
+                        "tools/project_identity.py", "tools/build-support/desktop.py",
+                        "boot/adt/make-erhai-adt.py", "boards/zhiyu/board.toml",
+                        "pins/apple.lock.toml", "kernel/config/desktop-kc-keep.txt",
+                        "drivers/board/zhiyu/gpu/StockFirmware.h"):
+                p = up / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+            (up / "drivers/soc/test/Foo.json").parent.mkdir(parents=True, exist_ok=True)
+            (up / "drivers/soc/test/Foo.json").write_text("{}\n", encoding="utf-8")
+            # Ensure .dts and __pycache__ are skipped
+            (up / "boards/zhiyu/zhiyu.dts").write_text("/dts-v1/;\n", encoding="utf-8")
+            meta = bi.stage_rootfs(sysroot, root, foxshuo_src=V2 / "src" / "installer",
+                                   init_file=BUILD_DIR / "init", upstream_dir=up)
+            self.assertGreaterEqual(meta["upstream_files"], 11)
+            self.assertTrue((root / "opt/foxshuo/upstream/image/system_disk.py").is_file())
+            self.assertTrue((root / "opt/foxshuo/upstream/drivers/soc/test/Foo.json").is_file())
+            self.assertFalse((root / "opt/foxshuo/upstream/boards/zhiyu/zhiyu.dts").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

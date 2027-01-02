@@ -6,7 +6,10 @@ filesystem must be shrunk offline (resize2fs / resize.f2fs) and its used bytes m
 """
 from __future__ import annotations
 
+import re
+import shutil
 import struct
+import subprocess
 
 from .disk import Disk
 
@@ -45,5 +48,44 @@ def probe_bytes(head: bytes) -> dict:
     return dict(fs="unknown", used_bytes=None, total_bytes=None, detail="unrecognised filesystem magic")
 
 
-def probe_partition(disk: Disk, first_sector: int, sector: int = 4096) -> dict:
-    return probe_bytes(disk.read(first_sector * sector, 8192))
+_F2FS_VALID_RE = re.compile(r"\bvalid_block_count\b[^\n]*?:\s*(\d+)", re.IGNORECASE)
+_F2FS_LOGBLK_RE = re.compile(r"\blog_blocksize\b[^\n]*?:\s*(\d+)", re.IGNORECASE)
+
+
+def parse_dump_f2fs(text: str) -> int | None:
+    """Extract used bytes (valid_block_count * block_size) from `dump.f2fs -d 1` stdout."""
+    m = _F2FS_VALID_RE.search(text or "")
+    if not m:
+        return None
+    blocks = int(m.group(1))
+    bm = _F2FS_LOGBLK_RE.search(text or "")
+    log_blk = int(bm.group(1)) if bm else 12
+    if not 9 <= log_blk <= 16:
+        log_blk = 12
+    return blocks * (1 << log_blk)
+
+
+def probe_f2fs_usage(node_path: str, *, runner=None, dump_bin: str = "dump.f2fs") -> int | None:
+    """Read-only `dump.f2fs -d 1` query returning used bytes of an f2fs userdata node, or None."""
+    exe = dump_bin if runner is not None else shutil.which(dump_bin)
+    if not exe:
+        return None
+    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=60))
+    try:
+        proc = run([exe, "-d", "1", str(node_path)])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    return parse_dump_f2fs((getattr(proc, "stdout", "") or "") + "\n" + (getattr(proc, "stderr", "") or ""))
+
+
+def probe_partition(disk: Disk, first_sector: int, sector: int = 4096, *,
+                    node_path: str | None = None, runner=None) -> dict:
+    info = probe_bytes(disk.read(first_sector * sector, 8192))
+    if info.get("fs") == "f2fs" and info.get("used_bytes") is None and node_path:
+        used = probe_f2fs_usage(node_path, runner=runner)
+        if used is not None:
+            info["used_bytes"] = used
+            info["detail"] = "f2fs detected via dump.f2fs (read-only)"
+    return info

@@ -17,8 +17,13 @@ _RESOURCE_CANDIDATES = (
     _HERE.parents[3] / "resources",
     _HERE.parents[2] / "resources",
 )
+_PIN_CANDIDATES = (
+    _HERE.parents[3] / "pins",
+    _HERE.parents[2] / "pins",
+)
 V2_ROOT = _HERE.parents[3]
 RESOURCES = next((p for p in _RESOURCE_CANDIDATES if p.is_dir()), _RESOURCE_CANDIDATES[0])
+PINS = next((p for p in _PIN_CANDIDATES if p.is_dir()), _PIN_CANDIDATES[0])
 
 
 class BoardError(ValueError):

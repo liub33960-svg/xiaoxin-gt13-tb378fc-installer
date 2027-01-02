@@ -94,6 +94,21 @@ TOOLS = (
     ("debugfs", ("usr/sbin/debugfs", "sbin/debugfs")),
     ("resize.f2fs", ("usr/sbin/resize.f2fs", "sbin/resize.f2fs", "usr/bin/resize.f2fs")),
 )
+# Extra userland utilities staged when present in the sysroot (used by in-place Mode A/B assembly).
+OPTIONAL_TOOLS = (
+    ("mke2fs", ("usr/sbin/mke2fs", "sbin/mke2fs"), "usr/sbin/mke2fs"),
+    ("tune2fs", ("usr/sbin/tune2fs", "sbin/tune2fs"), "usr/sbin/tune2fs"),
+    ("dumpe2fs", ("usr/sbin/dumpe2fs", "sbin/dumpe2fs"), "usr/sbin/dumpe2fs"),
+    ("dump.f2fs", ("usr/sbin/dump.f2fs", "sbin/dump.f2fs", "usr/bin/dump.f2fs"), "usr/sbin/dump.f2fs"),
+    ("fsck.f2fs", ("usr/sbin/fsck.f2fs", "sbin/fsck.f2fs"), "usr/sbin/fsck.f2fs"),
+    ("losetup", ("usr/sbin/losetup", "sbin/losetup"), "usr/sbin/losetup"),
+    ("blkid", ("usr/sbin/blkid", "sbin/blkid"), "usr/sbin/blkid"),
+    ("wipefs", ("usr/sbin/wipefs", "sbin/wipefs"), "usr/sbin/wipefs"),
+    ("blockdev", ("usr/sbin/blockdev", "sbin/blockdev"), "usr/sbin/blockdev"),
+    ("zstd", ("usr/bin/zstd", "bin/zstd"), "usr/bin/zstd"),
+    ("tar", ("usr/bin/tar", "bin/tar"), "usr/bin/tar"),
+    ("unshare", ("usr/bin/unshare", "bin/unshare"), "usr/bin/unshare"),
+)
 TOOL_PACKAGES = {"busybox": "busybox-static", "python3.12": "python3.12-minimal",
                  "e2fsck": "e2fsprogs", "resize2fs": "e2fsprogs", "debugfs": "e2fsprogs",
                  "resize.f2fs": "f2fs-tools"}
@@ -257,9 +272,53 @@ def _symlink(target: str, link: Path) -> None:
     link.symlink_to(target)
 
 
+def _stage_upstream(upstream_dir: Path, dst: Path) -> int:
+    """Copy minimal pure-Python/config upstream runtime files into /opt/foxshuo/upstream."""
+    copied = 0
+
+    def put_file(src: Path, rel: str) -> None:
+        nonlocal copied
+        mode = 0o755 if (src.stat().st_mode & 0o111) else 0o644
+        _copy_file(src, dst / rel, mode)
+        copied += 1
+
+    for name in ("VERSION", "LICENSE", "NOTICE"):
+        p = upstream_dir / name
+        if p.is_file():
+            put_file(p, name)
+    for rel_dir in ("LICENSES", "pins", "boards/zhiyu", "boot/adt", "image", "tools/build-support"):
+        src_dir = upstream_dir / rel_dir
+        if not src_dir.is_dir():
+            continue
+        for p in sorted(src_dir.rglob("*")):
+            if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc" or p.name == ".DS_Store":
+                continue
+            if p.suffix in (".dts", ".dtsi"):
+                continue
+            put_file(p, p.relative_to(upstream_dir).as_posix())
+    for rel_file in ("tools/board.py", "tools/project_identity.py", "tools/boot-build-kc.py",
+                     "tools/boot-build-diagnostics.py", "tools/boot-hook.py",
+                     "kernel/config/desktop-kc-keep.txt",
+                     "userland/firmware-loader/org.unixnu.adreno-firmware.plist",
+                     "userland/camera/trust.py",
+                     "drivers/board/zhiyu/gpu/StockFirmware.h",
+                     "drivers/soc/usb/host/tooling/k27/xhci-abi.py"):
+        p = upstream_dir / rel_file
+        if p.is_file():
+            put_file(p, rel_file)
+    drivers_dir = upstream_dir / "drivers"
+    if drivers_dir.is_dir():
+        for pat in ("*.json", "ORIGIN.toml"):
+            for p in sorted(drivers_dir.rglob(pat)):
+                if p.is_file():
+                    put_file(p, p.relative_to(upstream_dir).as_posix())
+    return copied
+
+
 def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Path,
                  prebuilt_sums: Path | None = None, modules_dir: Path | None = None,
-                 release: dict | None = None) -> dict:
+                 tablet_tools_dir: Path | None = None, apfs_ko: Path | None = None,
+                 upstream_dir: Path | None = None, release: dict | None = None) -> dict:
     """Populate ROOT with everything the installer initramfs needs; returns a manifest dict."""
     if not sysroot.is_dir():
         raise BuildError(f"sysroot directory not found: {sysroot}")
@@ -298,6 +357,38 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
     for name in ("e2fsck", "resize2fs", "debugfs", "resize.f2fs"):
         _copy_file(tools[name], root / "usr/sbin" / name, 0o755)
         _symlink(f"../usr/sbin/{name}", root / "bin" / name)
+
+    # Optional in-place Mode A/B tools from full Ubuntu arm64 sysroot
+    staged_extra_tools: list[str] = []
+    for name, candidates, dest_rel in OPTIONAL_TOOLS:
+        hit = next((sysroot / c for c in candidates if (sysroot / c).is_file()), None)
+        if hit is not None:
+            _copy_file(hit, root / dest_rel, 0o755)
+            _symlink(f"../{dest_rel}", root / "bin" / name)
+            staged_extra_tools.append(name)
+    if "mke2fs" in staged_extra_tools:
+        _symlink("mke2fs", root / "usr/sbin/mkfs.ext4")
+        _symlink("../usr/sbin/mke2fs", root / "bin/mkfs.ext4")
+    if "zstd" in staged_extra_tools:
+        _symlink("zstd", root / "usr/bin/unzstd")
+        _symlink("../usr/bin/zstd", root / "bin/unzstd")
+
+    # Tablet APFS assembly helpers (/opt/foxshuo/bin/{mkapfs,apfsck,macho-inventory})
+    tablet_bins: list[str] = []
+    if tablet_tools_dir:
+        tdir = Path(tablet_tools_dir)
+        if not tdir.is_dir():
+            raise BuildError(f"--tablet-tools directory not found: {tablet_tools_dir}")
+        (root / "opt/foxshuo/bin").mkdir(parents=True, exist_ok=True)
+        for name in ("mkapfs", "apfsck", "macho-inventory"):
+            cand = tdir / name
+            if not cand.is_file():
+                cand = tdir / "bin" / name
+            if cand.is_file():
+                _copy_file(cand, root / "opt/foxshuo/bin" / name, 0o755)
+                tablet_bins.append(name)
+        if not tablet_bins:
+            raise BuildError(f"--tablet-tools directory has no mkapfs/apfsck/macho-inventory binaries: {tablet_tools_dir}")
 
     # shared libraries (resolved to real files so the newc archive has no dangling links)
     lib_count = 0
@@ -351,6 +442,12 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
                 raise BuildError(f"modules.load is empty: {load_file}")
             _copy_file(load_file, root / "lib/modules/modules.load", 0o644)
             modules_load_count = len(names)
+    if apfs_ko:
+        apfs_path = Path(apfs_ko)
+        if not apfs_path.is_file():
+            raise BuildError(f"--apfs-ko file not found: {apfs_ko}")
+        _copy_file(apfs_path, root / "lib/modules/apfs.ko", 0o644)
+        module_count += 1
 
     # the foxshuo core (pure stdlib) -> /opt/foxshuo/src/foxshuo (PYTHONPATH=/opt/foxshuo/src in init)
     shutil.copytree(foxshuo_src / "foxshuo", root / "opt/foxshuo/src/foxshuo", symlinks=False,
@@ -363,6 +460,18 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
         src_sub = resources_src / sub
         if src_sub.is_dir():
             shutil.copytree(src_sub, root / "opt/foxshuo/resources" / sub, symlinks=False, dirs_exist_ok=True)
+    pins_src = foxshuo_src.parents[1] / "pins" if len(foxshuo_src.parents) >= 2 else REPO / "pins"
+    if not (pins_src / "apple.lock.toml").is_file():
+        pins_src = REPO / "pins"
+    if (pins_src / "apple.lock.toml").is_file():
+        _copy_file(pins_src / "apple.lock.toml", root / "opt/foxshuo/pins/apple.lock.toml", 0o644)
+
+    upstream_files = 0
+    if upstream_dir is not None:
+        up = Path(upstream_dir)
+        if not (up / "image" / "system_disk.py").is_file():
+            raise BuildError(f"--upstream directory missing image/system_disk.py: {upstream_dir}")
+        upstream_files = _stage_upstream(up, root / "opt/foxshuo/upstream")
 
     sums_sha = None
     if prebuilt_sums:
@@ -391,8 +500,11 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
     _copy_file(init_file, root / "init", 0o755)
 
     return dict(libs=lib_count, modules=module_count, modules_load=modules_load_count,
+                tablet_bins=tablet_bins, extra_tools=staged_extra_tools,
+                upstream_files=upstream_files,
                 stdlib_files=sum(1 for _ in (root / "usr/lib/python3.12").rglob("*.py")),
-                tools=sorted(t.name for t in tools.values()), sums_sha256=sums_sha)
+                tools=sorted({t.name for t in tools.values()} | set(staged_extra_tools)),
+                sums_sha256=sums_sha)
 
 
 def newc(root: Path, target: Path) -> None:
@@ -586,12 +698,23 @@ def build_installer(args) -> dict:
     sums_path = Path(args.prebuilt_sums) if args.prebuilt_sums else None
     expect_sums = sums_path.read_bytes() if sums_path else None
 
+    upstream_arg = getattr(args, "upstream", None)
+    if upstream_arg:
+        upstream_dir = Path(upstream_arg)
+    elif (REPO / "image" / "system_disk.py").is_file() and (REPO / "tools" / "board.py").is_file():
+        upstream_dir = REPO
+    else:
+        upstream_dir = None
+
     with tempfile.TemporaryDirectory(prefix="foxshuo_installer_") as tmp:
         work = Path(tmp)
         root = work / "root"
         stage = stage_rootfs(sysroot, root, foxshuo_src=Path(args.foxshuo_src).resolve(),
                              init_file=Path(args.init).resolve(), prebuilt_sums=sums_path,
                              modules_dir=Path(args.modules) if args.modules else None,
+                             tablet_tools_dir=Path(args.tablet_tools) if args.tablet_tools else None,
+                             apfs_ko=Path(args.apfs_ko) if args.apfs_ko else None,
+                             upstream_dir=upstream_dir,
                              release=dict(version=version, kernel_source=args.kernel_source,
                                           release_base=release_base))
         initramfs, raw_size = build_initramfs(root, work)
@@ -627,7 +750,8 @@ def build_installer(args) -> dict:
         embedded_sums_sha256=stage["sums_sha256"],
         foxshuo_version=FOXSHUO_VERSION, tools=stage["tools"],
         rootfs=dict(libs=stage["libs"], modules=stage["modules"],
-                    modules_load=stage["modules_load"], stdlib_files=stage["stdlib_files"]),
+                    modules_load=stage["modules_load"], stdlib_files=stage["stdlib_files"],
+                    tablet_bins=stage["tablet_bins"], upstream_files=stage["upstream_files"]),
     )
     (out / "build.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return summary
@@ -674,6 +798,9 @@ def make_parser() -> argparse.ArgumentParser:
                    help="standalone: extract + normalize the TB378FC DTB and exit (no sysroot needed)")
     p.add_argument("--dtb-out", help="output DTB path for --extract-dtb-from-vendor-boot")
     p.add_argument("--modules", help="directory with *.ko to ship in /lib/modules")
+    p.add_argument("--tablet-tools", help="directory with arm64 mkapfs/apfsck/macho-inventory binaries")
+    p.add_argument("--apfs-ko", help="linux-apfs-rw apfs.ko built for the installer kernel")
+    p.add_argument("--upstream", help="assembled upstream runtime directory (image/, tools/build-support/, etc.)")
     p.add_argument("--prebuilt-sums", help="PREBUILT-SHA256SUMS to embed at /opt/foxshuo/prebuilt.sha256")
     p.add_argument("--foxshuo-src", default=str(REPO / "src" / "installer"), help="directory holding foxshuo/")
     p.add_argument("--init", default=str(HERE / "init"), help="init script to place at /init")

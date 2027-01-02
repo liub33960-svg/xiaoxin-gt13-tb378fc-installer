@@ -77,6 +77,11 @@ if fetch "stock boot_a (hybrid)" "${STOCK_BOOT_A_URL:-}" "$OUT/boot_a_stock.img"
   emit STOCK_BOOT_A "$OUT/boot_a_stock.img"
   found_kernel=1
 fi
+if [ "$found_kernel" = 0 ] && [ -f "$REPO_ROOT/out/tablet-tools/Image" ]; then
+  emit INSTALLER_KERNEL_IMAGE "$REPO_ROOT/out/tablet-tools/Image"
+  [ ! -f "$REPO_ROOT/out/tablet-tools/tb378fc.dtb" ] || emit INSTALLER_DTB "$REPO_ROOT/out/tablet-tools/tb378fc.dtb"
+  found_kernel=1
+fi
 [ "$found_kernel" = 1 ] || fail "no kernel source: set INSTALLER_KERNEL_URL (mainline Image) or STOCK_BOOT_A_URL (stock .278 boot_a for the hybrid route) as repository secrets"
 found_dtb=0
 if fetch "TB378FC DTB" "${INSTALLER_DTB_URL:-}" "$OUT/tb378fc.dtb" "${INSTALLER_DTB_SHA256:-}"; then

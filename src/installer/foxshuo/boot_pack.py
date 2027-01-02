@@ -918,6 +918,58 @@ def build_boot_a(stock_boot_a: bytes, *, stage0_blob: bytes, frame_macos: bytes,
                                key_pem=key_pem, props=props, salt=salt)
 
 
+def extract_stock_boot_a(boot_a: bytes) -> bytes:
+    """Return a clean stock v4 boot_a image from a stock OR already-dual-boot boot_a.
+
+    In Mode B/C, boot_a already carries `stage0` + ZHYB with code1 patched to branch to stage0.
+    Feeding that straight back into `build_kernel_region` would capture the `b stage0` instruction
+    as `orig_code1` (looping forever on Android boot). When stage0 metadata is present, slice the
+    kernel region at `STAGE0_KERNEL_OFFSET` and restore `orig_code1` from stage0's metadata block.
+    """
+    if len(boot_a) < PAGE:
+        raise BootPackError("boot_a too small")
+    head = parse_boot_header(boot_a[:PAGE])
+    if head["header_version"] != BOOT_HEADER_VERSION or head["header_size"] != BOOT_HEADER_SIZE:
+        raise BootPackError(f"boot_a must be header v4 ({BOOT_HEADER_SIZE} B), got v{head['header_version']}")
+    kernel_size = head["kernel_size"]
+    if kernel_size <= 0 or PAGE + kernel_size > len(boot_a):
+        raise BootPackError("boot_a kernel_size out of range")
+    region = boot_a[PAGE:PAGE + kernel_size]
+    if kernel_size <= STAGE0_KERNEL_OFFSET + STAGE0_META_IN_BLOB + STAGE0_META_SIZE:
+        return boot_a
+    try:
+        meta = parse_stage0_metadata(
+            region[STAGE0_KERNEL_OFFSET:STAGE0_KERNEL_OFFSET + STAGE0_META_IN_BLOB + STAGE0_META_SIZE])
+    except BootPackError:
+        return boot_a
+    orig_code1 = int(meta["orig_code1"])
+    raw_kernel = bytearray(region[:STAGE0_KERNEL_OFFSET])
+    _check_arm64_image(raw_kernel, "embedded stock kernel")
+    struct.pack_into("<I", raw_kernel, 4, orig_code1)
+    # Trim trailing zero pages (preserving a non-empty arm64 Image >= 64 KB)
+    end = len(raw_kernel)
+    while end > 65536 and raw_kernel[end - PAGE:end] == b"\x00" * PAGE:
+        end -= PAGE
+    header_page = bytearray(boot_a[:PAGE])
+    struct.pack_into("<I", header_page, 8, end)
+    struct.pack_into("<I", header_page, 12, 0)
+    return bytes(header_page) + bytes(raw_kernel[:end])
+
+
+def stock_avb_props(boot_a: bytes) -> tuple[tuple[str, str], ...]:
+    """Read AVB string property descriptors from a stock/existing boot_a, else AVB_DEFAULT_PROPS."""
+    try:
+        parsed = avb_parse(boot_a)
+    except BootPackError:
+        return AVB_DEFAULT_PROPS
+    props = tuple(
+        (d["key"], d["value"])
+        for d in parsed.get("descriptors", [])
+        if d.get("tag") == "prop" and d.get("key")
+    )
+    return props or AVB_DEFAULT_PROPS
+
+
 def parse_boot_a(image: bytes) -> dict:
     """Describe a synthesized/stock boot_a: header, stage0 metadata, ZHYB summary, AVB info."""
     head = parse_boot_header(image[:PAGE])

@@ -142,18 +142,21 @@ def build_payload(parts, *, debug: bool = False, cmdline: str | None = None,
 
 def assemble_boot_a(parts, stock_boot_a: bytes, *, debug: bool = False, system_uuid: str | None = None,
                     key_pem: str | bytes | None = None, salt: bytes | None = None,
-                    partition_bytes: int = bp.PARTITION_BYTES, payload: bytes | None = None) -> bytes:
+                    partition_bytes: int = bp.PARTITION_BYTES, payload: bytes | None = None,
+                    props: tuple[tuple[str, str], ...] | None = None) -> bytes:
     """Synthesize the complete AVB-signed boot_a from a parts tree and the device's stock boot_a."""
     parts = _as_parts(parts)
     if key_pem is None:
         key_pem = parts.get(KEY) or DEFAULT_KEY_PATH.read_text(encoding="utf-8")
     if payload is None:
         payload = build_payload(parts, debug=debug)
+    avb_props = bp.stock_avb_props(stock_boot_a) if props is None else props
+    clean_stock = bp.extract_stock_boot_a(stock_boot_a)
     return bp.build_boot_a(
-        stock_boot_a, stage0_blob=parts[STAGE0], frame_macos=parts[FRAME_MACOS],
+        clean_stock, stage0_blob=parts[STAGE0], frame_macos=parts[FRAME_MACOS],
         frame_android=parts[FRAME_ANDROID], payload=payload, key_pem=key_pem, debug=debug,
         system_uuid=system_uuid, salt=salt if salt is not None else b"\x00" * 32,
-        partition_bytes=partition_bytes)
+        partition_bytes=partition_bytes, props=avb_props)
 
 
 def verify_boot_a(image: bytes, *, key_pem: str | bytes | None = None, debug: bool = False,

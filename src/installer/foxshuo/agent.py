@@ -21,7 +21,11 @@ Invariants enforced here (not by the host):
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import subprocess
 import time
+from pathlib import Path, PurePosixPath
 
 from . import boot_pack
 from .board import Board, load_board
@@ -51,12 +55,21 @@ class TabletAgent:
 
     def __init__(self, disk: Disk, board: Board | None = None, *, boot_a: Disk | None = None,
                  boot_b: Disk | None = None, fs_resizer=None, device: dict | None = None,
+                 userdata_node: str | None = None, modem_image: str | None = None,
+                 vendor_image: str | None = None, work_root: str | None = None,
+                 scratch_dir: str | Path | None = None, assembler=None,
                  version: str = AGENT_VERSION):
         self.disk = disk
         self.board = board or load_board()
         self.boot_targets = {"boot_a": boot_a, "boot_b": boot_b}
         self.fs_resizer = fs_resizer
         self.device = dict(device or {})
+        self.userdata_node = userdata_node
+        self.modem_image = modem_image
+        self.vendor_image = vendor_image
+        self.work_root = work_root or "/run/foxshuo-work"
+        self.scratch_dir_override = Path(scratch_dir) if scratch_dir else None
+        self.assembler = assembler
         self.version = version
         self.log: list[str] = []
         self._reset_state()
@@ -83,7 +96,12 @@ class TabletAgent:
         self._boot_size = 0
         self._boot_written = False
         self._boot_sha: str | None = None
+        self._pending_boot_path: Path | None = None
         self._done = False
+        self._scratch_root: Path | None = None
+        self._scratch_loop: str | None = None
+        self._scratch_meta: dict | None = None
+        self._scratch_files: dict[str, dict] = {}
 
     def _note(self, text: str) -> None:
         self.log.append(f"{time.strftime('%H:%M:%S')} {text}")
@@ -248,7 +266,8 @@ class TabletAgent:
             if used is None:
                 if not self.info.ok or not self.info.userdata:
                     raise AgentError("inspect_failed", "cannot probe userdata: " + "; ".join(self.info.problems))
-                probe = probe_partition(self.disk, self.info.userdata["first"], self.board.sector_bytes)
+                probe = probe_partition(self.disk, self.info.userdata["first"], self.board.sector_bytes,
+                                        node_path=self.userdata_node)
                 if probe["fs"] == "unknown" or probe["used_bytes"] is None:
                     raise AgentError("userdata_unknown",
                                      "cannot determine userdata usage on the tablet; pass userdata_used_bytes/f2fs"
@@ -543,6 +562,268 @@ class TabletAgent:
                     store=store_verify,
                     backup={e["name"]: e["sha256"] for e in (self._entries or [])},
                     log=list(self.log))
+
+    def _safe_scratch_path(self, rel: str) -> Path:
+        if self._scratch_root is None:
+            raise AgentError("state_error", "scratch area is not open (call scratch_prepare first)")
+        p = PurePosixPath(str(rel))
+        if p.is_absolute() or not p.parts or any(part in ("", ".", "..") for part in p.parts):
+            raise AgentError("bad_request", f"invalid scratch path: {rel!r}")
+        target = self._scratch_root.joinpath(*p.parts)
+        return target
+
+    def _scratch_layout(self) -> tuple[int, int, int]:
+        """Return (store_first_page_byte, workspace_bytes, scratch_bytes) inside macos partition."""
+        assert self.geometry is not None
+        first_byte = self.geometry.first_page_block * self.geometry.page
+        pbytes = self.geometry.partition_bytes
+        reserve_scratch = 24 * (1 << 30)
+        workspace_cap = 40 * (1 << 30)
+        workspace = min(workspace_cap, pbytes - first_byte - reserve_scratch)
+        workspace = (workspace // (4 * (1 << 20))) * (4 * (1 << 20))
+        if workspace < 24 * (1 << 30) or pbytes - first_byte - workspace < 20 * (1 << 30):
+            raise AgentError("store_error", f"macos partition ({pbytes} B) too small for in-place workspace+scratch")
+        scratch_bytes = pbytes - first_byte - workspace
+        return first_byte, workspace, scratch_bytes
+
+    def op_scratch_prepare(self, params: dict, blob: bytes) -> dict:
+        self._require_not_done()
+        self._require_mode("A", "B")
+        self._require_backup()
+        if self.mode == "A" and not self._gpt_applied:
+            raise AgentError("state_error", "mode A: partition table must be written before scratch")
+        if self._sealed:
+            raise AgentError("state_error", "store already sealed")
+        assert self.geometry is not None and self.macos_first is not None
+        build = str(params.get("build") or "26C91")
+        if self._scratch_root is not None:
+            return dict(self._scratch_meta, reused=True)
+        # Clear store header block 0 before touching workspace/scratch so incomplete stores stay closed.
+        part_base = self.macos_first * self.board.sector_bytes
+        self.disk.write(part_base, bytes(self.geometry.page))
+        self.disk.flush()
+        first_byte, workspace, scratch_bytes = self._scratch_layout()
+        if self.scratch_dir_override is not None:
+            mount_dir = self.scratch_dir_override
+            mount_dir.mkdir(parents=True, exist_ok=True)
+            state = "override"
+        else:
+            mount_dir = Path("/run/foxshuo-scratch")
+            mount_dir.mkdir(parents=True, exist_ok=True)
+            abs_off = part_base + first_byte + workspace
+            loop_dev = subprocess.check_output(
+                ["losetup", "--find", "--show", "--offset", str(abs_off), "--sizelimit", str(scratch_bytes),
+                 self.disk.path], text=True).strip()
+            self._scratch_loop = loop_dev
+            key = {"macos": build, "offset": abs_off, "bytes": scratch_bytes}
+            marker = mount_dir / "scratch.json"
+            state = "new"
+            fsck = subprocess.run(["e2fsck", "-p", loop_dev], capture_output=True)
+            if fsck.returncode in (0, 1) and subprocess.run(
+                    ["mount", "-t", "ext4", loop_dev, str(mount_dir)], capture_output=True).returncode == 0:
+                try:
+                    if json.loads(marker.read_text(encoding="utf-8")) == key:
+                        state = "reused"
+                except (OSError, ValueError):
+                    pass
+                if state != "reused":
+                    subprocess.run(["umount", str(mount_dir)], check=True)
+            if state == "new":
+                subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E",
+                                "nodiscard,lazy_itable_init=1", "-m", "0", loop_dev], check=True)
+                subprocess.run(["mount", "-t", "ext4", loop_dev, str(mount_dir)], check=True)
+                marker.write_text(json.dumps(key) + "\n", encoding="utf-8")
+        self._scratch_root = mount_dir
+        self._scratch_meta = dict(mount=str(mount_dir), state=state, first_byte=first_byte,
+                                  workspace_bytes=workspace, scratch_bytes=scratch_bytes, build=build)
+        self._note(f"scratch_prepare: {state} ({scratch_bytes >> 30} GiB) at {mount_dir}")
+        return dict(self._scratch_meta)
+
+    def op_scratch_open(self, params: dict, blob: bytes) -> dict:
+        name = str(params.get("name") or "")
+        want_size = int(params.get("size", -1))
+        want_sha = str(params.get("sha256") or "").lower()
+        if want_size < 0 or len(want_sha) != 64:
+            raise AgentError("bad_request", "size (>=0) and 64-hex sha256 are required")
+        target = self._safe_scratch_path(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.stat().st_size == want_size:
+            h = hashlib.sha256()
+            with open(target, "rb") as fh:
+                while blk := fh.read(1 << 20):
+                    h.update(blk)
+            if h.hexdigest() == want_sha:
+                return dict(already_present=True, received=want_size)
+        part = target.with_name(target.name + ".part")
+        received = part.stat().st_size if part.is_file() else 0
+        if received > want_size:
+            part.unlink(missing_ok=True)
+            received = 0
+        self._scratch_files[name] = dict(part=part, target=target, size=want_size, sha256=want_sha, received=received)
+        return dict(already_present=False, received=received)
+
+    def op_scratch_chunk(self, params: dict, blob: bytes) -> dict:
+        name = str(params.get("name") or "")
+        entry = self._scratch_files.get(name)
+        if entry is None:
+            raise AgentError("state_error", f"scratch file not open: {name!r}")
+        offset = int(params.get("offset", -1))
+        if offset != entry["received"]:
+            raise AgentError("bad_request", f"chunk offset {offset} != received {entry['received']}")
+        if offset + len(blob) > entry["size"]:
+            raise AgentError("bad_request", "scratch chunk exceeds declared size")
+        with open(entry["part"], "r+b" if entry["part"].exists() else "wb") as fh:
+            fh.seek(offset)
+            fh.write(blob)
+            fh.flush()
+        entry["received"] += len(blob)
+        return dict(received=entry["received"])
+
+    def op_scratch_finish(self, params: dict, blob: bytes) -> dict:
+        name = str(params.get("name") or "")
+        entry = self._scratch_files.pop(name, None)
+        if entry is None:
+            raise AgentError("state_error", f"scratch file not open: {name!r}")
+        part = entry["part"]
+        if not part.is_file() or part.stat().st_size != entry["size"]:
+            raise AgentError("bad_request", f"scratch size mismatch for {name}")
+        h = hashlib.sha256()
+        with open(part, "rb") as fh:
+            while blk := fh.read(1 << 20):
+                h.update(blk)
+        got = h.hexdigest()
+        if got != entry["sha256"]:
+            part.unlink(missing_ok=True)
+            raise AgentError("scratch_digest_mismatch", f"{name}: got {got}, expected {entry['sha256']}")
+        os.replace(part, entry["target"])
+        return dict(ok=True, name=name, size=entry["size"], sha256=got)
+
+    def op_extract_firmware(self, params: dict, blob: bytes) -> dict:
+        from pathlib import Path
+        from .firmware_extract import FirmwareExtractError, extract_firmware
+        modem = params.get("modem_image") or self.modem_image
+        vendor = params.get("vendor_image") or self.vendor_image
+        if not modem or not vendor:
+            raise AgentError("firmware_source_missing",
+                             f"modem_image={modem!r}, vendor_image={vendor!r}: both are required to extract TB378FC firmware")
+        out_dir = Path(params.get("out_dir") or (Path(self.work_root) / "firmware"))
+        allow_unlisted = bool(params.get("allow_unlisted", False))
+        try:
+            summary = extract_firmware(modem, vendor, out_dir, allow_unlisted=allow_unlisted)
+        except FirmwareExtractError as exc:
+            raise AgentError("firmware_extract_failed", str(exc))
+        self._note(f"extract_firmware: {len(summary.get('files', []))} files -> {out_dir}")
+        return summary
+
+    def _detach_scratch(self) -> None:
+        if self._scratch_root is not None and self.scratch_dir_override is None:
+            subprocess.run(["umount", str(self._scratch_root)], check=False)
+        if self._scratch_loop is not None:
+            subprocess.run(["losetup", "--detach", self._scratch_loop], check=False)
+            self._scratch_loop = None
+        self._scratch_root = None
+
+    def op_assemble_install(self, params: dict, blob: bytes) -> dict:
+        self._require_not_done()
+        self._require_mode("A", "B")
+        self._require_backup()
+        if self.mode == "A" and not self._gpt_applied:
+            raise AgentError("state_error", "mode A: partition table must be written before assemble_install")
+        if self._sealed:
+            raise AgentError("state_error", "store already sealed")
+        if self._scratch_root is None or self._scratch_meta is None:
+            raise AgentError("state_error", "scratch area is not open (call scratch_prepare first)")
+        boot_disk = self.boot_targets.get("boot_a")
+        if boot_disk is None:
+            raise AgentError("boot_target_missing", "boot_a target is not attached")
+        assert self.geometry is not None and self.macos_first is not None
+
+        from . import tablet_assemble
+        fw_dir = Path(self.work_root) / "firmware"
+        if bool(params.get("force_firmware")) or not (fw_dir / "FIRMWARE.json").is_file():
+            self.op_extract_firmware(
+                {"out_dir": str(fw_dir), "allow_unlisted": bool(params.get("allow_unlisted_firmware", False))},
+                b"",
+            )
+
+        read_len = min(boot_disk.size_bytes, boot_pack.PARTITION_BYTES)
+        stock_boot_a = boot_disk.read(0, read_len)
+        workspace_bytes = int(self._scratch_meta["workspace_bytes"])
+        build = str(params.get("build") or "26C91")
+        req_uuid = params.get("system_uuid") or self.system_uuid
+        debug = bool(params.get("debug", self.debug))
+        account = params.get("account")
+        flash_boot = bool(params.get("flash_boot", True))
+        boot_out_dir = Path(params.get("boot_out_dir") or (Path(self.work_root) / "boot"))
+        assemble_fn = self.assembler or tablet_assemble.assemble_on_tablet
+
+        try:
+            res = assemble_fn(
+                disk=self.disk,
+                macos_first_sector=self.macos_first,
+                macos_partition_bytes=self.geometry.partition_bytes,
+                workspace_bytes=workspace_bytes,
+                scratch_dir=self._scratch_root,
+                firmware_dir=fw_dir,
+                stock_boot_a=stock_boot_a,
+                build=build,
+                system_uuid=req_uuid,
+                debug=debug,
+                account=account,
+                detach_scratch=self._detach_scratch,
+                boot_out_dir=boot_out_dir,
+            )
+        except tablet_assemble.AssembleError as exc:
+            raise AgentError("assemble_failed", str(exc))
+
+        self.system_uuid = res.get("system_uuid") or self.system_uuid
+        self._sealed = True
+        self._sealed_verify = res.get("store_verify")
+        boot_path = Path(res["boot_a_path"])
+        self._pending_boot_path = boot_path
+        boot_sha = str(res["boot_a_sha256"])
+        boot_bytes = int(res.get("boot_a_bytes") or boot_path.stat().st_size)
+        boot_written = False
+
+        if flash_boot:
+            image = boot_path.read_bytes()
+            if len(image) != boot_disk.size_bytes or len(image) != boot_pack.PARTITION_BYTES:
+                raise AgentError("bad_image", f"assembled boot_a size {len(image)} != {boot_disk.size_bytes}")
+            self._validate_boot_image(image)
+            boot_disk.write(0, image)
+            boot_disk.flush()
+            back = boot_disk.read(0, len(image))
+            if hashlib.sha256(back).hexdigest() != boot_sha:
+                raise AgentError("boot_verify_failed", "boot_a readback differs from assembled image")
+            self._boot_written = True
+            self._boot_sha = boot_sha
+            boot_written = True
+            self._note(f"assemble_install: store sealed + boot_a written, sha256={boot_sha[:16]}…")
+        else:
+            self._note(f"assemble_install: store sealed, boot_a staged for pull ({boot_sha[:16]}…)")
+
+        return dict(
+            assembled=True,
+            mode=self.mode,
+            system_uuid=self.system_uuid,
+            boot_a_sha256=boot_sha,
+            boot_a_bytes=boot_bytes,
+            boot_written=boot_written,
+            store=res.get("store"),
+            foxshuo_slim=res.get("foxshuo_slim"),
+        )
+
+    def op_boot_pull(self, params: dict, blob: bytes) -> bytes:
+        if self._pending_boot_path is None or not self._pending_boot_path.is_file():
+            raise AgentError("state_error", "no assembled boot_a image available to pull")
+        total = self._pending_boot_path.stat().st_size
+        offset = int(params.get("offset", 0))
+        length = int(params.get("length", 0))
+        if offset < 0 or length < 0 or offset + length > total or length > HASH_CHUNK * 4:
+            raise AgentError("bad_request", f"boot_pull range ({offset}, {length}) out of bounds (size={total})")
+        with open(self._pending_boot_path, "rb") as fh:
+            fh.seek(offset)
+            return fh.read(length)
 
     def op_status(self, params: dict, blob: bytes) -> dict:
         return dict(state=self.state_name(), mode=self.mode, gpt_applied=self._gpt_applied,

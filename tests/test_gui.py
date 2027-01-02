@@ -2,7 +2,9 @@
 """GUI tests: HTTP API, token auth, strict request validation, real demo flows, safety red lines."""
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import socket
 import subprocess
@@ -17,7 +19,9 @@ HERE = Path(__file__).resolve().parent
 V2 = HERE.parent
 sys.path.insert(0, str(V2 / "src" / "installer"))
 
+from foxshuo import cli  # noqa: E402
 from foxshuo import gui  # noqa: E402
+from foxshuo import session as session_mod  # noqa: E402
 from foxshuo import transport  # noqa: E402
 
 GUI_PY = V2 / "src" / "installer" / "foxshuo" / "gui.py"
@@ -223,12 +227,31 @@ class ValidationTests(GuiServerBase):
     def test_validate_request_direct_defaults(self):
         req = gui.validate_run_request({"mode": "A", "options": {}})
         self.assertEqual(req["options"]["macos_gib"], 128)
+        self.assertEqual(req["options"]["apple_mirror"], "")
+        self.assertEqual(req["options"]["prebuilt_dir"], "")
         self.assertTrue(req["options"]["readonly_check"])
         self.assertTrue(req["options"]["verify_first"])
         self.assertFalse(req["demo"])
         # mode B/C ignore macos_gib; string digits accepted for A
         self.assertIsNone(gui.validate_run_request({"mode": "B", "options": {"macos_gib": 200}})["options"]["macos_gib"])
         self.assertEqual(gui.validate_run_request({"mode": "A", "options": {"macos_gib": "256"}})["options"]["macos_gib"], 256)
+        # offline package / cache paths are optional free-form paths (cleaned, can be blank)
+        opt = gui.validate_run_request({"mode": "A", "options": {
+            "readonly_check": True,
+            "apple_mirror": "  /Volumes/MyDisk/apple-ipsw  ",
+            "prebuilt_dir": "/opt/foxshuo-prebuilt",
+        }})["options"]
+        self.assertEqual(opt["apple_mirror"], "/Volumes/MyDisk/apple-ipsw")
+        self.assertEqual(opt["prebuilt_dir"], "/opt/foxshuo-prebuilt")
+        # both are accepted empty for any mode
+        b = gui.validate_run_request({"mode": "B", "options": {"apple_mirror": "", "prebuilt_dir": ""}})["options"]
+        self.assertEqual((b["apple_mirror"], b["prebuilt_dir"]), ("", ""))
+        # malformed offline path values are rejected like other text options
+        for key in ("apple_mirror", "prebuilt_dir"):
+            for bad in (123, True, ["/tmp"], "/tmp/a\x00b", "/tmp/a\nb", "x" * 5000):
+                with self.assertRaises(gui.BadRequest, msg=f"{key}={bad!r}") as ctx:
+                    gui.validate_run_request({"mode": "A", "options": {key: bad}})
+                self.assertEqual(ctx.exception.code, "bad_option")
         # demo_only forces demo; auto normalises safety switches and supplies the ack
         forced = gui.validate_run_request({"mode": "C", "options": {}}, demo_only=True)
         self.assertTrue(forced["demo"])
@@ -323,33 +346,254 @@ class DemoFlowTests(GuiServerBase):
         self.assertEqual(data["job"]["status"], "stopped")
 
 
-class RealPathErrorTests(GuiServerBase):
-    """Without a device, real requests must fail with a friendly message and never crash the server."""
+class _FakeChannel:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class _RecordingHostSession:
+    """Stand-in for HostSession that records run(...) keyword arguments."""
+
+    def __init__(self, channel, workdir=None, chunk=None):
+        self.channel = channel
+        self.workdir = workdir
+        self.calls = []
+        type(self).last = self
+
+    def run(self, mode, **kwargs):
+        self.calls.append((mode, kwargs))
+        pending = kwargs.get("_pending_boot", False)
+        return dict(
+            mode=mode, dry_run=bool(kwargs.get("dry_run")), pending_boot=pending,
+            plan={"macos": {"size_bytes": 128 * (1 << 30)},
+                  "userdata": {"new_bytes": 48 * (1 << 30)},
+                  "max_macos_gib": 160, "required_keep_bytes": 40 * (1 << 30)},
+            inspect={"userdata": {"size_bytes": 200 * (1 << 30)}},
+            backup={"items": {"gpt": {"size": 4096}}},
+            final=None if pending else {"done": True},
+        )
+
+
+class RealPathTests(GuiServerBase):
+    """Real-device path with a mocked serial channel: modes A/B are open, C keeps boot_image validation."""
 
     demo_only = False
 
-    # These tests target later branches (missing image / mode A refusal). On CI runners (e.g. the
-    # GitHub ubuntu-24.04 image with ModemManager and no udev rule) a real preflight_for_port()
-    # would fail first with the serial-permission message, so stub it to "all clear" here.
-    def _run_with_preflight_ok(self, body, label):
-        with mock.patch.object(transport, "preflight_for_port", return_value=[]):
+    def _run_real(self, body, label, *, pending_boot=False):
+        recorded = []
+
+        class Recording(_RecordingHostSession):
+            def run(self, mode, **kwargs):
+                recorded.append((mode, dict(kwargs)))
+                out = super().run(mode, **kwargs)
+                out["pending_boot"] = pending_boot
+                return out
+
+        channel = _FakeChannel()
+        with mock.patch.object(transport, "preflight_for_port", return_value=[]), \
+                mock.patch.object(transport, "open_channel", return_value=channel), \
+                mock.patch.object(session_mod, "HostSession", Recording):
             status, data, _ = self.json_call("POST", "/api/run", body)
             self.assertEqual(status, 200, data)
-            return self.wait_job(lambda j: j["status"] == "error", label=label)
+            job = self.wait_job(lambda j: j["status"] in ("paused", "done", "error"), label=label)
+        return job, recorded, channel
 
-    def test_missing_boot_image_is_friendly(self):
+    def test_real_mode_a_write_forwards_agreed_kwargs_without_boot_image(self):
+        body = {"mode": "A", "options": {
+            "readonly_check": False, "verify_first": True, "macos_gib": 160,
+            "apple_mirror": "/mnt/apple-ipsw", "prebuilt_dir": "/opt/foxshuo/prebuilt",
+            "work_dir": str(V2 / "tests" / "_unused_never_created"),
+        }, "ack_write": True}
+        job, recorded, channel = self._run_real(body, "real A write")
+        self.assertEqual(job["status"], "done", job.get("error"))
+        self.assertTrue(channel.closed)
+        self.assertEqual(len(recorded), 1)
+        mode, kwargs = recorded[0]
+        self.assertEqual(mode, "A")
+        self.assertEqual(kwargs["macos_gib"], 160)
+        self.assertEqual(kwargs["apple_mirror"], "/mnt/apple-ipsw")
+        self.assertEqual(kwargs["prebuilt_dir"], "/opt/foxshuo/prebuilt")
+        self.assertIsNone(kwargs["boot_image"])
+        self.assertFalse(kwargs["dry_run"])
+        self.assertFalse(kwargs["flash_boot"])  # verify_first=True -> stop before flashing boot_a
+        self.assertIsNone(job.get("error"))
+
+    def test_real_mode_b_write_is_open_and_forwards_offline_kwargs(self):
+        body = {"mode": "B", "options": {
+            "readonly_check": False, "verify_first": False, "macos_gib": 160,
+            "apple_mirror": "", "prebuilt_dir": "/srv/prebuilt",
+        }, "ack_write": True}
+        job, recorded, _ = self._run_real(body, "real B write")
+        self.assertEqual(job["status"], "done", job.get("error"))
+        mode, kwargs = recorded[0]
+        self.assertEqual(mode, "B")
+        # mode B never resizes: validation yields macos_gib=None, but the key is still forwarded
+        self.assertIn("macos_gib", kwargs)
+        self.assertIsNone(kwargs["macos_gib"])
+        self.assertEqual(kwargs["apple_mirror"], "")
+        self.assertEqual(kwargs["prebuilt_dir"], "/srv/prebuilt")
+        self.assertIsNone(kwargs["boot_image"])
+        self.assertTrue(kwargs["flash_boot"])  # verify_first=False -> write boot_a in this run
+
+    def test_real_mode_a_dry_run_publishes_capacity_for_size_card(self):
+        body = {"mode": "A", "options": {
+            "readonly_check": True, "verify_first": True, "macos_gib": 128,
+            "apple_mirror": "/cache/ipsw", "prebuilt_dir": "",
+        }}
+        job, recorded, _ = self._run_real(body, "real A dry")
+        self.assertEqual(job["status"], "paused", job.get("error"))
+        self.assertEqual(job["pending"], "confirm_write")
+        cap = job["result"]["capacity"]
+        self.assertEqual(cap["userdata_total_bytes"], 200 * (1 << 30))
+        self.assertEqual(cap["max_macos_gib"], 160)
+        self.assertEqual(cap["required_keep_bytes"], 40 * (1 << 30))
+        mode, kwargs = recorded[0]
+        self.assertTrue(kwargs["dry_run"])
+        self.assertEqual(kwargs["apple_mirror"], "/cache/ipsw")
+        self.assertEqual(kwargs["prebuilt_dir"], "")
+        self.assertEqual(kwargs["macos_gib"], 128)
+
+    def test_real_mode_c_dry_run_without_boot_image_is_allowed(self):
+        body = {"mode": "C", "options": {"readonly_check": True, "verify_first": True}}
+        job, recorded, _ = self._run_real(body, "real C dry")
+        self.assertEqual(job["status"], "paused", job.get("error"))
+        mode, kwargs = recorded[0]
+        self.assertEqual(mode, "C")
+        self.assertIsNone(kwargs["boot_image"])
+        self.assertTrue(kwargs["dry_run"])
+
+    def test_real_mode_c_write_still_requires_boot_image(self):
+        body = {"mode": "C", "options": {"readonly_check": False, "verify_first": False},
+                "ack_write": True}
+        job, recorded, channel = self._run_real(body, "real C missing image")
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["error"]["title"], "还缺少引导镜像")
+        self.assertIn("模式 C", job["error"]["hint"])
+        self.assertEqual(recorded, [])
+        self.assertFalse(channel.closed)
+
+    def test_real_missing_boot_image_file_is_friendly(self):
         body = {"mode": "C", "options": {"readonly_check": False, "verify_first": False,
                                          "boot_image": "/nonexistent/boot.img"}, "ack_write": True}
-        job = self._run_with_preflight_ok(body, "missing boot image")
+        job, recorded, _ = self._run_real(body, "missing boot image")
+        self.assertEqual(job["status"], "error")
         self.assertEqual(job["error"]["title"], "找不到你选择的引导镜像文件")
         self.assertTrue(job["error"]["hint"])
+        self.assertEqual(recorded, [])
 
-    def test_real_mode_a_write_is_refused_with_explanation(self):
-        body = {"mode": "A", "options": {"readonly_check": False, "verify_first": False,
-                                         "macos_gib": 128}, "ack_write": True}
-        job = self._run_with_preflight_ok(body, "real A refused")
-        self.assertIn("模式 C", job["error"]["title"])
-        self.assertIn("演示", job["error"]["hint"])
+    def test_real_mode_a_pending_boot_without_local_image_is_honest(self):
+        body = {"mode": "A", "options": {
+            "readonly_check": False, "verify_first": True, "macos_gib": 128,
+        }, "ack_write": True}
+        job, recorded, _ = self._run_real(body, "real A pending", pending_boot=True)
+        self.assertEqual(job["status"], "paused", job.get("error"))
+        self.assertEqual(job["pending"], "confirm_flash")
+        self.assertIn("就地合成", job["detail"])
+        self.assertIsNone(recorded[0][1]["boot_image"])
+
+
+class CliHostRunTests(unittest.TestCase):
+    """host-run: modes A/B open without --boot-image and forwards the new kwargs."""
+
+    def _run_cli(self, argv, result=None):
+        recorded = []
+        channel = _FakeChannel()
+
+        class Recording(_RecordingHostSession):
+            def run(self, mode, **kwargs):
+                recorded.append((mode, dict(kwargs)))
+                out = super().run(mode, **kwargs)
+                if result is not None:
+                    out.update(result)
+                return out
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(transport, "preflight_for_port", return_value=[]), \
+                mock.patch.object(transport, "open_channel", return_value=channel), \
+                mock.patch.object(session_mod, "HostSession", Recording), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+        return rc, recorded, out.getvalue(), err.getvalue()
+
+    def test_host_run_mode_a_without_boot_image_forwards_new_args(self):
+        rc, recorded, out, err = self._run_cli([
+            "host-run", "--mode", "A", "--macos-gib", "160",
+            "--apple-mirror", "/data/apple-ipsw", "--prebuilt-dir", "/data/prebuilt",
+        ])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(recorded), 1)
+        mode, kw = recorded[0]
+        self.assertEqual(mode, "A")
+        self.assertEqual(kw["macos_gib"], 160)
+        self.assertEqual(kw["apple_mirror"], "/data/apple-ipsw")
+        self.assertEqual(kw["prebuilt_dir"], "/data/prebuilt")
+        self.assertIsNone(kw["boot_image"])
+        self.assertFalse(kw["dry_run"])
+        self.assertIn("HOST-RUN OK", out)
+
+    def test_host_run_mode_b_without_boot_image_is_open(self):
+        rc, recorded, out, err = self._run_cli([
+            "host-run", "--mode", "B", "--prebuilt-dir", "/data/prebuilt",
+        ])
+        self.assertEqual(rc, 0, err)
+        mode, kw = recorded[0]
+        self.assertEqual(mode, "B")
+        self.assertIsNone(kw["boot_image"])
+        self.assertIsNone(kw["macos_gib"])
+        self.assertEqual(kw["apple_mirror"], "")
+        self.assertEqual(kw["prebuilt_dir"], "/data/prebuilt")
+        self.assertIn("HOST-RUN OK", out)
+
+    def test_host_run_mode_c_still_requires_boot_image(self):
+        rc, recorded, out, err = self._run_cli(["host-run", "--mode", "C"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(recorded, [])
+        self.assertIn("mode C needs --boot-image", err)
+
+    def test_host_run_flash_only_requires_boot_image(self):
+        rc, recorded, out, err = self._run_cli(["host-run", "--mode", "B", "--flash-only"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(recorded, [])
+        self.assertIn("--flash-only needs --boot-image", err)
+
+    def test_host_run_mode_a_dry_run_forwards_args(self):
+        rc, recorded, out, err = self._run_cli([
+            "host-run", "--mode", "A", "--dry-run", "--macos-gib", "96",
+            "--apple-mirror", "/mnt/ipsw", "--prebuilt-dir", "/mnt/prebuilt",
+        ])
+        self.assertEqual(rc, 0, err)
+        mode, kw = recorded[0]
+        self.assertEqual((mode, kw["macos_gib"], kw["apple_mirror"], kw["prebuilt_dir"], kw["dry_run"]),
+                         ("A", 96, "/mnt/ipsw", "/mnt/prebuilt", True))
+
+    def test_host_run_help_lists_offline_and_size_options(self):
+        help_text = cli.build_parser().format_help()
+        # find the host-run subparser by parsing --help output of the parser action
+        sub = [a for a in cli.build_parser()._subparsers._group_actions[0].choices.items()
+               if a[0] == "host-run"][0][1]
+        text = sub.format_help()
+        for flag in ("--macos-gib", "--apple-mirror", "--prebuilt-dir", "--boot-image"):
+            self.assertIn(flag, text)
+        self.assertIn("mode A", text)
+        self.assertIn("Apple IPSW", text)
+        self.assertIn("prebuilt", text)
+        self.assertTrue(help_text)
+
+    def test_session_run_kwargs_filter_keeps_legacy_signature_working(self):
+        def legacy_run(self, mode, *, boot_image=None, macos_gib=None, dry_run=False):
+            return None
+
+        out = cli._session_run_kwargs(legacy_run, dict(macos_gib=128, apple_mirror="/x", prebuilt_dir="/y"))
+        self.assertEqual(out, {"macos_gib": 128})
+
+        def modern_run(self, mode, **kwargs):
+            return None
+
+        out = gui._session_run_kwargs(modern_run, dict(macos_gib=128, apple_mirror="/x", prebuilt_dir="/y"))
+        self.assertEqual(out, {"macos_gib": 128, "apple_mirror": "/x", "prebuilt_dir": "/y"})
 
 
 class SafetyRedLineTests(unittest.TestCase):
@@ -366,6 +610,12 @@ class SafetyRedLineTests(unittest.TestCase):
         self.assertEqual(gui.ALLOWED_MODES, ("A", "B", "C"))
         self.assertNotIn("skip_backup", gui.OPTION_KEYS)
         self.assertNotIn("set_active", gui.TOP_KEYS)
+        # modes A/B real entry is open now (no leftover refusal) but C still needs boot_image
+        self.assertNotIn("real_ab_unsupported", source)
+        self.assertIn("apple_mirror", gui.OPTION_KEYS)
+        self.assertIn("prebuilt_dir", gui.OPTION_KEYS)
+        self.assertIn("安卓数据和分区表完全不动", source)
+        self.assertIn("仅重写 macOS 系统盘并更新引导", source)
 
     def test_frontend_offers_no_dangerous_controls(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
@@ -382,6 +632,36 @@ class SafetyRedLineTests(unittest.TestCase):
         # novices see plain-language labels, not raw technical jargon in the main flow
         for text in ("全新双系统", "升级 macOS", "仅更新引导", "先做只读体检", "先免刷验证"):
             self.assertIn(text, html)
+
+    def test_frontend_macos_size_card_and_offline_inputs(self):
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        js = (STATIC / "app.js").read_text(encoding="utf-8")
+        css = (STATIC / "app.css").read_text(encoding="utf-8")
+        # size card lives on the main page (visible for mode A) and no longer inside 高级选项
+        self.assertIn('id="mode-a-size"', html)
+        self.assertLess(html.index('id="mode-a-size"'), html.index('id="advanced"'))
+        card = html.split('id="mode-a-size"', 1)[1].split("</section>", 1)[0]
+        adv = html.split('id="advanced"', 1)[1].split("</details>", 1)[0]
+        for needle in ('data-gib="64"', 'data-gib="96"', 'data-gib="128"', 'data-gib="160"',
+                       'id="opt-gib-range"', 'id="opt-gib"', 'id="gib-estimate"',
+                       'id="gib-warning"', "macOS 分区大小"):
+            self.assertIn(needle, card, needle)
+        self.assertNotIn('id="opt-gib"', adv)
+        # offline cache / prebuilt directory inputs are optional fields in 高级选项
+        for needle in ('id="opt-apple-mirror"', 'id="opt-prebuilt-dir"', "--apple-mirror", "--prebuilt-dir",
+                       "dist/", "out/dist/"):
+            self.assertIn(needle, adv, needle)
+        # mode B wording is honest: Android data + partition table untouched, only macOS disk/boot rewritten
+        self.assertIn("安卓数据和分区表完全不动", html)
+        self.assertIn("仅重写 macOS 系统盘并更新引导", html)
+        # live estimate + guard rails in JS
+        for needle in ("macOS 分得", "安卓剩余约", "max_macos_gib", "MIN_GIB", "HARD_MAX_GIB",
+                       "apple_mirror", "prebuilt_dir", "opt-gib-range", "data-gib", "mode-a-size"):
+            self.assertIn(needle, js, needle)
+        # styling present (accent estimate / warning state)
+        self.assertIn(".size-card", css)
+        self.assertIn(".gib-preset.selected", css)
+        self.assertIn(".size-estimate", css)
 
     def test_cli_gui_subcommand_help(self):
         proc = subprocess.run([sys.executable, "-m", "foxshuo", "gui", "--help"],

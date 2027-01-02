@@ -27,7 +27,7 @@ import os
 import time
 from pathlib import Path
 
-from . import boot_pack
+from . import apple_fetch, boot_pack
 from .boot_parts import verify_boot_a
 from .store import PAGE
 from .wire import CHUNK, MAX_PAYLOAD
@@ -149,6 +149,45 @@ class HostSession:
     def apply_gpt(self) -> dict:
         return self.call("apply_gpt")
 
+    def upload_scratch_files(self, files: dict[str, Path], *, build: str = "26C91", progress=None) -> dict:
+        """Stream {relative_scratch_name: local_path} to tablet scratch ext4 with per-file SHA resume."""
+        prep = self.call("scratch_prepare", {"build": build})
+        items: list[tuple[str, Path, int, str]] = []
+        total_bytes = 0
+        for rel, path in sorted(files.items()):
+            p = Path(path)
+            sz = p.stat().st_size
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                while blk := fh.read(1 << 20):
+                    h.update(blk)
+            items.append((rel, p, sz, h.hexdigest()))
+            total_bytes += sz
+        sent_total = 0
+        for rel, p, sz, digest in items:
+            opened = self.call("scratch_open", {"name": rel, "size": sz, "sha256": digest})
+            if opened.get("already_present"):
+                sent_total += sz
+                if progress is not None:
+                    progress("transfer", min(1.0, sent_total / (total_bytes or 1)), f"已缓存 {rel}")
+                continue
+            off = int(opened.get("received", 0))
+            sent_total += off
+            with open(p, "rb") as fh:
+                fh.seek(off)
+                while off < sz:
+                    data = fh.read(self.chunk)
+                    if not data:
+                        break
+                    self.call("scratch_chunk", {"name": rel, "offset": off}, blob=data)
+                    off += len(data)
+                    sent_total += len(data)
+                    if progress is not None:
+                        progress("transfer", min(1.0, sent_total / (total_bytes or 1)),
+                                 f"传输 {rel} ({sent_total >> 20}/{total_bytes >> 20} MiB)")
+            self.call("scratch_finish", {"name": rel})
+        return dict(prepare=prep, count=len(items), total_bytes=total_bytes)
+
     def upload_store(self, bitmap: bytes, segments, progress=None) -> dict:
         if not isinstance(bitmap, (bytes, bytearray)):
             raise SessionError("bitmap must be bytes")
@@ -203,6 +242,80 @@ class HostSession:
     def finalize(self) -> dict:
         return self.call("finalize")
 
+    def pull_boot(self, dest_path: Path, total_bytes: int, expected_sha256: str, *,
+                  debug: bool = False, system_uuid: str | None = None,
+                  key_pem: str | bytes | None = None, progress=None) -> Path:
+        """Download an assembled-but-unflashed boot_a image from the tablet and verify it locally."""
+        dest_path = Path(dest_path)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        buf = bytearray()
+        off = 0
+        while off < total_bytes:
+            take = min(self.chunk, total_bytes - off)
+            part = self.call("boot_pull", {"offset": off, "length": take})
+            if not isinstance(part, (bytes, bytearray)) or len(part) != take:
+                raise SessionError(f"boot_pull truncated at offset {off}")
+            buf.extend(part)
+            off += take
+            if progress is not None:
+                progress("boot_pull", min(1.0, off / (total_bytes or 1)),
+                         f"回传免刷验证引导镜像 {off >> 20}/{total_bytes >> 20} MiB")
+        data = bytes(buf)
+        got = hashlib.sha256(data).hexdigest()
+        if got != expected_sha256:
+            raise SessionError(f"pulled boot_a SHA-256 mismatch ({got} != {expected_sha256})")
+        check = verify_boot_a(data, key_pem=key_pem, debug=debug, system_uuid=system_uuid)
+        if not check["ok"]:
+            raise SessionError("pulled boot_a image rejected: " + "; ".join(check["problems"]))
+        dest_path.write_bytes(data)
+        return dest_path
+
+    def _collect_prebuilt_files(self, prebuilt_dir: Path) -> dict[str, Path]:
+        pdir = Path(prebuilt_dir)
+        sums_path = pdir / "PREBUILT-SHA256SUMS"
+        manifest_path = pdir / "prebuilt-manifest.json"
+        if not sums_path.is_file() or not manifest_path.is_file():
+            raise SessionError(f"prebuilt directory missing PREBUILT-SHA256SUMS or prebuilt-manifest.json: {pdir}")
+        files = {
+            "prebuilt/PREBUILT-SHA256SUMS": sums_path,
+            "prebuilt/prebuilt-manifest.json": manifest_path,
+        }
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or len(parts[0]) != 64:
+                raise SessionError(f"malformed PREBUILT-SHA256SUMS line: {line!r}")
+            digest, name = parts[0].lower(), parts[1].lstrip("*").strip()
+            cand = pdir / name
+            if not cand.is_file():
+                raise SessionError(f"prebuilt file missing: {cand}")
+            h = hashlib.sha256()
+            with open(cand, "rb") as fh:
+                while blk := fh.read(1 << 20):
+                    h.update(blk)
+            if h.hexdigest() != digest:
+                raise SessionError(f"prebuilt checksum mismatch for {name}")
+            if name != "prebuilt-manifest.json":
+                files[f"prebuilt/{name}"] = cand
+        return files
+
+    def _resolve_prebuilt_dir(self, prebuilt_dir: str | Path | None) -> Path:
+        if prebuilt_dir:
+            return Path(prebuilt_dir)
+        here = Path(__file__).resolve()
+        candidates = []
+        if self.workdir is not None:
+            candidates.append(self.workdir / "dist")
+        for parent in here.parents[:5]:
+            candidates.append(parent / "dist")
+            candidates.append(parent / "out/dist")
+        for cand in candidates:
+            if (cand / "PREBUILT-SHA256SUMS").is_file() and (cand / "prebuilt-manifest.json").is_file():
+                return cand
+        raise SessionError("mode A/B requires prebuilt_dir containing PREBUILT-SHA256SUMS and zhiyu-prebuilt-*.tar.zst")
+
     def flash_boot(self, boot_image: bytes, progress=None) -> dict:
         """Second phase of the deferred flow: upload boot_a, confirm the readback, finalize."""
         emit = progress or (lambda *_a, **_k: None)
@@ -219,17 +332,36 @@ class HostSession:
             debug: bool = False, system_uuid: str | None = None, dry_run: bool = False,
             userdata_used_bytes: int | None = None, userdata_fs: str | None = None,
             key_pem: str | bytes | None = None, min_keep_gib: int | None = None,
-            margin_bytes: int | None = None, flash_boot: bool = True, progress=None) -> dict:
+            margin_bytes: int | None = None, flash_boot: bool = True,
+            apple_dir: str | Path | None = None, apple_mirror: str | Path | None = None,
+            prebuilt_dir: str | Path | None = None, account: dict | None = None,
+            allow_unlisted_firmware: bool = False, progress=None) -> dict:
         """Run one complete mode A / B / C transaction (or a read-only dry run).
 
-        With flash_boot=False the run stops after the store is sealed (or after backup for mode C)
-        and boot_a is NOT written: the caller keeps the verified image for a zero-flash
-        `fastboot boot` check and calls flash_boot(image) once the user confirms.
+        In mode A/B when `store` and `boot_image` are omitted, Option 2 in-tablet assembly is
+        used: Apple IPSW members are fetched/verified on the host, streamed alongside verified
+        prebuilt archives to the tablet's scratch ext4, and APFS + TrustCache + KC/ADT + boot_a
+        are assembled natively on the tablet. With flash_boot=False the run stops after sealing
+        the store and pulls `boot_a-pending.img` back to the host for `fastboot boot` testing.
         """
         mode = str(mode).upper()
         if mode not in ("A", "B", "C"):
             raise SessionError(f"mode must be A, B or C (got {mode!r})")
         emit = progress or (lambda *_a, **_k: None)
+        on_tablet_assemble = (mode in ("A", "B") and store is None and boot_image is None and not dry_run)
+        staged_uploads: dict[str, Path] | None = None
+        if on_tablet_assemble:
+            pdir = self._resolve_prebuilt_dir(prebuilt_dir)
+            emit("prebuilt", 0.0, "正在校验本地预编译包")
+            prebuilt_files = self._collect_prebuilt_files(pdir)
+            cache_dir = Path(apple_dir) if apple_dir is not None else (
+                (self.workdir / "apple-cache") if self.workdir is not None else Path.home() / ".cache/foxshuo/apple"
+            )
+            mirror_path = Path(apple_mirror) if apple_mirror else None
+            emit("apple_download", 0.0, "正在准备 Apple macOS 镜像输入")
+            apple_files = apple_fetch.fetch_apple_inputs(cache_dir, mirror=mirror_path, progress=progress)
+            staged_uploads = {**apple_files, **prebuilt_files}
+
         self.log(f"== mode {mode} ==")
         emit("inspect", 0.0, "正在连接平板并读取设备信息")
         hello = self.hello()
@@ -252,9 +384,9 @@ class HostSession:
         if dry_run:
             return dict(dry_run=True, mode=mode, hello=hello, inspect=inspection, plan=plan,
                         boot_check=boot_check)
-        if boot_image is None:
+        if not on_tablet_assemble and boot_image is None:
             raise SessionError(f"mode {mode} needs a boot_a image")
-        if mode in ("A", "B"):
+        if mode in ("A", "B") and not on_tablet_assemble:
             if store is None:
                 raise SessionError(f"mode {mode} needs the macOS store payload (bitmap + page runs)")
             if callable(store):
@@ -272,6 +404,51 @@ class HostSession:
         else:
             gpt = None
             emit("gpt", 1.0, "分区表保持不变")
+        if on_tablet_assemble:
+            assert staged_uploads is not None
+            emit("transfer", 0.0, "正在向平板暂存区传输系统资源（支持断点续传）")
+            transfer = self.upload_scratch_files(staged_uploads, progress=progress)
+            emit("assemble", 0.0, "正在平板端就地组装 macOS 系统盘与引导")
+            asm = self.call("assemble_install", {
+                "build": apple_fetch.DEFAULT_BUILD,
+                "system_uuid": system_uuid,
+                "debug": bool(debug),
+                "account": account,
+                "flash_boot": bool(flash_boot),
+                "allow_unlisted_firmware": bool(allow_unlisted_firmware),
+            })
+            store_result = dict(assembled=asm, transfer=transfer)
+            pending_path = None
+            if not flash_boot:
+                if self.workdir is None:
+                    raise SessionError("workdir is required to save pulled pending boot_a")
+                pending_path = self.pull_boot(
+                    self.workdir / "boot_a-pending.img",
+                    int(asm["boot_a_bytes"]),
+                    str(asm["boot_a_sha256"]),
+                    debug=debug,
+                    system_uuid=asm.get("system_uuid") or system_uuid,
+                    key_pem=key_pem,
+                    progress=progress,
+                )
+                state = self.status()
+                self.log("boot_a deferred: assembled store sealed, boot_a NOT written yet")
+                emit("pending", 1.0, "系统盘已就地封装完成，等待免刷验证后固化引导")
+                return dict(dry_run=False, mode=mode, hello=hello, inspect=inspection, plan=plan,
+                            boot_check=boot_check, backup=backup, gpt=gpt, store=store_result,
+                            boot=None, final=None, pending_boot=True, state=state.get("state"),
+                            boot_a_pending_path=str(pending_path),
+                            boot_a_sha256=asm["boot_a_sha256"],
+                            system_uuid=asm.get("system_uuid"))
+            boot = dict(verified=True, sha256=asm["boot_a_sha256"], assembled_in_place=True)
+            emit("finalize", 0.0, "正在完成最后检查")
+            final = self.finalize()
+            emit("finalize", 1.0, "全部完成")
+            return dict(dry_run=False, mode=mode, hello=hello, inspect=inspection, plan=plan,
+                        boot_check=boot_check, backup=backup, gpt=gpt, store=store_result,
+                        boot=boot, final=final, pending_boot=False,
+                        system_uuid=asm.get("system_uuid"))
+
         if mode in ("A", "B"):
             emit("store", 0.0, "正在准备 macOS 系统盘数据")
             store_result = self.upload_store(bitmap, segments, progress=progress)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
+import shutil
 import signal
 import sys
 
@@ -245,7 +247,9 @@ def cmd_agent_serve(args):
     from . import fsresize
     fs_resizer = None if args.no_fs_resizer else fsresize.make_resizer(
         args.userdata_node, extra_nodes=(board.disk,))
-    agent = TabletAgent(disk, board, boot_a=boot_a, boot_b=boot_b, fs_resizer=fs_resizer, device=device)
+    agent = TabletAgent(disk, board, boot_a=boot_a, boot_b=boot_b, fs_resizer=fs_resizer, device=device,
+                        userdata_node=args.userdata_node, modem_image=args.modem_image,
+                        vendor_image=args.vendor_image)
     try:
         # /dev/ttyGS0 (or any tty stdio) starts with the cooked line discipline: echo, CR/LF
         # translation, canonical buffering and ISIG would corrupt/kill FSW1 binary frames.
@@ -360,6 +364,19 @@ def cmd_sim(args):
     return rc
 
 
+def _session_run_kwargs(run_callable, kwargs: dict) -> dict:
+    """Pass agreed session.run kwargs through when supported (older HostSession.run only knows
+    macos_gib; newer builds also accept apple_mirror / prebuilt_dir; test doubles with **kwargs
+    receive all of them)."""
+    try:
+        params = inspect.signature(run_callable).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
 def cmd_host_run(args):
     """Host side over a real USB serial link: connect to the tablet agent (installer.img) and run a mode."""
     from pathlib import Path
@@ -376,10 +393,6 @@ def cmd_host_run(args):
     if mode not in ("A", "B", "C"):
         print("error: --mode must be A, B or C", file=sys.stderr)
         return 2
-    if not args.flash_only and mode in ("A", "B") and not args.dry_run:
-        print("error: host-run currently supports --dry-run and mode C; in modes A/B the macOS rootfs "
-              "store is assembled on the tablet (not wired yet — see docs/PHASE6.md)", file=sys.stderr)
-        return 2
     boot_image = None
     if args.boot_image:
         boot_image = Path(args.boot_image).read_bytes()
@@ -389,8 +402,12 @@ def cmd_host_run(args):
             return 2
         boot_image = assemble_boot_a(load_parts(args.parts), Path(args.stock).read_bytes(),
                                      debug=args.debug, system_uuid=args.system_uuid)
-    if boot_image is None and (args.flash_only or not args.dry_run):
-        print("error: provide --boot-image FILE or --parts DIR --stock FILE", file=sys.stderr)
+    if boot_image is None and args.flash_only:
+        print("error: --flash-only needs --boot-image FILE or --parts DIR --stock FILE", file=sys.stderr)
+        return 2
+    if boot_image is None and mode == "C" and not args.dry_run:
+        print("error: mode C needs --boot-image FILE or --parts DIR --stock FILE "
+              "(modes A/B synthesise boot_a on the tablet)", file=sys.stderr)
         return 2
     try:
         channel = open_channel(args.port, timeout=args.timeout, wait=args.wait)
@@ -413,15 +430,28 @@ def cmd_host_run(args):
             out = session.flash_boot(boot_image)
             result = dict(mode=status.get("mode"), phase="flash", boot=out["boot"], final=out["final"])
         else:
-            result = session.run(mode, boot_image=boot_image, macos_gib=args.macos_gib, debug=args.debug,
-                                 system_uuid=args.system_uuid, dry_run=args.dry_run,
-                                 userdata_used_bytes=args.userdata_used_bytes,
-                                 userdata_fs=args.userdata_fs, flash_boot=not args.no_flash_boot)
+            run_kwargs = dict(boot_image=boot_image, macos_gib=args.macos_gib, debug=args.debug,
+                              system_uuid=args.system_uuid, dry_run=args.dry_run,
+                              userdata_used_bytes=args.userdata_used_bytes,
+                              userdata_fs=args.userdata_fs, flash_boot=not args.no_flash_boot,
+                              apple_mirror=args.apple_mirror or "",
+                              prebuilt_dir=args.prebuilt_dir or "")
+            result = session.run(mode, **_session_run_kwargs(session.run, run_kwargs))
             result["phase"] = "dry-run" if args.dry_run else "prepare"
             if result.get("pending_boot") and args.save_boot:
-                Path(args.save_boot).write_bytes(boot_image)
-                print(f"boot_a 尚未写入；已验证镜像保存到 {args.save_boot}")
-                print(f"下一步：在平板上执行 `fastboot boot {args.save_boot}` 验证，确认后重新运行本命令并加 --flash-only")
+                pulled = result.get("boot_a_pending_path")
+                if pulled and Path(pulled).is_file():
+                    if Path(pulled).resolve() != Path(args.save_boot).resolve():
+                        shutil.copyfile(pulled, args.save_boot)
+                    print(f"boot_a 尚未写入；已从平板回传并保存验证镜像到 {args.save_boot}")
+                    print(f"下一步：在平板上执行 `fastboot boot {args.save_boot}` 验证，确认后重新运行本命令并加 --flash-only")
+                elif boot_image is not None:
+                    Path(args.save_boot).write_bytes(boot_image)
+                    print(f"boot_a 尚未写入；已验证镜像保存到 {args.save_boot}")
+                    print(f"下一步：在平板上执行 `fastboot boot {args.save_boot}` 验证，确认后重新运行本命令并加 --flash-only")
+                else:
+                    print("boot_a 由平板就地合成，本机没有可保存的镜像；请按平板提示完成免刷验证后继续",
+                          file=sys.stderr)
         if args.json:
             print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
         else:
@@ -580,6 +610,8 @@ def build_parser():
     s.add_argument("--product", help="device product reported by hello (must contain TB378FC)")
     s.add_argument("--userdata-node", default="/dev/disk/by-partlabel/userdata",
                    help="userdata block node for the offline ext4/f2fs resize (default: by-partlabel)")
+    s.add_argument("--modem-image", help="modem_a/modem partition node for read-only firmware extraction")
+    s.add_argument("--vendor-image", help="vendor_a/vendor partition or loop node for read-only firmware extraction")
     s.add_argument("--no-fs-resizer", action="store_true",
                    help="do not install the real filesystem resizer (mode A apply_gpt will then refuse)")
     s.set_defaults(func=cmd_agent_serve)
@@ -620,7 +652,10 @@ def build_parser():
     s.add_argument("--no-flash-boot", action="store_true", help="prepare phases only; do NOT write boot_a")
     s.add_argument("--flash-only", action="store_true", help="second phase: upload boot_a + finalize on a prepared agent")
     s.add_argument("--save-boot", help="with --no-flash-boot: where to save the verified boot_a image")
-    s.add_argument("--macos-gib", type=int)
+    s.add_argument("--macos-gib", type=int, help="mode A: macOS partition size in GiB (>= 64)")
+    s.add_argument("--apple-mirror", help="local Apple IPSW offline mirror/cache directory (empty: download online)")
+    s.add_argument("--prebuilt-dir",
+                   help="local prebuilt package directory (empty: auto-detect dist/ next to release or out/dist/)")
     s.add_argument("--userdata-used-bytes", type=int)
     s.add_argument("--userdata-fs", choices=("ext4", "f2fs"))
     s.add_argument("--chunk", type=int, default=1024 * 1024)
