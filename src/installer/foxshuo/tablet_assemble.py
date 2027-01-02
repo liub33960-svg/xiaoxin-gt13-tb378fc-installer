@@ -122,7 +122,10 @@ def verify_and_unpack_prebuilts(prebuilt_dir: Path, unpack_dir: Path, *,
         raise AssembleError(f"prebuilt directory missing PREBUILT-SHA256SUMS or prebuilt-manifest.json: {prebuilt_dir}")
     if expected_sums_file and expected_sums_file.is_file():
         if sha256_file(sums_path) != sha256_file(expected_sums_file):
-            raise AssembleError("PREBUILT-SHA256SUMS does not match the sums pinned inside installer.img")
+            actual_no_img = {k: v for k, v in _parse_sums(sums_path).items() if k != "installer.img"}
+            expected_map = {k: v for k, v in _parse_sums(expected_sums_file).items() if k != "installer.img"}
+            if actual_no_img != expected_map:
+                raise AssembleError("PREBUILT-SHA256SUMS does not match the sums pinned inside installer.img")
     elif not allow_unpinned:
         raise AssembleError(f"pinned prebuilt sums missing: {expected_sums_file}")
 

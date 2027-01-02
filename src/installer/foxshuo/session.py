@@ -24,7 +24,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import apple_fetch, boot_pack
@@ -50,6 +52,25 @@ class HostSession:
         self.plan_info: dict | None = None
 
     # ------------------------------------------------------------------------------ calls
+    @contextmanager
+    def _long_rpc_timeout(self, min_seconds: float = 3600.0):
+        streams = []
+        seen = set()
+        for attr in ("reader", "writer"):
+            ep = getattr(self.channel, attr, None)
+            st = getattr(ep, "stream", None)
+            if st is not None and hasattr(st, "timeout") and id(st) not in seen:
+                seen.add(id(st))
+                prev = getattr(st, "timeout", None)
+                if prev is not None and prev < min_seconds:
+                    streams.append((st, prev))
+                    st.timeout = min_seconds
+        try:
+            yield
+        finally:
+            for st, prev in streams:
+                st.timeout = prev
+
     def call(self, op: str, params: dict | None = None, *, blob: bytes = b""):
         return self.channel.call(op, params, blob=blob)
 
@@ -149,11 +170,13 @@ class HostSession:
 
     # ------------------------------------------------------------------------------ writes
     def apply_gpt(self) -> dict:
-        return self.call("apply_gpt")
+        with self._long_rpc_timeout(3600.0):
+            return self.call("apply_gpt")
 
     def upload_scratch_files(self, files: dict[str, Path], *, build: str = "26C91", progress=None) -> dict:
         """Stream {relative_scratch_name: local_path} to tablet scratch ext4 with per-file SHA resume."""
-        prep = self.call("scratch_prepare", {"build": build})
+        with self._long_rpc_timeout(600.0):
+            prep = self.call("scratch_prepare", {"build": build})
         items: list[tuple[str, Path, int, str]] = []
         total_bytes = 0
         for rel, path in sorted(files.items()):
@@ -216,7 +239,8 @@ class HostSession:
                     progress("store", min(1.0, done_pages / total_pages), "写入系统盘数据页")
         if progress is not None:
             progress("store", 1.0, "封存系统盘索引")
-        seal = self.call("store_seal")
+        with self._long_rpc_timeout(600.0):
+            seal = self.call("store_seal")
         if not seal.get("sealed"):
             raise SessionError("agent did not seal the store")
         return dict(begin=begin, seal=seal)
@@ -236,7 +260,8 @@ class HostSession:
                 progress("boot", min(1.0, offset / len(image)), f"上传引导镜像 {offset >> 20}/{len(image) >> 20} MiB")
         if progress is not None:
             progress("boot", 1.0, "回读校验引导镜像")
-        result = self.call("boot_finish")
+        with self._long_rpc_timeout(300.0):
+            result = self.call("boot_finish")
         if not result.get("verified"):
             raise SessionError("agent did not confirm the boot_a readback")
         return result
@@ -278,18 +303,26 @@ class HostSession:
         manifest_path = pdir / "prebuilt-manifest.json"
         if not sums_path.is_file() or not manifest_path.is_file():
             raise SessionError(f"prebuilt directory missing PREBUILT-SHA256SUMS or prebuilt-manifest.json: {pdir}")
-        files = {
+        raw_sums = sums_path.read_text(encoding="utf-8")
+        kept_lines: list[str] = []
+        has_installer_line = False
+        files: dict[str, Path] = {
             "prebuilt/PREBUILT-SHA256SUMS": sums_path,
             "prebuilt/prebuilt-manifest.json": manifest_path,
         }
-        for line in sums_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
+        for line in raw_sums.splitlines(keepends=True):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                kept_lines.append(line)
                 continue
-            parts = line.split(None, 1)
+            parts = stripped.split(None, 1)
             if len(parts) != 2 or len(parts[0]) != 64:
-                raise SessionError(f"malformed PREBUILT-SHA256SUMS line: {line!r}")
+                raise SessionError(f"malformed PREBUILT-SHA256SUMS line: {stripped!r}")
             digest, name = parts[0].lower(), parts[1].lstrip("*").strip()
+            if name == "installer.img":
+                has_installer_line = True
+                continue
+            kept_lines.append(line)
             cand = pdir / name
             if not cand.is_file():
                 raise SessionError(f"prebuilt file missing: {cand}")
@@ -301,6 +334,17 @@ class HostSession:
                 raise SessionError(f"prebuilt checksum mismatch for {name}")
             if name != "prebuilt-manifest.json":
                 files[f"prebuilt/{name}"] = cand
+        if has_installer_line:
+            embed_text = "".join(kept_lines)
+            if self.workdir is not None:
+                self.workdir.mkdir(parents=True, exist_ok=True)
+                embed_path = self.workdir / "prebuilt-embed.sha256"
+            else:
+                fd, tmp_name = tempfile.mkstemp(prefix="foxshuo_sums_", suffix=".sha256")
+                os.close(fd)
+                embed_path = Path(tmp_name)
+            embed_path.write_text(embed_text, encoding="utf-8")
+            files["prebuilt/PREBUILT-SHA256SUMS"] = embed_path
         return files
 
     def _resolve_prebuilt_dir(self, prebuilt_dir: str | Path | None) -> Path:
@@ -311,8 +355,11 @@ class HostSession:
         if self.workdir is not None:
             candidates.append(self.workdir / "dist")
         for parent in here.parents[:5]:
+            candidates.append(parent)
             candidates.append(parent / "dist")
             candidates.append(parent / "out/dist")
+        cwd = Path.cwd()
+        candidates.extend((cwd, cwd / "dist", cwd / "out/dist"))
         for cand in candidates:
             if (cand / "PREBUILT-SHA256SUMS").is_file() and (cand / "prebuilt-manifest.json").is_file():
                 return cand
@@ -412,14 +459,15 @@ class HostSession:
             emit("transfer", 0.0, "正在向平板暂存区传输系统资源（支持断点续传）")
             transfer = self.upload_scratch_files(staged_uploads, progress=progress)
             emit("assemble", 0.0, "正在平板端就地组装 macOS 系统盘与引导")
-            asm = self.call("assemble_install", {
-                "build": apple_fetch.DEFAULT_BUILD,
-                "system_uuid": system_uuid,
-                "debug": bool(debug),
-                "account": account,
-                "flash_boot": bool(flash_boot),
-                "allow_unlisted_firmware": bool(allow_unlisted_firmware),
-            })
+            with self._long_rpc_timeout(3600.0):
+                asm = self.call("assemble_install", {
+                    "build": apple_fetch.DEFAULT_BUILD,
+                    "system_uuid": system_uuid,
+                    "debug": bool(debug),
+                    "account": account,
+                    "flash_boot": bool(flash_boot),
+                    "allow_unlisted_firmware": bool(allow_unlisted_firmware),
+                })
             store_result = dict(assembled=asm, transfer=transfer)
             pending_path = None
             if not flash_boot:

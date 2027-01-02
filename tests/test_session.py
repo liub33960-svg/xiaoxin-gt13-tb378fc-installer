@@ -983,6 +983,45 @@ class ScratchAndFirmwareRpcTests(unittest.TestCase):
             finally:
                 rig.close()
 
+    def test_collect_prebuilt_strips_installer_img_and_resolves_cwd(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_prebuilt_collect_") as td:
+            root = Path(td)
+            arc = root / "zhiyu-prebuilt-kernel.tar.zst"
+            arc.write_bytes(b"zstd-payload")
+            man = root / "prebuilt-manifest.json"
+            man.write_text("{}\n", encoding="utf-8")
+            inst = root / "installer.img"
+            inst.write_bytes(b"big-image")
+            sha_arc = hashlib.sha256(arc.read_bytes()).hexdigest()
+            sha_man = hashlib.sha256(man.read_bytes()).hexdigest()
+            sha_inst = hashlib.sha256(inst.read_bytes()).hexdigest()
+            sums = root / "PREBUILT-SHA256SUMS"
+            sums.write_text(
+                f"{sha_arc}  zhiyu-prebuilt-kernel.tar.zst\n"
+                f"{sha_man}  prebuilt-manifest.json\n"
+                f"{sha_inst}  installer.img\n",
+                encoding="utf-8",
+            )
+            disk_path = root / "stock.img"
+            disk_fixture.make_disk(disk_path, BOARD)
+            rig = Rig(disk_path, boot_a=MemDisk(BOOT_BYTES), workdir=root / "work")
+            try:
+                old_cwd = Path.cwd()
+                os.chdir(root)
+                try:
+                    resolved = rig.session._resolve_prebuilt_dir(None)
+                finally:
+                    os.chdir(old_cwd)
+                self.assertEqual(resolved.resolve(), root.resolve())
+                collected = rig.session._collect_prebuilt_files(root)
+                self.assertNotIn("prebuilt/installer.img", collected)
+                self.assertIn("prebuilt/zhiyu-prebuilt-kernel.tar.zst", collected)
+                staged_sums = collected["prebuilt/PREBUILT-SHA256SUMS"].read_text(encoding="utf-8")
+                self.assertNotIn("installer.img", staged_sums)
+                self.assertIn("zhiyu-prebuilt-kernel.tar.zst", staged_sums)
+            finally:
+                rig.close()
+
 
 if __name__ == "__main__":
     unittest.main()
