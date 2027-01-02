@@ -33,6 +33,7 @@ PACKAGES=(
   liblzfse1
   e2fsprogs
   f2fs-tools
+  mount
   util-linux
   zstd
   tar
@@ -69,7 +70,7 @@ apt-get "${APT_OPTS[@]}" update -qq
 
 log "resolve dependency closure for: ${PACKAGES[*]}"
 apt-cache "${APT_OPTS[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks \
-  --no-replaces --no-enhances --no-pre-depends "${PACKAGES[@]}" \
+  --no-replaces --no-enhances "${PACKAGES[@]}" \
   | grep -E '^[a-zA-Z0-9.+-]+(:arm64)?$' | sed 's/:arm64$//' | sort -u > packages.txt || true
 printf '%s\n' "${PACKAGES[@]}" >> packages.txt
 sort -u -o packages.txt packages.txt
@@ -88,7 +89,7 @@ done
 
 # Ensure UsrMerge layout for busybox/e2fsprogs/f2fs-tools if any .deb unpacked under /bin or /sbin.
 mkdir -p "$SYSROOT/usr/bin" "$SYSROOT/usr/sbin"
-for b in busybox zstd tar unshare; do
+for b in busybox zstd tar unshare mount umount; do
   [ -e "$SYSROOT/usr/bin/$b" ] || [ ! -e "$SYSROOT/bin/$b" ] || ln -sf "../../bin/$b" "$SYSROOT/usr/bin/$b"
 done
 for s in e2fsck resize2fs debugfs mke2fs tune2fs dumpe2fs resize.f2fs dump.f2fs fsck.f2fs losetup blkid wipefs blockdev; do

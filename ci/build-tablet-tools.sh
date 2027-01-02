@@ -95,6 +95,26 @@ if [ "$WITH_KERNEL" = 1 ]; then
   KBUILD_DIR="$WORK/kout"
   mkdir -p "$KBUILD_DIR"
   python3 "$TB_DIR/tools/prepare-kernel.py" --kernel-dir "$KSRC_DIR"
+  # Skip compiling ~2000 unused desktop .ko modules in build-kernel.sh: installer.img only needs
+  # Image + TB378FC DTB + out-of-tree apfs.ko (Module.symvers populated from vmlinux.symvers).
+  python3 - "$TB_DIR/tools/build-kernel.sh" <<'PY'
+import re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+t = p.read_text(encoding="utf-8")
+t = t.replace(
+    'make "${args[@]}" -j"$jobs" Image qcom/sm8750-lenovo-tb378fc.dtb modules 2>&1 | tee "$out/build.log"',
+    'make "${args[@]}" -j"$jobs" Image qcom/sm8750-lenovo-tb378fc.dtb modules_prepare 2>&1 | tee "$out/build.log"\n'
+    '[ -f "$out/Module.symvers" ] || [ ! -f "$out/vmlinux.symvers" ] || cp "$out/vmlinux.symvers" "$out/Module.symvers"',
+)
+t = re.sub(
+    r'modules = \{\}\nfor name in \(out / "modules\.order"\)\.read_text.*?assert modules, "configured module build produced no modules"',
+    'modules = {}',
+    t,
+    flags=re.S,
+)
+p.write_text(t, encoding="utf-8")
+PY
   # WITH_WAYDROID=0 disables Rust/Waydroid while keeping all UFS/USB/DRM/FB/EXT4 drivers enabled.
   WITH_WAYDROID=0 KERNEL_SOURCE="$KSRC_DIR" OUT_DIR="$KBUILD_DIR" CROSS_COMPILE="$CROSS" JOBS="$JOBS" \
     bash "$TB_DIR/tools/build-kernel.sh"

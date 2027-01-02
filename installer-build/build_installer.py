@@ -108,6 +108,8 @@ OPTIONAL_TOOLS = (
     ("zstd", ("usr/bin/zstd", "bin/zstd"), "usr/bin/zstd"),
     ("tar", ("usr/bin/tar", "bin/tar"), "usr/bin/tar"),
     ("unshare", ("usr/bin/unshare", "bin/unshare"), "usr/bin/unshare"),
+    ("mount", ("usr/bin/mount", "bin/mount"), "usr/bin/mount"),
+    ("umount", ("usr/bin/umount", "bin/umount"), "usr/bin/umount"),
 )
 TOOL_PACKAGES = {"busybox": "busybox-static", "python3.12": "python3.12-minimal",
                  "e2fsck": "e2fsprogs", "resize2fs": "e2fsprogs", "debugfs": "e2fsprogs",

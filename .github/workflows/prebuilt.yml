@@ -457,7 +457,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev dwarves git patch cpio lz4 kmod python3-dev >/dev/null
       - name: Restore tablet tools + mainline 7.4 kernel / apfs.ko cache
         id: tablet-tools-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: out/tablet-tools
           key: tablet-tools-${{ hashFiles('pins/image-tools.lock.toml', 'installer-build/apfs-tools/**', 'ci/build-tablet-tools.sh') }}
@@ -466,6 +466,12 @@ jobs:
         run: |
           bash ci/build-tablet-tools.sh --with-kernel
           rm -rf out/tablet-tools-work
+      - name: Save tablet tools + mainline 7.4 kernel / apfs.ko cache
+        if: steps.tablet-tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/tablet-tools
+          key: tablet-tools-${{ hashFiles('pins/image-tools.lock.toml', 'installer-build/apfs-tools/**', 'ci/build-tablet-tools.sh') }}
       - name: Download prebuilt-dist (from current run)
         if: needs.build-prebuilt.result == 'success'
         uses: actions/download-artifact@v4
