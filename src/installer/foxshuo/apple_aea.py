@@ -99,6 +99,7 @@ def _labeled_expand(suite: bytes, prk: bytes, label: bytes, info: bytes, length:
 
 
 def _require_cryptography():
+    os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -140,9 +141,26 @@ class _Lzfse:
 
     def __init__(self):
         self.local = threading.local()
-        name = ctypes.util.find_library("lzfse") or ("liblzfse.dylib" if sys.platform == "darwin" else "liblzfse.so.1")
-        try:
-            lib = ctypes.CDLL(name)
+        if sys.platform == "darwin":
+            candidates = [ctypes.util.find_library("lzfse"), "liblzfse.dylib"]
+        else:
+            candidates = [
+                ctypes.util.find_library("lzfse"),
+                "liblzfse.so.1",
+                "/lib/aarch64-linux-gnu/liblzfse.so.1",
+                "/usr/lib/aarch64-linux-gnu/liblzfse.so.1",
+            ]
+        lib = None
+        last_exc = None
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                lib = ctypes.CDLL(cand)
+                break
+            except OSError as exc:
+                last_exc = exc
+        if lib is not None:
             self._decode_lzfse = lib.lzfse_decode_buffer
             self._decode_lzfse.restype = ctypes.c_size_t
             self._decode_lzfse.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
@@ -150,9 +168,9 @@ class _Lzfse:
             self.scratch_size = lib.lzfse_decode_scratch_size
             self.scratch_size.restype = ctypes.c_size_t
             self._apple_compression = None
-        except OSError as exc:
+        else:
             if sys.platform != "darwin":
-                raise Invalid("liblzfse is not installed (Debian/Ubuntu: liblzfse1)") from exc
+                raise Invalid("liblzfse is not installed (Debian/Ubuntu: liblzfse1)") from last_exc
             try:
                 lib = ctypes.CDLL("/usr/lib/libcompression.dylib")
             except OSError as mac_exc:

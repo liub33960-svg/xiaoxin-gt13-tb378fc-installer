@@ -17,6 +17,8 @@
 set -u
 
 export PATH=/opt/foxshuo/bin:/bin:/sbin:/usr/bin:/usr/sbin
+export LD_LIBRARY_PATH=/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu
+export CRYPTOGRAPHY_OPENSSL_NO_LEGACY=1
 export PYTHONPATH=/opt/foxshuo/src
 export PYTHONDONTWRITEBYTECODE=1
 PY=/usr/bin/python3.12
