@@ -294,6 +294,19 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("DISK=", env_file.read_text())
         self.assertIn("device-probe:", proc.stderr)
 
+    def test_multi_extent_vendor_uses_warning_not_problem_and_populates_extents(self):
+        dev, sysroot = self._standard()
+        multi = build_super(vendor_extents=[(100, 0, 50, 0), (200, 0, 1000, 0)])
+        res = device_probe.probe(dev, sysroot, attach_loop=True, super_reader=lambda _p: multi)
+        self.assertEqual(res["problems"], [])
+        self.assertIsNone(res["vendor_image"])
+        self.assertEqual(res["vendor_extents"], [[50 * 512, 100 * 512], [1000 * 512, 200 * 512]])
+        self.assertEqual(res["vendor_offset"], 50 * 512)
+        self.assertEqual(res["vendor_size"], 300 * 512)
+        self.assertTrue(any("split across 2 extents" in w for w in res["warnings"]))
+        env_text = device_probe.to_env(res)
+        self.assertIn("VENDOR_EXTENTS=25600:51200,512000:102400", env_text)
+
 
 if __name__ == "__main__":
     unittest.main()

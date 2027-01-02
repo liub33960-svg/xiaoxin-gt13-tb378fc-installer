@@ -45,7 +45,12 @@ def probe_bytes(head: bytes) -> dict:
     if magic_f2fs == F2FS_MAGIC:
         return dict(fs="f2fs", used_bytes=None, total_bytes=None,
                     detail="f2fs detected; used size must be obtained on the tablet (resize.f2fs) or passed explicitly")
-    return dict(fs="unknown", used_bytes=None, total_bytes=None, detail="unrecognised filesystem magic")
+    head1024_hex = head[EXT4_SUPER_OFFSET:EXT4_SUPER_OFFSET + 16].hex() if len(head) >= EXT4_SUPER_OFFSET + 16 else ""
+    nonzero = any(head[EXT4_SUPER_OFFSET:EXT4_SUPER_OFFSET + 256]) if len(head) >= EXT4_SUPER_OFFSET + 256 else False
+    return dict(fs="unknown", used_bytes=None, total_bytes=None,
+                encrypted_candidate=nonzero, head_hex=head1024_hex,
+                detail="unrecognised filesystem magic (likely Android metadata_encryption / wrappedkey_v0)"
+                if nonzero else "unrecognised filesystem magic (zeroed header)")
 
 
 _F2FS_VALID_RE = re.compile(r"\bvalid_block_count\b[^\n]*?:\s*(\d+)", re.IGNORECASE)

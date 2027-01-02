@@ -182,6 +182,21 @@ class F2fsProbeTests(unittest.TestCase):
                 self.assertEqual(info["fs"], "f2fs")
                 self.assertEqual(info["used_bytes"], 5242880 * 4096)
 
+    def test_wipe_userdata_and_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ud = root / "userdata.img"
+            md = root / "metadata.img"
+            ud.write_bytes(b"\xA5" * (2 << 20))
+            md.write_bytes(b"\x5A" * (1 << 20))
+            mounts = root / "mounts"
+            mounts.write_text(UNMOUNTED)
+            res = fsresize.resize_userdata(1 << 30, "wipe", node=str(ud), metadata_node=str(md),
+                                           mounts_path=str(mounts))
+            self.assertEqual(res["fs"], "wipe")
+            self.assertEqual(ud.read_bytes(), b"\x00" * (2 << 20))
+            self.assertEqual(md.read_bytes(), b"\x00" * (1 << 20))
+
 
 if __name__ == "__main__":
     unittest.main()

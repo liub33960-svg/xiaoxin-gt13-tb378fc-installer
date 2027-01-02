@@ -84,10 +84,44 @@ def read_mounts(path: str | os.PathLike = DEFAULT_MOUNTS) -> str:
         raise ResizeError(f"cannot read the mount table {path}: {exc}") from exc
 
 
+def wipe_metadata_and_userdata(nodes: tuple[str | None, ...], *, mounts_text: str | None = None,
+                               mounts_path: str = DEFAULT_MOUNTS, wipe_bytes: int = 16 << 20) -> dict:
+    """Zero leading header blocks of unmounted userdata/metadata so Android reformats on next boot."""
+    text = mounts_text if mounts_text is not None else read_mounts(mounts_path)
+    targets: list[str] = []
+    for node in nodes:
+        if not node:
+            continue
+        busy = mount_problems(text, str(node))
+        if busy:
+            raise ResizeError("target is mounted (" + "; ".join(busy) + "): refusing to wipe")
+        if str(node) not in targets:
+            targets.append(str(node))
+    if not targets:
+        raise ResizeError("no userdata/metadata nodes available to wipe")
+    chunk = b"\x00" * (1 << 20)
+    wiped: list[dict] = []
+    for target in targets:
+        written = 0
+        with open(target, "r+b") as fh:
+            fh.seek(0, 2)
+            total = fh.tell()
+            limit = min(wipe_bytes, total) if total > 0 else wipe_bytes
+            fh.seek(0)
+            while written < limit:
+                n = min(len(chunk), limit - written)
+                fh.write(chunk[:n])
+                written += n
+            fh.flush()
+            os.fsync(fh.fileno())
+        wiped.append(dict(node=target, wiped_bytes=written))
+    return dict(fs="wipe", wiped=wiped)
+
+
 def resize_userdata(new_bytes: int, fs: str, *, node: str = DEFAULT_NODE, runner=None,
                     mounts_text: str | None = None, mounts_path: str = DEFAULT_MOUNTS,
-                    extra_nodes=()) -> dict:
-    """Shrink the userdata filesystem to NEW_BYTES bytes (fs = 'ext4' | 'f2fs').
+                    extra_nodes=(), metadata_node: str | None = None) -> dict:
+    """Shrink or wipe the userdata filesystem to NEW_BYTES bytes (fs = 'ext4' | 'f2fs' | 'wipe').
 
     Refuses when NODE (or its block device) appears mounted in the mount table.
     """
@@ -98,12 +132,17 @@ def resize_userdata(new_bytes: int, fs: str, *, node: str = DEFAULT_NODE, runner
     if busy:
         raise ResizeError("userdata is mounted (" + "; ".join(busy)
                           + "): unmount it before resizing — refusing")
-    if fs == "ext4":
+    if fs == "wipe":
+        if runner is not None:
+            commands = [["wipefs", "-a", node]] + ([["wipefs", "-a", metadata_node]] if metadata_node else [])
+        else:
+            return wipe_metadata_and_userdata((node, metadata_node), mounts_text=text, mounts_path=mounts_path)
+    elif fs == "ext4":
         commands = [["e2fsck", "-f", "-y", node], ["resize2fs", node, str(new_bytes)]]
     elif fs == "f2fs":
         commands = [["resize.f2fs", "-t", str(new_bytes), node]]
     else:
-        raise ResizeError(f"unsupported userdata filesystem: {fs!r} (expected ext4 or f2fs)")
+        raise ResizeError(f"unsupported userdata filesystem: {fs!r} (expected ext4, f2fs or wipe)")
     run = runner or SubprocessRunner()
     steps: list[dict] = []
     for argv in commands:
@@ -115,11 +154,11 @@ def resize_userdata(new_bytes: int, fs: str, *, node: str = DEFAULT_NODE, runner
 
 
 def make_resizer(node: str = DEFAULT_NODE, *, runner=None, mounts_path: str = DEFAULT_MOUNTS,
-                 extra_nodes=()):
+                 extra_nodes=(), metadata_node: str | None = None):
     """Build the `(new_bytes, fs)` callable `TabletAgent` invokes before rewriting the GPT."""
 
     def resizer(new_bytes: int, fs: str) -> dict:
         return resize_userdata(new_bytes, fs, node=node, runner=runner, mounts_path=mounts_path,
-                               extra_nodes=extra_nodes)
+                               extra_nodes=extra_nodes, metadata_node=metadata_node)
 
     return resizer

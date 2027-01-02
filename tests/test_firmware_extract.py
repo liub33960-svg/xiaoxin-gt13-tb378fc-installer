@@ -349,6 +349,60 @@ class ExtractFirmwareTests(unittest.TestCase):
                                     runner=FakeDebugfs(VENDOR_FILES, bad_sensors))
             self.assertIn("json.lst", str(ctx.exception))
 
+    def test_pure_python_ext4_reader_and_multi_extent_stream(self):
+        """Build a tiny valid ext4 filesystem in RAM, split across two extents, and read files + tree."""
+        bs = 4096
+        img = bytearray(12 * bs)
+        # Superblock at 1024 (block 0): rev 1, 16 inodes per group, inode size 256, extents + filetype
+        struct.pack_into("<I", img, 1024 + 0x14, 0)        # s_first_data_block = 0
+        struct.pack_into("<I", img, 1024 + 0x18, 2)        # s_log_block_size = 2 -> 4096 B
+        struct.pack_into("<I", img, 1024 + 0x20, 64)       # s_blocks_per_group
+        struct.pack_into("<I", img, 1024 + 0x28, 16)       # s_inodes_per_group
+        struct.pack_into("<I", img, 1024 + 0x4C, 1)        # s_rev_level = 1
+        struct.pack_into("<H", img, 1024 + 0x38, 0xEF53)   # s_magic
+        struct.pack_into("<H", img, 1024 + 0x58, 256)      # s_inode_size
+        struct.pack_into("<I", img, 1024 + 0x60, 0x42)     # INCOMPAT_FILETYPE | INCOMPAT_EXTENTS
+        # GDT at block 1 (4096): bg_inode_table_lo = block 2
+        struct.pack_into("<I", img, bs + 8, 2)
+
+        def write_inode(ino: int, mode: int, size: int, phys_blk: int) -> None:
+            off = 2 * bs + (ino - 1) * 256
+            struct.pack_into("<H", img, off + 0x00, mode)
+            struct.pack_into("<I", img, off + 0x04, size)
+            struct.pack_into("<I", img, off + 0x20, fx.EXT4_EXTENTS_FL)
+            # extent header (magic 0xF30A, entries=1, max=4, depth=0) + extent (logical=0, len=1, phys=phys_blk)
+            struct.pack_into("<HHHHI", img, off + 0x28, 0xF30A, 1, 4, 0, 0)
+            struct.pack_into("<IHHI", img, off + 0x28 + 12, 0, 1, 0, phys_blk)
+
+        def write_dir(blk: int, entries: list[tuple[int, str, int]]) -> None:
+            pos = blk * bs
+            for idx, (ino, name, ftype) in enumerate(entries):
+                nb = name.encode("utf-8")
+                rec_len = (bs - (pos - blk * bs)) if idx + 1 == len(entries) else ((8 + len(nb) + 3) & ~3)
+                struct.pack_into("<IHBB", img, pos, ino, rec_len, len(nb), ftype)
+                img[pos + 8:pos + 8 + len(nb)] = nb
+                pos += rec_len
+
+        payload = b"HELLO_EXT4_MULTI_EXTENT"
+        # ino 2 = root dir (blk 4), ino 3 = firmware dir (blk 5), ino 4 = hello.bin (blk 6)
+        write_inode(2, 0o040755, bs, 4)
+        write_dir(4, [(2, ".", 2), (2, "..", 2), (3, "firmware", 2)])
+        write_inode(3, 0o040755, bs, 5)
+        write_dir(5, [(3, ".", 2), (2, "..", 2), (4, "hello.bin", 1)])
+        write_inode(4, 0o100644, len(payload), 6)
+        img[6 * bs:6 * bs + len(payload)] = payload
+
+        with tempfile.TemporaryDirectory() as td:
+            super_path = Path(td) / "super.bin"
+            # Place first 20 KiB at offset 8192 and remaining tail at offset 65536 (split across 2 extents!)
+            split = 5 * bs
+            backing = bytearray(65536 + len(img))
+            backing[8192:8192 + split] = img[:split]
+            backing[65536:65536 + (len(img) - split)] = img[split:]
+            super_path.write_bytes(bytes(backing))
+            with fx.Ext4Reader(super_path, extents=[(8192, split), (65536, len(img) - split)]) as reader:
+                self.assertEqual(reader.read_file("/firmware/hello.bin"), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

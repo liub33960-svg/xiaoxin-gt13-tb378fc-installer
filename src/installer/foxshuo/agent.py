@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
@@ -56,9 +57,11 @@ class TabletAgent:
     def __init__(self, disk: Disk, board: Board | None = None, *, boot_a: Disk | None = None,
                  boot_b: Disk | None = None, fs_resizer=None, device: dict | None = None,
                  userdata_node: str | None = None, modem_image: str | None = None,
-                 vendor_image: str | None = None, work_root: str | None = None,
-                 scratch_dir: str | Path | None = None, assembler=None,
-                 version: str = AGENT_VERSION):
+                 vendor_image: str | None = None, super_node: str | None = None,
+                 vendor_extents=None, metadata_node: str | None = None,
+                 persist_node: str | None = None, probe_problems=None,
+                 work_root: str | None = None, scratch_dir: str | Path | None = None,
+                 assembler=None, version: str = AGENT_VERSION):
         self.disk = disk
         self.board = board or load_board()
         self.boot_targets = {"boot_a": boot_a, "boot_b": boot_b}
@@ -67,6 +70,11 @@ class TabletAgent:
         self.userdata_node = userdata_node
         self.modem_image = modem_image
         self.vendor_image = vendor_image
+        self.super_node = super_node
+        self.vendor_extents = [(int(o), int(s)) for o, s in vendor_extents] if vendor_extents else None
+        self.metadata_node = metadata_node
+        self.persist_node = persist_node
+        self.probe_problems = [str(p) for p in (probe_problems or ())]
         self.work_root = work_root or "/run/foxshuo-work"
         self.scratch_dir_override = Path(scratch_dir) if scratch_dir else None
         self.assembler = assembler
@@ -232,6 +240,43 @@ class TabletAgent:
                     serial=self.device.get("serial"), layout=(self.info.layout if self.info else None),
                     state=self.state_name())
 
+    def _collect_diagnostics(self, info) -> dict:
+        apfs_loaded = False
+        for proc_file in ("/proc/filesystems", "/proc/modules"):
+            try:
+                if "apfs" in Path(proc_file).read_text(encoding="utf-8", errors="replace"):
+                    apfs_loaded = True
+                    break
+            except OSError:
+                pass
+        userdata_probe = None
+        if info and info.userdata:
+            try:
+                userdata_probe = probe_partition(self.disk, info.userdata["first"],
+                                                 self.board.sector_bytes, node_path=self.userdata_node)
+            except Exception as exc:
+                userdata_probe = dict(fs="error", detail=str(exc))
+        path_with_opt = os.environ.get("PATH", "") + ":/opt/foxshuo/bin"
+        tools = {}
+        for tool in ("mkapfs", "apfsck", "macho-inventory", "debugfs", "losetup",
+                     "dump.f2fs", "resize.f2fs", "e2fsck", "resize2fs", "mount", "umount", "unshare"):
+            tools[tool] = bool(shutil.which(tool, path=path_with_opt))
+        return dict(
+            apfs_ko=Path("/lib/modules/apfs.ko").is_file(),
+            apfs_loaded=apfs_loaded,
+            loop_control=Path("/dev/loop-control").exists(),
+            modem_image=self.modem_image,
+            vendor_image=self.vendor_image,
+            super_node=self.super_node,
+            vendor_extents=[[o, s] for o, s in self.vendor_extents] if self.vendor_extents else None,
+            metadata_node=self.metadata_node,
+            persist_node=self.persist_node,
+            userdata_node=self.userdata_node,
+            userdata_probe=userdata_probe,
+            probe_problems=list(self.probe_problems),
+            tools=tools,
+        )
+
     def op_inspect(self, params: dict, blob: bytes) -> dict:
         table = self._table()
         info = inspect_table(table, self.board)
@@ -240,7 +285,8 @@ class TabletAgent:
         self._note(f"inspect: layout={info.layout} ok={info.ok}")
         return dict(ok=info.ok, layout=info.layout, disk_sectors=info.disk_sectors, sector=info.sector,
                     userdata=info.userdata, macos=info.macos, problems=info.problems, notes=info.notes,
-                    gpt_source=table.source, gpt_problems=table.problems)
+                    gpt_source=table.source, gpt_problems=table.problems,
+                    diagnostics=self._collect_diagnostics(info))
 
     def op_plan(self, params: dict, blob: bytes) -> dict:
         if self._gpt_applied or self._sealed or self._boot_written or self._writer is not None:
@@ -268,12 +314,17 @@ class TabletAgent:
                     raise AgentError("inspect_failed", "cannot probe userdata: " + "; ".join(self.info.problems))
                 probe = probe_partition(self.disk, self.info.userdata["first"], self.board.sector_bytes,
                                         node_path=self.userdata_node)
-                if probe["fs"] == "unknown" or probe["used_bytes"] is None:
-                    raise AgentError("userdata_unknown",
-                                     "cannot determine userdata usage on the tablet; pass userdata_used_bytes/f2fs"
-                                     if probe["fs"] == "unknown" else
-                                     "f2fs userdata: pass userdata_used_bytes explicitly")
-                used, fs = probe["used_bytes"], probe["fs"]
+                if probe["fs"] == "unknown":
+                    if bool(params.get("erase_userdata", False)):
+                        used, fs = 0, "wipe"
+                    else:
+                        raise AgentError("userdata_unknown",
+                                         "cannot determine userdata usage on the tablet "
+                                         "(encrypted Android userdata requires erase_userdata=true, or pass userdata_used_bytes/f2fs)")
+                elif probe["used_bytes"] is None:
+                    raise AgentError("userdata_unknown", "f2fs userdata: pass userdata_used_bytes explicitly")
+                else:
+                    used, fs = probe["used_bytes"], probe["fs"]
             fs = fs or "ext4"
             try:
                 plan = plan_install(table, self.board, macos_gib=params.get("macos_gib"),
@@ -702,16 +753,31 @@ class TabletAgent:
         from pathlib import Path
         from .firmware_extract import FirmwareExtractError, extract_firmware
         modem = params.get("modem_image") or self.modem_image
-        vendor = params.get("vendor_image") or self.vendor_image
+        explicit_vendor = params.get("vendor_image")
+        vendor = explicit_vendor or self.vendor_image
+        vendor_extents = params.get("vendor_extents")
+        if vendor_extents is None and not vendor and self.super_node and self.vendor_extents:
+            vendor = self.super_node
+            vendor_extents = self.vendor_extents
         if not modem or not vendor:
             raise AgentError("firmware_source_missing",
-                             f"modem_image={modem!r}, vendor_image={vendor!r}: both are required to extract TB378FC firmware")
+                             f"modem_image={modem!r}, vendor_image={vendor!r}, super_node={self.super_node!r}: "
+                             "both modem and vendor sources are required to extract TB378FC firmware")
         out_dir = Path(params.get("out_dir") or (Path(self.work_root) / "firmware"))
         allow_unlisted = bool(params.get("allow_unlisted", False))
+        kw = dict(allow_unlisted=allow_unlisted, verify=True)
+        if vendor_extents is not None:
+            kw["vendor_extents"] = vendor_extents
+        if self.persist_node:
+            kw["persist_image"] = self.persist_node
         try:
-            summary = extract_firmware(modem, vendor, out_dir, allow_unlisted=allow_unlisted)
+            summary = extract_firmware(modem, vendor, out_dir, **kw)
         except FirmwareExtractError as exc:
             raise AgentError("firmware_extract_failed", str(exc))
+        except FileNotFoundError as exc:
+            raise AgentError("firmware_source_missing", str(exc))
+        if isinstance(summary, dict) and out_dir.is_dir():
+            (out_dir / "FIRMWARE.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         self._note(f"extract_firmware: {len(summary.get('files', []))} files -> {out_dir}")
         return summary
 

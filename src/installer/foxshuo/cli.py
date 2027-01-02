@@ -246,10 +246,22 @@ def cmd_agent_serve(args):
         device["product"] = args.product
     from . import fsresize
     fs_resizer = None if args.no_fs_resizer else fsresize.make_resizer(
-        args.userdata_node, extra_nodes=(board.disk,))
+        args.userdata_node, extra_nodes=(board.disk,), metadata_node=args.metadata_node)
+    vendor_extents = None
+    if args.vendor_extents:
+        vendor_extents = []
+        for item in args.vendor_extents.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            off_s, sz_s = item.split(":", 1)
+            vendor_extents.append((int(off_s), int(sz_s)))
+    probe_problems = [p.strip() for p in (args.probe_problems or "").split(";") if p.strip()]
     agent = TabletAgent(disk, board, boot_a=boot_a, boot_b=boot_b, fs_resizer=fs_resizer, device=device,
                         userdata_node=args.userdata_node, modem_image=args.modem_image,
-                        vendor_image=args.vendor_image)
+                        vendor_image=args.vendor_image, super_node=args.super_node,
+                        vendor_extents=vendor_extents, metadata_node=args.metadata_node,
+                        persist_node=args.persist_node, probe_problems=probe_problems)
     try:
         # /dev/ttyGS0 (or any tty stdio) starts with the cooked line discipline: echo, CR/LF
         # translation, canonical buffering and ISIG would corrupt/kill FSW1 binary frames.
@@ -433,7 +445,8 @@ def cmd_host_run(args):
             run_kwargs = dict(boot_image=boot_image, macos_gib=args.macos_gib, debug=args.debug,
                               system_uuid=args.system_uuid, dry_run=args.dry_run,
                               userdata_used_bytes=args.userdata_used_bytes,
-                              userdata_fs=args.userdata_fs, flash_boot=not args.no_flash_boot,
+                              userdata_fs=args.userdata_fs, erase_userdata=args.erase_userdata,
+                              flash_boot=not args.no_flash_boot,
                               apple_mirror=args.apple_mirror or "",
                               prebuilt_dir=args.prebuilt_dir or "")
             result = session.run(mode, **_session_run_kwargs(session.run, run_kwargs))
@@ -612,6 +625,11 @@ def build_parser():
                    help="userdata block node for the offline ext4/f2fs resize (default: by-partlabel)")
     s.add_argument("--modem-image", help="modem_a/modem partition node for read-only firmware extraction")
     s.add_argument("--vendor-image", help="vendor_a/vendor partition or loop node for read-only firmware extraction")
+    s.add_argument("--super-node", help="super block device when vendor_a lives inside dynamic partitions")
+    s.add_argument("--vendor-extents", help="comma-separated off:size byte pairs for multi-extent vendor inside super")
+    s.add_argument("--metadata-node", help="Android metadata partition node (wiped with userdata when erasing)")
+    s.add_argument("--persist-node", help="Android persist partition node for optional sensor pack synthesis")
+    s.add_argument("--probe-problems", help="semicolon-separated device-probe warnings/problems from init")
     s.add_argument("--no-fs-resizer", action="store_true",
                    help="do not install the real filesystem resizer (mode A apply_gpt will then refuse)")
     s.set_defaults(func=cmd_agent_serve)
@@ -658,6 +676,8 @@ def build_parser():
                    help="local prebuilt package directory (empty: auto-detect dist/ next to release or out/dist/)")
     s.add_argument("--userdata-used-bytes", type=int)
     s.add_argument("--userdata-fs", choices=("ext4", "f2fs"))
+    s.add_argument("--erase-userdata", action="store_true",
+                   help="mode A: confirm wiping encrypted Android userdata + metadata so Android reformats on next boot")
     s.add_argument("--chunk", type=int, default=1024 * 1024)
     s.add_argument("--timeout", type=float, default=60.0, help="per-read serial timeout in seconds")
     s.add_argument("--wait", type=float, default=0.0, help="seconds to wait for the serial port to appear")

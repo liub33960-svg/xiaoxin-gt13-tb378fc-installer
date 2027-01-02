@@ -951,6 +951,35 @@ class ScratchAndFirmwareRpcTests(unittest.TestCase):
                     out = rig.call("extract_firmware", {"modem_image": "/dev/loop0", "vendor_image": "/dev/loop1"})
                 self.assertEqual(out, fake_summary)
                 m.assert_called_once()
+                ins = rig.call("inspect")
+                self.assertIn("diagnostics", ins)
+                self.assertIn("tools", ins["diagnostics"])
+            finally:
+                rig.close()
+
+    def test_encrypted_stock_userdata_requires_erase_userdata_flag(self):
+        with tempfile.TemporaryDirectory(prefix="foxshuo_enc_stock_") as td:
+            tmp = Path(td)
+            disk_path = tmp / "stock.img"
+            disk_fixture.make_disk(disk_path, BOARD)
+            # Fill userdata header with high-entropy bytes (encrypted Android metadata_encryption simulation)
+            with FileDisk(disk_path, writable=True) as d:
+                off = BOARD.userdata_first * BOARD.sector_bytes
+                d.write(off, b"\x9e\x31\xfa\x44" * 2048)
+                d.flush()
+            boot_a_img = tbp.synth_stock_boot()
+            boot_a_disk = MemDisk(bp.PARTITION_BYTES)
+            boot_a_disk.write(0, boot_a_img)
+            rig = Rig(disk_path, boot_a=boot_a_disk, workdir=tmp / "work")
+            try:
+                ins = rig.call("inspect")
+                self.assertTrue(ins["diagnostics"]["userdata_probe"]["encrypted_candidate"])
+                with self.assertRaises(wire.RemoteError) as ctx:
+                    rig.call("plan", {"mode": "A", "macos_gib": 96})
+                self.assertEqual(ctx.exception.code, "userdata_unknown")
+                planned = rig.call("plan", {"mode": "A", "macos_gib": 96, "erase_userdata": True})
+                self.assertEqual(planned["mode"], "A")
+                self.assertTrue(any("userdata + metadata" in s or "wipe" in s for s in planned["shrink"]))
             finally:
                 rig.close()
 

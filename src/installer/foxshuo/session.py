@@ -62,8 +62,8 @@ class HostSession:
 
     def plan(self, mode: str, *, macos_gib: int | None = None, debug: bool = False,
              system_uuid: str | None = None, userdata_used_bytes: int | None = None,
-             userdata_fs: str | None = None, min_keep_gib: int | None = None,
-             margin_bytes: int | None = None) -> dict:
+             userdata_fs: str | None = None, erase_userdata: bool = False,
+             min_keep_gib: int | None = None, margin_bytes: int | None = None) -> dict:
         mode = str(mode).upper()
         if mode not in ("A", "B", "C"):
             raise SessionError(f"mode must be A, B or C (got {mode!r})")
@@ -76,6 +76,8 @@ class HostSession:
             params["userdata_used_bytes"] = int(userdata_used_bytes)
         if userdata_fs is not None:
             params["userdata_fs"] = userdata_fs
+        if erase_userdata:
+            params["erase_userdata"] = True
         if min_keep_gib is not None:
             params["min_keep_gib"] = int(min_keep_gib)
         if margin_bytes is not None:
@@ -331,11 +333,11 @@ class HostSession:
     def run(self, mode: str, *, store=None, boot_image: bytes | None = None, macos_gib: int | None = None,
             debug: bool = False, system_uuid: str | None = None, dry_run: bool = False,
             userdata_used_bytes: int | None = None, userdata_fs: str | None = None,
-            key_pem: str | bytes | None = None, min_keep_gib: int | None = None,
-            margin_bytes: int | None = None, flash_boot: bool = True,
-            apple_dir: str | Path | None = None, apple_mirror: str | Path | None = None,
-            prebuilt_dir: str | Path | None = None, account: dict | None = None,
-            allow_unlisted_firmware: bool = False, progress=None) -> dict:
+            erase_userdata: bool = False, key_pem: str | bytes | None = None,
+            min_keep_gib: int | None = None, margin_bytes: int | None = None,
+            flash_boot: bool = True, apple_dir: str | Path | None = None,
+            apple_mirror: str | Path | None = None, prebuilt_dir: str | Path | None = None,
+            account: dict | None = None, allow_unlisted_firmware: bool = False, progress=None) -> dict:
         """Run one complete mode A / B / C transaction (or a read-only dry run).
 
         In mode A/B when `store` and `boot_image` are omitted, Option 2 in-tablet assembly is
@@ -372,7 +374,8 @@ class HostSession:
         emit("inspect", 0.6, "正在计算安全的安装方案")
         plan = self.plan(mode, macos_gib=macos_gib, debug=debug, system_uuid=system_uuid,
                          userdata_used_bytes=userdata_used_bytes, userdata_fs=userdata_fs,
-                         min_keep_gib=min_keep_gib, margin_bytes=margin_bytes)
+                         erase_userdata=erase_userdata, min_keep_gib=min_keep_gib,
+                         margin_bytes=margin_bytes)
         boot_check = None
         if boot_image is not None:
             emit("inspect", 0.85, "正在验证引导镜像的完整性与签名")

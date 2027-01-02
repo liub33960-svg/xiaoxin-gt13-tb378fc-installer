@@ -119,11 +119,11 @@ def parse_metadata(data: bytes, offset: int = 0) -> dict:
     return dict(header=header, partitions=parts, extents=extents, block_devices=blocks)
 
 
-def find_metadata(data: bytes, scan_limit: int = SCAN_LIMIT) -> dict:
-    """Locate the first valid LP metadata header within the first SCAN_LIMIT bytes of super."""
+def find_all_metadata(data: bytes, scan_limit: int = SCAN_LIMIT) -> list[dict]:
+    """Locate every valid LP metadata header within the first SCAN_LIMIT bytes of super (in offset order)."""
     head = data[:scan_limit]
     magic_le = struct.pack("<I", HEADER_MAGIC)
-    pos, errors = 0, []
+    pos, out, errors = 0, [], []
     while True:
         idx = head.find(magic_le, pos)
         if idx < 0:
@@ -135,16 +135,23 @@ def find_metadata(data: bytes, scan_limit: int = SCAN_LIMIT) -> dict:
             pos = idx + 4
             continue
         if meta["block_devices"]:
-            return meta
+            out.append(meta)
+            pos = idx + meta["header"]["header_size"] + meta["header"]["tables_size"]
+            continue
         errors.append(f"offset {idx}: metadata has no block device entries")
         pos = idx + 4
-    detail = "; ".join(errors[:2]) if errors else "no LP metadata header magic found"
-    raise LPError(f"super has no usable Android dynamic-partition metadata ({detail})")
+    if not out:
+        detail = "; ".join(errors[:2]) if errors else "no LP metadata header magic found"
+        raise LPError(f"super has no usable Android dynamic-partition metadata ({detail})")
+    return out
 
 
-def partition_extents(data: bytes, name: str) -> list[tuple[int, int]]:
-    """Return [(byte_offset, byte_length), ...] of logical partition NAME inside the super image."""
-    meta = find_metadata(data)
+def find_metadata(data: bytes, scan_limit: int = SCAN_LIMIT) -> dict:
+    """Locate the first valid LP metadata header within the first SCAN_LIMIT bytes of super."""
+    return find_all_metadata(data, scan_limit=scan_limit)[0]
+
+
+def _extents_from_meta(meta: dict, name: str) -> list[tuple[int, int]]:
     part = meta["partitions"].get(name)
     if part is None:
         known = ", ".join(sorted(meta["partitions"])[:12]) or "none"
@@ -163,3 +170,28 @@ def partition_extents(data: bytes, name: str) -> list[tuple[int, int]]:
     if not out:
         raise LPError(f"partition {name!r} has no extents")
     return out
+
+
+def partition_extents(data: bytes, name: str) -> list[tuple[int, int]]:
+    """Return [(byte_offset, byte_length), ...] of logical partition NAME inside the super image."""
+    last_err: LPError | None = None
+    for meta in find_all_metadata(data):
+        try:
+            return _extents_from_meta(meta, name)
+        except LPError as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
+
+
+def partition_extents_any(data: bytes, names: tuple[str, ...] | list[str]) -> tuple[str, list[tuple[int, int]]]:
+    """Return (picked_name, extents) trying candidate partition names in priority order across all LP slots."""
+    metas = find_all_metadata(data)
+    last_err: LPError | None = None
+    for name in names:
+        for meta in metas:
+            try:
+                return name, _extents_from_meta(meta, name)
+            except LPError as exc:
+                last_err = exc
+    raise last_err or LPError("none of the requested partitions exist in super metadata")

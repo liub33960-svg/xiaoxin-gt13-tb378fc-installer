@@ -19,6 +19,8 @@ digest whitelist in resources/firmware/tb378fc.toml.
 """
 from __future__ import annotations
 
+import bisect
+import stat
 import struct
 from pathlib import Path, PurePosixPath
 
@@ -194,8 +196,305 @@ class FatReader:
 
 
 # ---------------------------------------------------------------------------------------------
-# ext4 files via debugfs (e2fsprogs in installer.img)
+# ext4 files via pure-Python reader (supports regular files, block devs & multi-extent super)
+# with debugfs fallback for legacy/mock runners
 # ---------------------------------------------------------------------------------------------
+
+EXT4_MAGIC = 0xEF53
+EXT4_EXTENTS_FL = 0x80000
+EXT4_EXTENT_MAGIC = 0xF30A
+EXT4_INCOMPAT_FILETYPE = 0x02
+EXT4_INCOMPAT_64BIT = 0x80
+
+
+def _is_readable_source(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) or stat.S_ISBLK(st.st_mode)
+
+
+class _ExtentStream:
+    """Read-only virtual byte stream backed by sequential extents on a file/block device."""
+
+    def __init__(self, image_path, extents: list[tuple[int, int]] | None = None):
+        self.path = Path(image_path)
+        self.f = self.path.open("rb")
+        if extents is not None:
+            norm: list[tuple[int, int]] = []
+            for off, size in extents:
+                off_i, size_i = int(off), int(size)
+                if off_i < 0 or size_i <= 0:
+                    self.f.close()
+                    raise FirmwareExtractError(f"invalid extent ({off_i}, {size_i}) on {self.path}")
+                norm.append((off_i, size_i))
+            if not norm:
+                self.f.close()
+                raise FirmwareExtractError(f"empty extent list for {self.path}")
+            self.extents = norm
+            self._vstarts = []
+            acc = 0
+            for _off, sz in norm:
+                self._vstarts.append(acc)
+                acc += sz
+            self.total_size = acc
+        else:
+            self.extents = None
+            self._vstarts = [0]
+            self.f.seek(0, 2)
+            self.total_size = self.f.tell()
+
+    def close(self) -> None:
+        self.f.close()
+
+    def __enter__(self) -> "_ExtentStream":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def pread(self, pos: int, length: int) -> bytes:
+        if pos < 0 or length <= 0:
+            return b""
+        if self.extents is None:
+            self.f.seek(pos)
+            return self.f.read(length)
+        if pos >= self.total_size:
+            return b""
+        remain = min(length, self.total_size - pos)
+        out = bytearray()
+        cur = pos
+        while remain > 0:
+            idx = bisect.bisect_right(self._vstarts, cur) - 1
+            if idx < 0 or idx >= len(self.extents):
+                break
+            ext_off, ext_len = self.extents[idx]
+            within = cur - self._vstarts[idx]
+            take = min(remain, ext_len - within)
+            if take <= 0:
+                break
+            self.f.seek(ext_off + within)
+            chunk = self.f.read(take)
+            out += chunk
+            if len(chunk) < take:
+                break
+            cur += take
+            remain -= take
+        return bytes(out)
+
+
+class Ext4Reader:
+    """Minimal read-only pure-Python ext2/ext3/ext4 reader supporting extents & multi-extent super."""
+
+    def __init__(self, image_path, *, extents: list[tuple[int, int]] | None = None):
+        self.image = Path(image_path)
+        self.stream = _ExtentStream(image_path, extents=extents)
+        try:
+            self._parse_super()
+        except Exception:
+            self.stream.close()
+            raise
+
+    @classmethod
+    def can_open(cls, image_path, *, extents: list[tuple[int, int]] | None = None) -> bool:
+        try:
+            with cls(image_path, extents=extents):
+                return True
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def __enter__(self) -> "Ext4Reader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _parse_super(self) -> None:
+        sb = self.stream.pread(1024, 1024)
+        if len(sb) < 1024:
+            raise FirmwareExtractError(f"{self.image}: short read reading ext4 superblock")
+        magic = struct.unpack_from("<H", sb, 0x38)[0]
+        if magic != EXT4_MAGIC:
+            raise FirmwareExtractError(f"{self.image}: bad ext4 magic 0x{magic:04x}")
+        log_blk = struct.unpack_from("<I", sb, 0x18)[0]
+        if log_blk > 6:
+            raise FirmwareExtractError(f"{self.image}: implausible ext4 block size log={log_blk}")
+        self.block_size = 1024 << log_blk
+        self.first_data_block = struct.unpack_from("<I", sb, 0x14)[0]
+        self.inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
+        self.rev_level = struct.unpack_from("<I", sb, 0x4C)[0]
+        self.inode_size = struct.unpack_from("<H", sb, 0x58)[0] if self.rev_level >= 1 else 128
+        incompat = struct.unpack_from("<I", sb, 0x60)[0]
+        desc_size = struct.unpack_from("<H", sb, 0xFE)[0]
+        self.is_64bit = bool(incompat & EXT4_INCOMPAT_64BIT)
+        self.has_filetype = bool(incompat & EXT4_INCOMPAT_FILETYPE)
+        self.desc_size = max(32, desc_size) if (self.is_64bit and desc_size >= 64) else 32
+        if not self.inodes_per_group or self.inode_size < 128:
+            raise FirmwareExtractError(f"{self.image}: invalid ext4 superblock geometry")
+        self.gdt_offset = (self.first_data_block + 1) * self.block_size
+
+    def _read_inode(self, ino: int) -> tuple[int, int, int, bytes]:
+        if ino <= 0:
+            raise FirmwareExtractError(f"invalid ext4 inode number {ino}")
+        bg = (ino - 1) // self.inodes_per_group
+        idx = (ino - 1) % self.inodes_per_group
+        gd = self.stream.pread(self.gdt_offset + bg * self.desc_size, self.desc_size)
+        if len(gd) < 32:
+            raise FirmwareExtractError(f"truncated group descriptor {bg} in {self.image}")
+        itable_lo = struct.unpack_from("<I", gd, 8)[0]
+        itable_hi = struct.unpack_from("<I", gd, 40)[0] if (self.desc_size >= 64 and self.is_64bit) else 0
+        itable = itable_lo | (itable_hi << 32)
+        raw = self.stream.pread(itable * self.block_size + idx * self.inode_size, self.inode_size)
+        if len(raw) < 128:
+            raise FirmwareExtractError(f"truncated inode {ino} in {self.image}")
+        mode = struct.unpack_from("<H", raw, 0x00)[0]
+        size_lo = struct.unpack_from("<I", raw, 0x04)[0]
+        flags = struct.unpack_from("<I", raw, 0x20)[0]
+        size_hi = struct.unpack_from("<I", raw, 0x6C)[0] if stat.S_ISREG(mode) else 0
+        size = size_lo | (size_hi << 32)
+        return mode, size, flags, raw[0x28:0x64]
+
+    def _extent_runs(self, node_bytes: bytes, runs: list[tuple[int, int, int]]) -> None:
+        eh_magic, eh_entries, _eh_max, eh_depth, _eh_gen = struct.unpack_from("<HHHHI", node_bytes, 0)
+        if eh_magic != EXT4_EXTENT_MAGIC:
+            raise FirmwareExtractError(f"corrupt ext4 extent header magic 0x{eh_magic:04x}")
+        for i in range(eh_entries):
+            off = 12 + i * 12
+            if off + 12 > len(node_bytes):
+                raise FirmwareExtractError("truncated ext4 extent entry")
+            if eh_depth == 0:
+                ee_block, ee_len, ee_start_hi, ee_start_lo = struct.unpack_from("<IHHI", node_bytes, off)
+                phys = ee_start_lo | (ee_start_hi << 32)
+                if ee_len > 32768:
+                    runs.append((ee_block, ee_len - 32768, 0))  # unwritten = zeros
+                else:
+                    runs.append((ee_block, ee_len, phys))
+            else:
+                _ei_block, ei_leaf_lo, ei_leaf_hi, _unused = struct.unpack_from("<IIHH", node_bytes, off)
+                child = ei_leaf_lo | (ei_leaf_hi << 32)
+                child_bytes = self.stream.pread(child * self.block_size, self.block_size)
+                self._extent_runs(child_bytes, runs)
+
+    def _read_indirect(self, blk: int, level: int, remaining_blocks: int, out_blocks: list[int]) -> None:
+        if len(out_blocks) >= remaining_blocks:
+            return
+        if blk == 0:
+            step = (self.block_size // 4) ** level
+            take = min(step, remaining_blocks - len(out_blocks))
+            out_blocks.extend([0] * take)
+            return
+        raw = self.stream.pread(blk * self.block_size, self.block_size)
+        ptrs = struct.unpack_from(f"<{self.block_size // 4}I", raw, 0)
+        for p in ptrs:
+            if len(out_blocks) >= remaining_blocks:
+                break
+            if level == 1:
+                out_blocks.append(p)
+            else:
+                self._read_indirect(p, level - 1, remaining_blocks, out_blocks)
+
+    def _read_data(self, size: int, flags: int, i_block: bytes) -> bytes:
+        if size == 0:
+            return b""
+        num_blocks = (size + self.block_size - 1) // self.block_size
+        out = bytearray(num_blocks * self.block_size)
+        if flags & EXT4_EXTENTS_FL:
+            runs: list[tuple[int, int, int]] = []
+            self._extent_runs(i_block, runs)
+            for ee_block, ee_len, phys in runs:
+                if phys == 0 or ee_block >= num_blocks:
+                    continue
+                cnt = min(ee_len, num_blocks - ee_block)
+                chunk = self.stream.pread(phys * self.block_size, cnt * self.block_size)
+                dst = ee_block * self.block_size
+                out[dst:dst + len(chunk)] = chunk
+        else:
+            ptrs = list(struct.unpack_from("<15I", i_block, 0))
+            blocks: list[int] = list(ptrs[:12])[:num_blocks]
+            if len(blocks) < num_blocks:
+                self._read_indirect(ptrs[12], 1, num_blocks, blocks)
+            if len(blocks) < num_blocks:
+                self._read_indirect(ptrs[13], 2, num_blocks, blocks)
+            if len(blocks) < num_blocks:
+                self._read_indirect(ptrs[14], 3, num_blocks, blocks)
+            for idx, phys in enumerate(blocks):
+                if phys:
+                    chunk = self.stream.pread(phys * self.block_size, self.block_size)
+                    dst = idx * self.block_size
+                    out[dst:dst + len(chunk)] = chunk
+        return bytes(out[:size])
+
+    def _iter_dir(self, ino: int) -> list[tuple[int, str, int]]:
+        mode, size, flags, i_block = self._read_inode(ino)
+        if not stat.S_ISDIR(mode):
+            raise FirmwareExtractError(f"inode {ino} is not a directory")
+        data = self._read_data(size, flags, i_block)
+        entries: list[tuple[int, str, int]] = []
+        for blk_start in range(0, len(data), self.block_size):
+            blk = data[blk_start:blk_start + self.block_size]
+            pos = 0
+            while pos + 8 <= len(blk):
+                d_ino, rec_len = struct.unpack_from("<IH", blk, pos)
+                if rec_len < 8 or pos + rec_len > len(blk):
+                    break
+                if self.has_filetype:
+                    name_len = blk[pos + 6]
+                    ftype = blk[pos + 7]
+                else:
+                    name_len = blk[pos + 6] | (blk[pos + 7] << 8)
+                    ftype = 0
+                if d_ino != 0 and name_len > 0 and ftype != 0xDE and 8 + name_len <= rec_len:
+                    name = blk[pos + 8:pos + 8 + name_len].decode("utf-8", "replace")
+                    if name not in (".", ".."):
+                        entries.append((d_ino, name, ftype))
+                pos += rec_len
+        return entries
+
+    def _lookup(self, posix_path: str) -> tuple[int, int, int, int, bytes]:
+        parts = [p for p in PurePosixPath(posix_path).parts if p not in ("", "/")]
+        cur = 2  # EXT4_ROOT_INO
+        for part in parts:
+            children = {name: d_ino for d_ino, name, _ft in self._iter_dir(cur)}
+            if part not in children:
+                raise FirmwareExtractError(f"ext4 path not found: {posix_path} (missing {part!r})")
+            cur = children[part]
+        return (cur, *self._read_inode(cur))
+
+    def read_file(self, posix_path: str) -> bytes:
+        _ino, mode, size, flags, i_block = self._lookup(posix_path)
+        if not stat.S_ISREG(mode):
+            raise FirmwareExtractError(f"expected regular file at {posix_path} (mode=0o{mode:o})")
+        return self._read_data(size, flags, i_block)
+
+    def dump_tree(self, posix_path: str, dest_dir: Path) -> int:
+        root_ino, mode, _sz, _fl, _ib = self._lookup(posix_path)
+        if not stat.S_ISDIR(mode):
+            raise FirmwareExtractError(f"expected directory at {posix_path}")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        count = 0
+        stack = [(root_ino, dest_dir, posix_path)]
+        while stack:
+            dir_ino, local_dir, cur_posix = stack.pop()
+            for child_ino, name, _ft in self._iter_dir(dir_ino):
+                if "/" in name or name in ("", ".", ".."):
+                    continue
+                c_mode, c_size, c_flags, c_iblock = self._read_inode(child_ino)
+                child_posix = f"{cur_posix.rstrip('/')}/{name}"
+                local_path = local_dir / name
+                if stat.S_ISLNK(c_mode):
+                    raise FirmwareExtractError(f"unexpected symlink in sensor config: {child_posix}")
+                if stat.S_ISDIR(c_mode):
+                    local_path.mkdir(parents=True, exist_ok=True)
+                    stack.append((child_ino, local_path, child_posix))
+                elif stat.S_ISREG(c_mode):
+                    local_path.write_bytes(self._read_data(c_size, c_flags, c_iblock))
+                    count += 1
+        return count
+
 
 def default_debugfs_runner(argv) -> tuple[int, str]:
     import subprocess
@@ -343,13 +642,19 @@ def build_sensor_pack(rom_config_dir, persist_dir, soc0_dir) -> bytes:
 # ---------------------------------------------------------------------------------------------
 
 def extract_firmware(modem_image, vendor_image, out_dir, *, runner=None, debugfs=DEFAULT_DEBUGFS,
-                     sensors: bool = True) -> dict:
-    """Extract the 13 stock blobs (+ the sensor config tree) from local modem/vendor images."""
+                     sensors: bool = True, vendor_extents=None, allow_unlisted: bool = False,
+                     verify: bool = False, persist_image=None, soc0_dir=None) -> dict:
+    """Extract the 13 stock blobs (+ the sensor config tree) from local modem/vendor images.
+
+    Supports plain files, Linux block devices (`/dev/sde6`), and multi-extent logical partitions
+    inside Android `super` when `vendor_extents=[(offset, length), ...]` is provided.
+    """
     modem_image, vendor_image, out_dir = Path(modem_image), Path(vendor_image), Path(out_dir)
-    if not modem_image.is_file():
+    if not _is_readable_source(modem_image):
         raise FileNotFoundError(f"missing modem image: {modem_image}")
-    if not vendor_image.is_file():
+    if not _is_readable_source(vendor_image):
         raise FileNotFoundError(f"missing vendor image: {vendor_image}")
+    ext_list = [(int(o), int(s)) for o, s in vendor_extents] if vendor_extents else None
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     with FatReader(modem_image) as fat:
@@ -358,11 +663,71 @@ def extract_firmware(modem_image, vendor_image, out_dir, *, runner=None, debugfs
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(fat.read_file(fat_path))
             written.append(rel)
-    for rel, remote in VENDOR_MAP.items():
-        debugfs_dump(vendor_image, remote, out_dir / rel, runner=runner, debugfs=debugfs)
-        written.append(rel)
-    sensor_files = 0
-    if sensors:
-        sensor_files = extract_sensors_tree(vendor_image, out_dir / "sensors", runner=runner,
-                                           debugfs=debugfs)
-    return dict(out_dir=str(out_dir), files=written, sensors=sensor_files)
+
+    use_python_ext4 = ext_list is not None or (runner is None and Ext4Reader.can_open(vendor_image))
+    if use_python_ext4:
+        with Ext4Reader(vendor_image, extents=ext_list) as ext4:
+            for rel, remote in VENDOR_MAP.items():
+                dest = out_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                data = ext4.read_file(remote)
+                if not data:
+                    raise FirmwareExtractError(f"empty firmware file in vendor ext4: {remote}")
+                dest.write_bytes(data)
+                written.append(rel)
+            sensor_files = 0
+            if sensors:
+                import shutil
+                staged = out_dir / "sensors"
+                if staged.exists():
+                    shutil.rmtree(staged)
+                staged.mkdir(parents=True)
+                sns_cfg = ext4.read_file("/etc/sensors/sns_reg_config")
+                if not sns_cfg:
+                    raise FirmwareExtractError("empty /etc/sensors/sns_reg_config in vendor ext4")
+                (staged / "sns_reg_config").write_bytes(sns_cfg)
+                sensor_files = 1 + ext4.dump_tree("/etc/sensors/config", staged / "config")
+                json_lst = staged / "config" / "json.lst"
+                if not json_lst.is_file() or json_lst.stat().st_size == 0:
+                    raise FirmwareExtractError("missing required /etc/sensors/config/json.lst in the vendor image")
+    else:
+        for rel, remote in VENDOR_MAP.items():
+            debugfs_dump(vendor_image, remote, out_dir / rel, runner=runner, debugfs=debugfs)
+            written.append(rel)
+        sensor_files = 0
+        if sensors:
+            sensor_files = extract_sensors_tree(vendor_image, out_dir / "sensors", runner=runner,
+                                               debugfs=debugfs)
+
+    if sensors and persist_image is not None and _is_readable_source(Path(persist_image)):
+        soc0 = Path(soc0_dir or "/sys/devices/soc0")
+        if soc0.is_dir() and all((soc0 / attr).is_file() for attr in SENSOR_SOC_ATTRS):
+            import tempfile
+            try:
+                with tempfile.TemporaryDirectory(prefix="foxshuo_persist_") as td, Ext4Reader(persist_image) as pext:
+                    p_dir = Path(td)
+                    pext.dump_tree("/sensors/registry", p_dir / "sensors" / "registry")
+                    media_dir = p_dir / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        media_entries = pext._iter_dir(pext._lookup("/media")[0])
+                    except FirmwareExtractError:
+                        media_entries = []
+                    for _ino, name, _ft in media_entries:
+                        if name.startswith("aw_cali") and name.endswith(".bin"):
+                            (media_dir / name).write_bytes(pext.read_file(f"/media/{name}"))
+                    pack_bytes = build_sensor_pack(out_dir / "sensors", p_dir, soc0)
+                    (out_dir / "sm8750-sensors.pack").write_bytes(pack_bytes)
+            except Exception:
+                pass  # persist/sensor-pack is best-effort alongside extracted config tree
+
+    summary = dict(out_dir=str(out_dir), files=written, sensors=sensor_files)
+    if verify:
+        from . import firmware as fw_mod
+        report = fw_mod.verify_dir(out_dir, allow_unlisted=allow_unlisted)
+        if not report["ok"]:
+            bad = [f"{r['path']}:{r['status']}({r['detail']})" for r in report["files"] if r["status"] not in ("ok", "unlisted")]
+            raise FirmwareExtractError("extracted firmware verification failed: " + "; ".join(bad[:6]))
+        summary["verify"] = dict(ok=report["ok"], release=report["release"],
+                                 ok_count=report["ok_count"], unlisted=report["unlisted"])
+    return summary

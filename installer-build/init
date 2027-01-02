@@ -423,7 +423,8 @@ populate_by_partlabel() {
 }
 populate_by_partlabel
 
-DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; MODEM_IMAGE=""; VENDOR_IMAGE=""
+DISK=""; BOOT_A=""; BOOT_B=""; USERDATA_NODE=""; METADATA_NODE=""; PERSIST_NODE=""
+MODEM_IMAGE=""; VENDOR_IMAGE=""; SUPER_NODE=""; VENDOR_EXTENTS=""
 if $PY -m foxshuo device-probe --attach-loop --env-file /run/board.env 2>/run/probe.err; then
   # shellcheck disable=SC1091
   [ -f /run/board.env ] && . /run/board.env
@@ -441,13 +442,22 @@ fi
 say "board: DISK=$DISK BOOT_A=$BOOT_A BOOT_B=${BOOT_B:-none} USERDATA=${USERDATA_NODE:-auto}"
 [ -n "${MODEM_IMAGE:-}" ] && say "modem image: $MODEM_IMAGE"
 [ -n "${VENDOR_IMAGE:-}" ] && say "vendor image: $VENDOR_IMAGE"
+[ -n "${SUPER_NODE:-}" ] && say "super node: $SUPER_NODE (extents=${VENDOR_EXTENTS:-none})"
 
 # --- 4. hand over to the transaction agent --------------------------------------------------
 set -- "$PY" -m foxshuo agent-serve --disk "$DISK" --boot-a "$BOOT_A" --product TB378FC
 [ -n "${BOOT_B:-}" ] && set -- "$@" --boot-b "$BOOT_B"
 [ -n "${USERDATA_NODE:-}" ] && set -- "$@" --userdata-node "$USERDATA_NODE"
+[ -n "${METADATA_NODE:-}" ] && set -- "$@" --metadata-node "$METADATA_NODE"
+[ -n "${PERSIST_NODE:-}" ] && set -- "$@" --persist-node "$PERSIST_NODE"
 [ -n "${MODEM_IMAGE:-}" ] && set -- "$@" --modem-image "$MODEM_IMAGE"
 [ -n "${VENDOR_IMAGE:-}" ] && set -- "$@" --vendor-image "$VENDOR_IMAGE"
+[ -n "${SUPER_NODE:-}" ] && set -- "$@" --super-node "$SUPER_NODE"
+[ -n "${VENDOR_EXTENTS:-}" ] && set -- "$@" --vendor-extents "$VENDOR_EXTENTS"
+if [ -s /run/probe.err ]; then
+  probe_probs="$(tr '\n' ';' < /run/probe.err | sed 's/;*$//')"
+  [ -n "$probe_probs" ] && set -- "$@" --probe-problems "$probe_probs"
+fi
 [ -n "${SERIAL:-}" ] && set -- "$@" --serial "$SERIAL"
 
 say "starting: $*"

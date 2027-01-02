@@ -30,7 +30,7 @@ from . import lp
 LOOKUP_DIRS = (("block", "by-name"), ("disk", "by-partlabel"))
 REQUIRED = ("boot_a",)
 MODEM_NAMES = ("modem_a", "modem")
-VENDOR_NAMES = ("vendor_a", "vendor")
+VENDOR_NAMES = ("vendor_a", "vendor", "vendor_b")
 SERIAL_PATHS = ("firmware/devicetree/base/serial-number",)
 
 
@@ -166,9 +166,10 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
     """Return a dict with node paths, optional vendor extent and problem/warning lists."""
     dev = Path(dev_root)
     sysdir = Path(sys_root)
-    result: dict = dict(disk=None, boot_a=None, boot_b=None, userdata_node=None, modem_image=None,
+    result: dict = dict(disk=None, boot_a=None, boot_b=None, userdata_node=None,
+                        metadata_node=None, persist_node=None, modem_image=None,
                         vendor_image=None, vendor_source=None, vendor_offset=None, vendor_size=None,
-                        super_node=None, serial=None, problems=[], warnings=[])
+                        vendor_extents=None, super_node=None, serial=None, problems=[], warnings=[])
     problems: list[str] = result["problems"]
     warnings: list[str] = result["warnings"]
 
@@ -185,6 +186,8 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
     result["userdata_node"] = userdata
     if not userdata:
         problems.append("userdata partition not found (block/by-name/userdata or disk/by-partlabel/userdata)")
+    result["metadata_node"] = _lookup(dev, ("metadata",), part_map=part_map)
+    result["persist_node"] = _lookup(dev, ("persist",), part_map=part_map)
 
     anchor = userdata or boot_a
     if anchor:
@@ -219,34 +222,32 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
                 head = None
             if head is not None:
                 extents, last_error = None, None
-                for name in VENDOR_NAMES:
-                    try:
-                        extents = lp.partition_extents(head, name)
-                        result["vendor_source"] = f"super:{name}"
-                        break
-                    except lp.LPError as exc:
-                        last_error = exc
+                try:
+                    picked, extents = lp.partition_extents_any(head, VENDOR_NAMES)
+                    result["vendor_source"] = f"super:{picked}"
+                except lp.LPError as exc:
+                    last_error = exc
                 if not extents:
                     problems.append(f"cannot locate vendor_a inside {super_node}: {last_error}")
-                elif len(extents) != 1:
+                else:
+                    result["vendor_extents"] = [[int(off), int(sz)] for off, sz in extents]
                     result["vendor_offset"] = extents[0][0]
                     result["vendor_size"] = sum(size for _off, size in extents)
-                    problems.append(f"vendor_a in {super_node} is split across {len(extents)} extents; "
-                                    "automatic loop mapping is not supported")
-                else:
-                    offset, size = extents[0]
-                    result["vendor_offset"] = offset
-                    result["vendor_size"] = size
-                    if attach_loop:
-                        try:
-                            loop = map_loop(super_node, offset, size, runner=runner)
-                            result["vendor_image"] = loop
-                        except ProbeError as exc:
-                            problems.append(f"vendor_a extent at {super_node}+{offset} ({size} B) found, "
-                                            f"but mapping it failed: {exc}")
+                    if len(extents) != 1:
+                        warnings.append(f"{result['vendor_source']} in {super_node} is split across {len(extents)} "
+                                        "extents; direct extent extraction will be used")
                     else:
-                        warnings.append(f"vendor_a is a logical partition of {super_node} at offset {offset} "
-                                        f"({size} B); pass --attach-loop (or use losetup) to expose it as a device")
+                        offset, size = extents[0]
+                        if attach_loop:
+                            try:
+                                loop = map_loop(super_node, offset, size, runner=runner)
+                                result["vendor_image"] = loop
+                            except ProbeError as exc:
+                                problems.append(f"vendor_a extent at {super_node}+{offset} ({size} B) found, "
+                                                f"but mapping it failed: {exc}")
+                        else:
+                            warnings.append(f"vendor_a is a logical partition of {super_node} at offset {offset} "
+                                            f"({size} B); pass --attach-loop (or use losetup) to expose it as a device")
 
     result["serial"] = serial_from_sysfs(sysdir)
     return result
@@ -254,16 +255,21 @@ def probe(dev_root: str | os.PathLike = "/dev", sys_root: str | os.PathLike = "/
 
 def to_env(result: dict) -> str:
     """Shell-sourceable KEY=value lines for the ramdisk init."""
+    extents = result.get("vendor_extents") or []
+    extents_str = ",".join(f"{int(o)}:{int(s)}" for o, s in extents) if extents else ""
     mapping = (
         ("DISK", result.get("disk")),
         ("BOOT_A", result.get("boot_a")),
         ("BOOT_B", result.get("boot_b")),
         ("USERDATA_NODE", result.get("userdata_node")),
+        ("METADATA_NODE", result.get("metadata_node")),
+        ("PERSIST_NODE", result.get("persist_node")),
         ("MODEM_IMAGE", result.get("modem_image")),
         ("VENDOR_IMAGE", result.get("vendor_image")),
         ("VENDOR_SOURCE", result.get("vendor_source")),
         ("VENDOR_OFFSET", result.get("vendor_offset")),
         ("VENDOR_SIZE", result.get("vendor_size")),
+        ("VENDOR_EXTENTS", extents_str),
         ("SUPER_NODE", result.get("super_node")),
         ("SERIAL", result.get("serial")),
     )

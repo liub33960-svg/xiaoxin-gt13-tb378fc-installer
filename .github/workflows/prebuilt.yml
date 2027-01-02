@@ -511,7 +511,9 @@ jobs:
         run: |
           if [ "$INSTALLER_KERNEL" = "mainline" ] && [ -f "$PWD/out/tablet-tools/Image" ]; then
             export INSTALLER_KERNEL_IMAGE="$PWD/out/tablet-tools/Image"
-            export INSTALLER_DTB="$PWD/out/tablet-tools/tb378fc.dtb"
+            if [ -z "${INSTALLER_DTB:-}" ] && [ -f "$PWD/out/tablet-tools/tb378fc.dtb" ]; then
+              export INSTALLER_DTB="$PWD/out/tablet-tools/tb378fc.dtb"
+            fi
           fi
           bash ci/build-installer.sh
       - name: Compliance gate (final dist)

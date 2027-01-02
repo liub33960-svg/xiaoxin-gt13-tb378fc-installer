@@ -121,7 +121,10 @@ def plan_install(table: PartitionTable, board: Board, *, macos_gib: Optional[int
     keep_min = (min_keep_gib if min_keep_gib is not None else board.min_android_keep_gib) * GIB
     margin = board.userdata_margin_bytes if margin_bytes is None else margin_bytes
     warnings: List[str] = []
-    if userdata_used_bytes is not None:
+    if userdata_fs == "wipe":
+        required_keep = keep_min
+        warnings.append("userdata is encrypted (metadata_encryption): Android userdata & metadata will be wiped and reformatted to new size on next Android boot")
+    elif userdata_used_bytes is not None:
         if not 0 < userdata_used_bytes <= (last_usable - user_first + 1) * sector:
             raise PlanError("userdata_used_bytes is out of range")
         required_keep = max(userdata_used_bytes + margin, keep_min)
@@ -198,6 +201,8 @@ def plan_install(table: PartitionTable, board: Board, *, macos_gib: Optional[int
     elif userdata_fs == "f2fs":
         shrink.append(f"resize.f2fs -t {new_user_bytes} {node}   # 需要 installer.img 内置 resize.f2fs")
         warnings.append("userdata is f2fs: resize.f2fs must be available in installer.img and verified on device")
+    elif userdata_fs == "wipe":
+        shrink.append(f"wipe {node} + metadata header (encrypted userdata: Android reformats on next boot; DATA WIPED)")
     else:
         raise PlanError(f"unsupported userdata filesystem: {userdata_fs!r}")
 
