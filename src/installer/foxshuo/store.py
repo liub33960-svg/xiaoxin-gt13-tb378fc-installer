@@ -221,8 +221,18 @@ class StoreWriter:
                     pages=self.geo.pages, segments=len(self.segments))
 
 
-def verify_store(disk: Disk, partition_first_sector: int, partition_bytes: int, *, sector: int = 4096) -> dict:
-    """Read-only verification of a sealed store: header CRCs, geometry, bitmap popcount and bitmap digest."""
+def _has_trailing_bitmap_bits(bitmap: bytes, pages: int) -> bool:
+    whole_bytes, rem_bits = divmod(pages, 8)
+    if rem_bits:
+        if bitmap[whole_bytes] >> rem_bits:
+            return True
+        whole_bytes += 1
+    return any(bitmap[whole_bytes:])
+
+
+def verify_store(disk: Disk, partition_first_sector: int, partition_bytes: int, *,
+                 sector: int = 4096, allow_runtime_writes: bool = False) -> dict:
+    """Read-only verification of a sealed store: header CRCs, geometry, bitmap bounds and popcount."""
     geo = StoreGeometry(partition_bytes)
     base = partition_first_sector * sector
     header = disk.read(base, PAGE)
@@ -231,10 +241,20 @@ def verify_store(disk: Disk, partition_first_sector: int, partition_bytes: int, 
     if parsed["valid"]:
         if parsed["pages"] != geo.pages:
             result["errors"].append(f"header pages {parsed['pages']} != geometry {geo.pages}")
+        if (parsed["flags"] & (SELF_CONTAINED | SYSTEM)) != (SELF_CONTAINED | SYSTEM):
+            result["errors"].append(f"unexpected store flags {parsed['flags']:#x}")
         bitmap = disk.read(base + PAGE, geo.bitmap_bytes)
+        if _has_trailing_bitmap_bits(bitmap, geo.pages):
+            result["errors"].append("non-zero bitmap bits past logical pages")
         popcount = int.from_bytes(bitmap, "little").bit_count()
-        if popcount != parsed["present"]:
+        if allow_runtime_writes:
+            if popcount < parsed["present"] or popcount > geo.pages:
+                result["errors"].append(
+                    f"bitmap popcount {popcount} outside expected range {parsed['present']}..{geo.pages}"
+                )
+        elif popcount != parsed["present"]:
             result["errors"].append(f"bitmap popcount {popcount} != present {parsed['present']}")
         result["bitmap_sha256"] = hashlib.sha256(bitmap).hexdigest()
+        result["popcount"] = popcount
         result["valid"] = not result["errors"]
     return result

@@ -703,7 +703,7 @@ class TabletAgent:
             return dict(self._scratch_meta, reused=True)
         if self.mode == "C":
             v_store = verify_store(self.disk, self.macos_first, self.geometry.partition_bytes,
-                                   sector=self.board.sector_bytes)
+                                   sector=self.board.sector_bytes, allow_runtime_writes=True)
             if not v_store["valid"]:
                 raise AgentError("store_verify_failed",
                                  "existing macos SHNGDATA store is invalid (use Mode B to reinstall): "

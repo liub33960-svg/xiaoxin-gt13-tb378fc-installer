@@ -695,6 +695,28 @@ class TabletAssembleUnitTests(unittest.TestCase):
                 agent._detach_scratch()
                 self.assertIsNone(agent._scratch_root)
                 self.assertEqual(disk.read(part_base, min(part_size, 16 * 1024 * 1024)), before_macos)
+
+                # Simulate PersistOverlay setting additional bitmap bits after macOS boots and writes files:
+                # strict verify_store flags popcount mismatch, while Mode C (allow_runtime_writes=True) allows it,
+                # unless trailing bits past logical pages are non-zero.
+                bmp = bytearray(disk.read(part_base + store_mod.PAGE, geom.bitmap_bytes))
+                bmp[geom.pages // 8 - 1] |= 0x80
+                disk.write(part_base + store_mod.PAGE, bytes(bmp))
+                disk.flush()
+                self.assertFalse(store_mod.verify_store(disk, macos_entry.first, part_size,
+                                                        sector=BOARD.sector_bytes)["valid"])
+                res_after_mac = agent.op_scratch_prepare({"mode": "C"}, b"")
+                self.assertTrue(res_after_mac["preserve_data"])
+                agent._detach_scratch()
+
+                # Setting bits beyond logical pages (geom.pages) must still fail PersistOverlay rules
+                if len(bmp) > geom.pages // 8:
+                    bmp[geom.pages // 8] |= 0x01
+                    disk.write(part_base + store_mod.PAGE, bytes(bmp))
+                    disk.flush()
+                    self.assertFalse(store_mod.verify_store(disk, macos_entry.first, part_size,
+                                                            sector=BOARD.sector_bytes,
+                                                            allow_runtime_writes=True)["valid"])
             finally:
                 disk.close()
 
@@ -946,6 +968,40 @@ class TabletAssembleUnitTests(unittest.TestCase):
                 self.assertEqual(boot_a_disk.read(0, 8), bp.BOOT_MAGIC)
             finally:
                 rig.close()
+
+    def test_copy_into_zero_holes_clears_stale_apfs_checkpoint(self):
+        import importlib.util, types
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="foxshuo_zero_holes_") as td:
+            tmp = Path(td)
+            repo_img = tmp / "image"
+            repo_img.mkdir()
+            (repo_img / "system_disk.py").write_text((V2 / "image/system_disk.py").read_text(encoding="utf-8"), encoding="utf-8")
+            fake_pr = types.ModuleType("packed_ramdisk")
+            fake_pr.data_ranges = lambda _s, sz: [(0, 4096), (32768, 36864)]
+            fake_pr.logical_hash = lambda *a: "0" * 64
+            with mock.patch.dict(sys.modules, {"packed_ramdisk": fake_pr}):
+                spec = importlib.util.spec_from_file_location("test_sys_disk_zero_holes", repo_img / "system_disk.py")
+                sd = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(sd)
+
+            src = tmp / "os.raw"
+            with open(src, "wb") as f:
+                f.write(b"NXSB_NEW" + b"\x11" * 4088)
+                f.seek(32768)
+                f.write(b"TAIL_DAT" + b"\x22" * 4088)
+                f.truncate(65536)
+
+            dst = tmp / "target_dev.img"
+            dst.write_bytes((b"STALE_V15_NXSB_XID9999!!" * (65536 // 24 + 1))[:65536])
+
+            sd.copy_into(src, dst, 0, zero_holes=True)
+            out = dst.read_bytes()
+            self.assertTrue(out[:4096].startswith(b"NXSB_NEW"))
+            # Hole between 4096 and 32768 and trailing hole after 36864 must be wiped to zero
+            self.assertEqual(out[4096:32768], b"\x00" * (32768 - 4096))
+            self.assertTrue(out[32768:36864].startswith(b"TAIL_DAT"))
+            self.assertEqual(out[36864:], b"\x00" * (65536 - 36864))
 
 
 if __name__ == "__main__":

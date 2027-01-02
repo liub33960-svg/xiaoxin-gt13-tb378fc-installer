@@ -98,18 +98,43 @@ def size_of(path):
         return os.lseek(handle.fileno(), 0, os.SEEK_END)
 
 
-def copy_into(source, disk, offset):
-    """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes (on a block device: are not written)."""
+def _zero_fill(fd, offset, length):
+    """Zero-fill [offset, offset + length) so stale data on a reused block device cannot leak through sparse holes."""
+    if length <= 0:
+        return
+    buf = bytes(min(length, 4 * MIB))
+    done = 0
+    while done < length:
+        chunk = min(len(buf), length - done)
+        view = memoryview(buf)[:chunk] if chunk < len(buf) else buf
+        written = os.pwrite(fd, view, offset + done)
+        if written <= 0:
+            raise OSError(f'short zero write at {offset + done}')
+        done += written
+
+
+def copy_into(source, disk, offset, *, zero_holes=None):
+    """Copy SOURCE into DISK at OFFSET; zero sparse holes when writing to a block device (Mode B reuse safety)."""
     size = Path(source).stat().st_size
     with open(source, 'rb') as src, open(disk, 'r+b') as dst:
-        copy_range = getattr(os, 'copy_file_range', None) if stat.S_ISREG(os.fstat(dst.fileno()).st_mode) else None
+        is_reg = stat.S_ISREG(os.fstat(dst.fileno()).st_mode)
+        copy_range = getattr(os, 'copy_file_range', None) if is_reg else None
+        wipe_holes = (not is_reg) if zero_holes is None else bool(zero_holes)
+        pos = 0
         for start, end in data_ranges(src, size):
+            if wipe_holes and start > pos:
+                _zero_fill(dst.fileno(), offset + pos, start - pos)
             done = start
             while done < end:
                 if copy_range:
                     done += copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
                 else:
                     done += os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
+            pos = end
+        if wipe_holes and pos < size:
+            _zero_fill(dst.fileno(), offset + pos, size - pos)
+        if wipe_holes:
+            os.fsync(dst.fileno())
 
 
 _VOLUME_TOOLS_CACHE: dict[str, object] = {}

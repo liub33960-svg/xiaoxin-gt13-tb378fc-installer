@@ -958,7 +958,8 @@ def _assemble_boot_preserve_data_impl(*, disk: Disk, macos_first_sector: int, ma
     if sector <= 0 or sector % 512:
         raise AssembleError(f"invalid sector size: {sector}")
     emit = progress or (lambda *_a, **_k: None)
-    v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes, sector=sector)
+    v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes,
+                                     sector=sector, allow_runtime_writes=True)
     if not v_store["valid"]:
         raise AssembleError("existing macos SHNGDATA store is invalid (use Mode B to reinstall): "
                             + "; ".join(v_store["errors"]))
