@@ -182,18 +182,38 @@ class _Lzfse:
             self._decode_lzfse = None
             self.scratch_size = None
 
+    def _raw_decode(self, out_buf, cap: int, data: bytes, scratch) -> int:
+        if self._apple_compression is not None:
+            return int(self._apple_compression(out_buf, cap, data, len(data), None, self.COMPRESSION_LZFSE))
+        return int(self._decode_lzfse(out_buf, cap, data, len(data), scratch))
+
     def __call__(self, data: bytes, size: int) -> bytes:
         local = self.local
         if getattr(local, "out", None) is None or len(local.out) < size + 1:
             local.out = ctypes.create_string_buffer(size + 1)
             local.scratch = ctypes.create_string_buffer(self.scratch_size()) if self.scratch_size else None
-        if self._apple_compression is not None:
-            n = self._apple_compression(local.out, size + 1, data, len(data), None, self.COMPRESSION_LZFSE)
-        else:
-            n = self._decode_lzfse(local.out, size + 1, data, len(data), local.scratch)
+        n = self._raw_decode(local.out, size + 1, data, local.scratch)
         if n != size:
             raise Invalid(f"LZFSE segment decoded to {n} bytes, expected {size}")
         return local.out.raw[:size]
+
+    def decompress(self, data: bytes, *, max_bytes: int = 512 << 20) -> bytes:
+        scratch = ctypes.create_string_buffer(self.scratch_size()) if self.scratch_size else None
+        cap = max(len(data) * 4, 64 << 10)
+        while True:
+            out = ctypes.create_string_buffer(cap)
+            n = self._raw_decode(out, cap, data, scratch)
+            if 0 < n < cap:
+                return out.raw[:n]
+            if cap >= max_bytes:
+                break
+            cap = min(cap * 2, max_bytes)
+        raise Invalid(f"LZFSE stream decode failed or exceeded {max_bytes >> 20} MiB")
+
+
+def decompress_lzfse(data: bytes, *, max_bytes: int = 512 << 20) -> bytes:
+    """Decompress a variable-length LZFSE payload using liblzfse (Linux) or libcompression (macOS)."""
+    return _Lzfse().decompress(data, max_bytes=max_bytes)
 
 
 def metadata(path):

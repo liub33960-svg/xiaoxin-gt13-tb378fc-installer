@@ -131,10 +131,15 @@ def firmware_entries():
     records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
     if not records:
         raise ValueError(f'No GPU firmware entries in {specs}')
+    accepted = {}
     for name, length, values in records:
-        src = board['FIRMWARE'] / 'Adreno830' / name
         digest = bytes(int(v, 0) for v in values.split(','))
-        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
+        accepted.setdefault(name, []).append((int(length), digest))
+    for name, specs_list in accepted.items():
+        src = board['FIRMWARE'] / 'Adreno830' / name
+        data = src.read_bytes()
+        actual = hashlib.sha256(data).digest()
+        if not any(len(data) == length and actual == digest for length, digest in specs_list):
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
 
@@ -148,7 +153,8 @@ def driver_firmware():
         pin, = [f for f in pins['file'] if f['path'] == member]
         src = board['FIRMWARE'] / member
         data = src.read_bytes()
-        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+        accepted = [pin['sha256'], *pin.get('sha256_alt', ())]
+        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() not in accepted:
             raise ValueError(f'Vendor firmware differs from its pin: {src}')
         yield src, 'Library/Firmware/' + member
 

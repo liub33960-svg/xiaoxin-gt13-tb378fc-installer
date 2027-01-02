@@ -17,12 +17,28 @@ IOReturn retainVendorFirmware(OSDictionary *files)
     for (unsigned i = 0; i < 4; ++i) {
         const auto &spec = kFiles[i];
         auto *data = OSDynamicCast(OSData, files->getObject(spec.name));
-        if (!data || data->getLength() != spec.length) return kIOReturnBadArgument;
+        if (!data) return kIOReturnBadArgument;
+        const unsigned len = data->getLength();
         auto &image = images[i];
         image.bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
-        image.length = spec.length;
-        NativeAdrenoSha256::hash(image.bytes, spec.length, image.sha256);
-        if (memcmp(image.sha256, spec.digest, sizeof(image.sha256))) return kIOReturnBadMedia;
+        image.length = len;
+        NativeAdrenoSha256::hash(image.bytes, len, image.sha256);
+        bool lengthOk = (len == spec.length);
+        bool digestOk = lengthOk && !memcmp(image.sha256, spec.digest, sizeof(image.sha256));
+        if (!digestOk) {
+            for (const auto &alt : kAltFiles) {
+                if (strcmp(alt.name, spec.name)) continue;
+                if (len == alt.length) {
+                    lengthOk = true;
+                    if (!memcmp(image.sha256, alt.digest, sizeof(image.sha256))) {
+                        digestOk = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!lengthOk) return kIOReturnBadArgument;
+        if (!digestOk) return kIOReturnBadMedia;
     }
     OSDictionary *expected = nullptr;
     files->retain();

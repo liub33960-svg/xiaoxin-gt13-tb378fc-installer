@@ -296,8 +296,6 @@ def _stage_upstream(upstream_dir: Path, dst: Path) -> int:
         for p in sorted(src_dir.rglob("*")):
             if not p.is_file() or "__pycache__" in p.parts or p.suffix == ".pyc" or p.name == ".DS_Store":
                 continue
-            if p.suffix in (".dts", ".dtsi"):
-                continue
             put_file(p, p.relative_to(upstream_dir).as_posix())
     for rel_file in ("tools/board.py", "tools/project_identity.py", "tools/boot-build-kc.py",
                      "tools/boot-build-diagnostics.py", "tools/boot-hook.py",

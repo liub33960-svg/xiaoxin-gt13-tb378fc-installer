@@ -294,7 +294,10 @@ struct KernelHw {
     }
     uint8_t digest[32];
     sha256(buf, kFirmwareBytes, digest);
-    if (!samePin(digest, kFirmwareSha256)) {
+    bool pinMatch = samePin(digest, kFirmwareSha256);
+    for (unsigned i = 0; !pinMatch && i < kFirmwareAltCount; ++i)
+      pinMatch = samePin(digest, kFirmwareSha256Alt[i]);
+    if (!pinMatch) {
       IOFreeData(buf, kFirmwareBytes);
       ::note("firmware: %s: SHA-256 mismatch", kFirmwareFsPath);
       return EINVAL;

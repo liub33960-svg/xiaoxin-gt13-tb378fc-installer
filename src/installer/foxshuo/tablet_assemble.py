@@ -246,7 +246,7 @@ def decompress_kernelcache(im4p_path: Path, out_path: Path, *, expected_sha256: 
         at = body + size
     if len(items) < 4 or items[0] != b"IM4P":
         raise AssembleError("KernelCache is missing IM4P header")
-    raw = apple_aea._lzfse_decode(items[3], len(items[3]) * 8)
+    raw = apple_aea.decompress_lzfse(items[3])
     if raw[:4] == b"\xca\xfe\xba\xbe":
         count = struct.unpack(">I", raw[4:8])[0]
         slices = [struct.unpack(">5I", raw[8 + 20 * i:28 + 20 * i]) for i in range(count)]
@@ -268,17 +268,6 @@ def decompress_kernelcache(im4p_path: Path, out_path: Path, *, expected_sha256: 
 # ---------------------------------------------------------------------------------------------
 # 3. Upstream workspace setup & native Linux APFS runner (no QEMU)
 # ---------------------------------------------------------------------------------------------
-
-def _symlink_tree_entries(src: Path, dst: Path) -> None:
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src.iterdir()):
-        target = dst / item.name
-        if target.exists() or target.is_symlink():
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        target.symlink_to(item.resolve())
 
 
 def _merge_swift_apps(userland_dir: Path, env_root: Path, build_dir: Path, firmware_dir: Path) -> bool:
@@ -329,7 +318,9 @@ def prepare_upstream_workspace(upstream_src: Path, firmware_dir: Path, prebuilt_
     build_dir = work_dir / "build"
     shutil.rmtree(env_root, ignore_errors=True)
     shutil.rmtree(build_dir, ignore_errors=True)
-    _symlink_tree_entries(upstream_src, repo_dir)
+    # Copy (never symlink) into env/repo so upstream scripts calling Path(__file__).resolve()
+    # stay rooted in env/repo (where firmware/vendor/zhiyu & slim apps live) instead of ro upstream.
+    shutil.copytree(upstream_src, repo_dir, symlinks=False, dirs_exist_ok=True)
 
     # Mount the extracted stock firmware directory at firmware/vendor/zhiyu inside repo copy
     fw_parent = repo_dir / "firmware/vendor"

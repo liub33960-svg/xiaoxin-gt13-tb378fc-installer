@@ -145,7 +145,15 @@ class Firmware {
     auto &hw = ops.hw;
     hw.stage(kStepFwPin, "the pin: size and SHA-256");
     hw.sha256(bytes, size, st.sha);
-    const bool match = size == pinBytes && samePin(st.sha, pinSha);
+    bool match = size == pinBytes && samePin(st.sha, pinSha);
+    if (!match && size == pinBytes && pinSha == kFirmwareSha256) {
+      for (unsigned i = 0; i < kFirmwareAltCount; ++i) {
+        if (samePin(st.sha, kFirmwareSha256Alt[i])) {
+          match = true;
+          break;
+        }
+      }
+    }
     st.pinOk = match ? 1 : -1;
     if (!match) {
       hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: NOT the pinned file: refused", (unsigned long long)size,

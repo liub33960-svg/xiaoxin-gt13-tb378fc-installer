@@ -91,6 +91,7 @@ image = "super_7.img"
 member = "/firmware/gen80000_zap.mbn"
 size = 12088
 sha256 = "d1495cb14cdf8baa009803285282f9298f433fe306569480ed9870a8f39cd656"
+sha256_alt = ["7003ccee821a7e5b991e28e5eff7d8a03cf3f2316ce01f871c30f987d079e237"]
 license = "LicenseRef-Lenovo-ZUXOS-Stock"
 
 [[file]]
@@ -99,6 +100,7 @@ image = "super_7.img"
 member = "/firmware/vpu35_4v.mbn"
 size = 2409160
 sha256 = "38a2a23c137efc3d6a7b711983cd059d886c0c5f5cce080a95b31bd224473655"
+sha256_alt = ["2f3a730246155072f45ea30b040f702f1a6e634f8fe26408158ea705863093fe"]
 license = "LicenseRef-Lenovo-ZUXOS-Stock"
 
 [[file]]

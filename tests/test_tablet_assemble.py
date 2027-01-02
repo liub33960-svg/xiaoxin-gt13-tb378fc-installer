@@ -229,6 +229,61 @@ class TabletAssembleUnitTests(unittest.TestCase):
             finally:
                 rig.close()
 
+    def test_decompress_kernelcache_uses_decompress_lzfse_and_copies_upstream(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            macho = b"\xcf\xfa\xed\xfe" + b"K" * 124
+            kc_sha = hashlib.sha256(macho).hexdigest()
+
+            def der_item(tag: int, body: bytes) -> bytes:
+                if len(body) < 0x80:
+                    return bytes([tag, len(body)]) + body
+                ln = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+                return bytes([tag, 0x80 | len(ln)]) + ln + body
+
+            im4p_seq = der_item(
+                0x30,
+                der_item(0x16, b"IM4P") + der_item(0x16, b"krnl") + der_item(0x16, b"fake") + der_item(0x04, b"COMP"),
+            )
+            im4p_path = tmp / "kc.im4p"
+            im4p_path.write_bytes(im4p_seq)
+
+            up = tmp / "upstream"
+            (up / "pins").mkdir(parents=True)
+            (up / "pins/kernel-build.lock.toml").write_text(
+                f'[desktop_collection]\nsha256 = "{kc_sha}"\n', encoding="utf-8"
+            )
+            (up / "tools/build-support").mkdir(parents=True)
+            (up / "tools/build-support/wifi.py").write_text(
+                "from pathlib import Path\n"
+                "def place_firmware(dst):\n"
+                "    repo = Path(__file__).resolve().parents[2]\n"
+                "    src = repo / 'firmware/vendor/zhiyu/WCN7860/amss20.bin'\n"
+                "    assert src.is_file(), f'missing in repo: {src}'\n",
+                encoding="utf-8",
+            )
+            fw = tmp / "fw"
+            (fw / "WCN7860").mkdir(parents=True)
+            (fw / "WCN7860/amss20.bin").write_bytes(b"WIFI")
+            prebuilt = {k: tmp / "pb" / k for k in ("boot", "kernel", "kexts", "userland")}
+            prebuilt["kernel"].mkdir(parents=True)
+            (prebuilt["kernel"] / "kernel.macho").write_bytes(b"KM")
+            (prebuilt["kexts"] / "native-kexts").mkdir(parents=True)
+            prebuilt["userland"].mkdir(parents=True)
+            prebuilt["boot"].mkdir(parents=True)
+
+            from unittest import mock
+            with mock.patch.object(tablet_assemble.apple_aea, "decompress_lzfse", return_value=macho) as dec:
+                ws = tablet_assemble.prepare_upstream_workspace(
+                    up, fw, prebuilt, tmp / "work", kernelcache_im4p=im4p_path,
+                )
+            dec.assert_called_once_with(b"COMP")
+            self.assertFalse((ws["repo_dir"] / "tools/build-support/wifi.py").is_symlink())
+            self.assertEqual(
+                hashlib.sha256((ws["build_dir"] / "driver-inputs/desktop_collection.bin").read_bytes()).hexdigest(),
+                kc_sha,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

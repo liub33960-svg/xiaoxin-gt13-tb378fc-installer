@@ -14,6 +14,13 @@ digest = bytes.fromhex(pin["sha256"])
 if len(digest) != 32:
     raise ValueError("Expected a SHA-256 digest")
 octets = ", ".join(f"0x{byte:02x}" for byte in digest)
+alts = []
+for alt_hex in pin.get("sha256_alt", ()):
+    alt = bytes.fromhex(alt_hex)
+    if len(alt) != 32:
+        raise ValueError("Expected a SHA-256 digest in sha256_alt")
+    alts.append("{" + ", ".join(f"0x{byte:02x}" for byte in alt) + "}")
+alt_rows = ",\n    ".join(alts) if alts else "{}"
 Path(sys.argv[3]).write_text(f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
@@ -22,6 +29,10 @@ constexpr const char *kFirmwareFsPath = {json.dumps("/Library/Firmware/" + membe
 constexpr const char *kFirmwareName = {json.dumps(board["firmware_name"])};
 constexpr uint32_t kFirmwareBytes = {pin["size"]};
 constexpr uint8_t kFirmwareSha256[32] = {{{octets}}};
+constexpr unsigned kFirmwareAltCount = {len(alts)};
+constexpr uint8_t kFirmwareSha256Alt[{max(len(alts), 1)}][32] = {{
+    {alt_rows}
+}};
 constexpr uint64_t kCarveout = {board["carveout_base"]:#x};
 constexpr uint64_t kCarveoutBytes = {board["carveout_size"]:#x};
 }}

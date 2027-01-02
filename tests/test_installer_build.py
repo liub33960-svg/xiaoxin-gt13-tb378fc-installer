@@ -1308,10 +1308,10 @@ class VendorModulesExtractorTests(unittest.TestCase):
             (up / "boards/zhiyu/zhiyu.dts").write_text("/dts-v1/;\n", encoding="utf-8")
             meta = bi.stage_rootfs(sysroot, root, foxshuo_src=V2 / "src" / "installer",
                                    init_file=BUILD_DIR / "init", upstream_dir=up)
-            self.assertGreaterEqual(meta["upstream_files"], 11)
+            self.assertGreaterEqual(meta["upstream_files"], 12)
             self.assertTrue((root / "opt/foxshuo/upstream/image/system_disk.py").is_file())
             self.assertTrue((root / "opt/foxshuo/upstream/drivers/soc/test/Foo.json").is_file())
-            self.assertFalse((root / "opt/foxshuo/upstream/boards/zhiyu/zhiyu.dts").exists())
+            self.assertTrue((root / "opt/foxshuo/upstream/boards/zhiyu/zhiyu.dts").is_file())
 
 
 if __name__ == "__main__":
