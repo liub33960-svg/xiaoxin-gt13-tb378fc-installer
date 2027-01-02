@@ -10,6 +10,13 @@
 #                          -> INSTALLER_VENDOR_BOOT (and, when no INSTALLER_DTB_URL is given,
 #                             extracts + normalizes the DTB -> INSTALLER_DTB)
 #   STOCK_BOOT_A_URL       stock .278 boot_a image (hybrid)       -> STOCK_BOOT_A
+#   VENDOR_MODULES_URL     tb378fc-vendor-modules.tar.zst (ci/extract-vendor-modules.py output:
+#                          the 53 vendor .ko + modules.load needed for the GKI USB/UDC chain)
+#                          -> extracted to $OUT/vendor-modules (inner SHA256SUMS verified)
+#                          -> INSTALLER_MODULES_DIR
+#   VENDOR_MODULES_SHA256  expected SHA-256 of the vendor modules .tar.zst
+#   INSTALLER_MODULES_DIR  pre-set local directory (already extracted .ko + modules.load):
+#                          skips VENDOR_MODULES_URL entirely (must contain at least one *.ko)
 #   *_SHA256               expected SHA-256 for each (recommended; mismatch aborts)
 #   INSTALLER_INPUT_DIR    output directory (default out/installer-inputs)
 #   PRIVATE_ASSET_TOKEN    optional token for assets hosted on a PRIVATE GitHub Release
@@ -95,5 +102,58 @@ if fetch "stock vendor_boot (TB378FC DTB source)" "${INSTALLER_VENDOR_BOOT_URL:-
 fi
 if [ "$found_dtb" = 0 ]; then
   echo "warning: no INSTALLER_DTB_URL / INSTALLER_VENDOR_BOOT_URL; build-installer.sh will require INSTALLER_ALLOW_NO_DTB=1 to proceed (boot v2 needs a DTB on real hardware)" >&2
+fi
+
+# Vendor kernel modules for the GKI USB/UDC chain (dwc3-msm.ko + its dependency closure).
+if [ -n "${INSTALLER_MODULES_DIR:-}" ] && [ -d "$INSTALLER_MODULES_DIR" ]; then
+  ko_count="$(find "$INSTALLER_MODULES_DIR" -maxdepth 1 -type f -name '*.ko' | wc -l | tr -d ' ')"
+  if [ "$ko_count" -gt 0 ]; then
+    log "using pre-set INSTALLER_MODULES_DIR=$INSTALLER_MODULES_DIR ($ko_count modules)"
+  else
+    fail "INSTALLER_MODULES_DIR=$INSTALLER_MODULES_DIR has no *.ko files"
+  fi
+elif fetch "vendor modules (GKI USB chain)" "${VENDOR_MODULES_URL:-}" \
+     "$OUT/vendor-modules.tar.zst" "${VENDOR_MODULES_SHA256:-}"; then
+  command -v zstd >/dev/null 2>&1 || fail "zstd is required to unpack $OUT/vendor-modules.tar.zst"
+  MOD_DIR="$OUT/vendor-modules"
+  rm -rf "$MOD_DIR"
+  mkdir -p "$MOD_DIR"
+  if ! zstd -dc "$OUT/vendor-modules.tar.zst" | tar -xf - -C "$MOD_DIR"; then
+    rm -rf "$MOD_DIR"
+    fail "cannot unpack vendor modules archive $OUT/vendor-modules.tar.zst"
+  fi
+  python3 - "$MOD_DIR" <<'PY'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sums = root / "SHA256SUMS"
+if not sums.is_file():
+    raise SystemExit("vendor modules archive is missing SHA256SUMS")
+count = 0
+for raw in sums.read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    digest, _, name = line.partition("  ")
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise SystemExit(f"unsafe SHA256SUMS entry: {raw!r}")
+    target = root / name
+    if not target.is_file():
+        raise SystemExit(f"SHA256SUMS lists missing file: {name}")
+    got = hashlib.sha256(target.read_bytes()).hexdigest()
+    if got != digest:
+        raise SystemExit(f"vendor module checksum mismatch for {name}: {got} != {digest}")
+    if name.endswith(".ko"):
+        count += 1
+if count == 0:
+    raise SystemExit("vendor modules archive contains no *.ko files")
+if not (root / "modules.load").is_file():
+    print("warning: vendor modules archive has no modules.load (init will use multi-pass insmod)", file=sys.stderr)
+print(f"vendor modules verified: {count} .ko")
+PY
+  emit INSTALLER_MODULES_DIR "$MOD_DIR"
+  log "vendor modules ready in $MOD_DIR"
+else
+  echo "warning: no VENDOR_MODULES_URL / INSTALLER_MODULES_DIR; installer.img will ship 0 modules and /dev/ttyGS0 will NOT come up on the GKI kernel (run ci/extract-vendor-modules.py)" >&2
 fi
 log "installer inputs ready in $OUT"

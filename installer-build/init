@@ -69,36 +69,69 @@ populate_basic_dev
 
 say "cmdline: $(cat /proc/cmdline 2>/dev/null)"
 
-# Optional modules (/lib/modules/*.ko).  insmod does not resolve dependencies, so load in
-# repeated passes until nothing new succeeds (works with or without modules.dep).
+# Optional modules (/lib/modules/*.ko).
+#   * Preferred: /lib/modules/modules.load lists the exact deps-first load order produced by
+#     ci/extract-vendor-modules.py (the GKI kernel has no UDC driver built in: dwc3-msm.ko and its
+#     clock / PHY / regulator / interconnect / IOMMU chain must be loaded for /sys/class/udc to
+#     appear).  Every insmod result is logged individually to /dev/kmsg; a failure never aborts.
+#   * Fallback (no modules.load): repeated passes over the glob, up to 24 passes, because insmod
+#     does not resolve dependencies.
 if [ -d /lib/modules ]; then
-  any_ko=0
-  for ko in /lib/modules/*.ko; do [ -f "$ko" ] && any_ko=1; done
-  if [ "$any_ko" = 1 ]; then
-    pending=""
-    for ko in /lib/modules/*.ko; do [ -f "$ko" ] && pending="$pending $ko"; done
-    pass=1
-    while [ -n "$pending" ] && [ "$pass" -le 6 ]; do
-      next=""
-      progressed=0
-      for ko in $pending; do
-        if insmod "$ko" 2>/dev/null; then
-          progressed=1
-        else
-          next="$next $ko"
-        fi
+  if [ -f /lib/modules/modules.load ]; then
+    mod_ok=0
+    mod_failed=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      m="${line%%#*}"
+      m="$(printf '%s' "$m" | tr -d ' \r\n\t')"
+      [ -n "$m" ] || continue
+      ko="/lib/modules/$m"
+      if [ ! -f "$ko" ]; then
+        say "insmod $m: missing"
+        mod_failed=$((mod_failed + 1))
+        continue
+      fi
+      if insmod "$ko" 2>/dev/null; then
+        say "insmod $m: ok"
+        mod_ok=$((mod_ok + 1))
+      else
+        say "insmod $m: failed"
+        mod_failed=$((mod_failed + 1))
+      fi
+    done < /lib/modules/modules.load
+    say "modules.load: $mod_ok loaded, $mod_failed failed"
+  else
+    any_ko=0
+    for ko in /lib/modules/*.ko; do [ -f "$ko" ] && any_ko=1; done
+    if [ "$any_ko" = 1 ]; then
+      pending=""
+      for ko in /lib/modules/*.ko; do [ -f "$ko" ] && pending="$pending $ko"; done
+      pass=1
+      while [ -n "$pending" ] && [ "$pass" -le 24 ]; do
+        next=""
+        progressed=0
+        for ko in $pending; do
+          if insmod "$ko" 2>/dev/null; then
+            progressed=1
+          else
+            next="$next $ko"
+          fi
+        done
+        [ "$progressed" = 1 ] || break
+        pending="$next"
+        pass=$((pass + 1))
       done
-      [ "$progressed" = 1 ] || break
-      pending="$next"
-      pass=$((pass + 1))
-    done
-    if [ -n "$pending" ]; then
-      say "warning: modules failed to load:$pending"
-    else
-      say "modules loaded"
+      if [ -n "$pending" ]; then
+        for ko in $pending; do say "insmod ${ko##*/}: failed"; done
+      else
+        say "modules loaded (multi-pass)"
+      fi
     fi
   fi
 fi
+
+# Report the UDC controllers visible to configfs (empty here means the USB probe chain failed).
+udc_list="$(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+say "udc: ${udc_list:-<none>}"
 
 # --- 2. USB CDC-ACM gadget (configfs) -> /dev/ttyGS0 ----------------------------------------
 # The stock kernel builds USB_CONFIGFS/USB_CONFIGFS_ACM/USB_F_ACM/USB_LIBCOMPOSITE in; the UDC is

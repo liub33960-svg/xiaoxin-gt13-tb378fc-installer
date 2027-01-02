@@ -32,11 +32,11 @@
 | `.github/workflows/prebuilt.yml`、`installer.yml` | 覆盖上游 workflow；新增 `stage-release` 作业与私有输入步骤 |
 | `src/installer/foxshuo/` | 纯标准库核心（`agent/session/wire/boot_pack/boot_parts/transport/fsresize/firmware_extract/device_probe/lp/...`）＋本地图形面板 `gui.py` + `gui_static/`（`python3 -m foxshuo gui [--demo]`，说明见 `docs/GUI.md`） |
 | `src/scripts/install.sh`、`install.cmd`、`foxshuo_serial.ps1` | 三端入口 + PS 诊断客户端 |
-| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`build-mac-bundle.sh`、`pack-build-extras.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
-| `installer-build/`（`build_installer.py`、`boot_v4.py`、`init`） | installer.img 构建器（ramdisk + boot v4 + AVB）；`init` 在把 `/dev/ttyGS0` 交给代理前执行 `stty raw -echo`，`agent-serve` 自身也对 tty stdio 设 raw 并在退出时恢复 |
+| `ci/`（含 `build-prebuilt.sh`、`build-installer.sh`、`build-host-tools.sh`、`build-mac-bundle.sh`、`pack-build-extras.sh`、`assemble-publish-repo.sh`、`stage-release.sh`、`fetch-python-embed.sh`、`fetch-installer-sysroot.sh`、`fetch-installer-inputs.sh`、`extract-vendor-modules.py`（GKI vendor 模块提取）、`private_download.sh`（私有 Release 资产下载分发）、`package_prebuilt.py`、`compliance_check.py`、`host_tools.py`、`keys.py`、`devkit/*.sh`） | 构建/打包/合规门禁/发布仓库组装 |
+| `installer-build/`（`build_installer.py`、`boot_v2.py`、`boot_v4.py`、`init`） | installer.img 构建器（ramdisk + **Android boot v2** + 独立 DTB 段 + AVB + 可选 `--modules`/`modules.load`）；`init` 按 `modules.load` 顺序 insmod（逐条写 `/dev/kmsg`，失败不退出）并打印 `/sys/class/udc`，在把 `/dev/ttyGS0` 交给代理前执行 `stty raw -echo` |
 | `resources/`（`boards/tb378fc.toml`、`firmware/tb378fc.toml`、`keys/avb_testkey_rsa4096.pem` + `NOTICE.txt`、`udev/70-foxshuo-tb378fc.rules`） | 板级/固件白名单/签名测试密钥/udev |
 | `pins/devkit.lock.toml`、`pins/python-embed.lock.toml`、`pins/host-tools.lock.toml` | devkit 缓存键 + python-embed 钉死 + 主机侧开源工具（apfsprogs/lzfse/lz4）钉死 |
-| `tests/`、`docs/` | 单测（265 项）与文档（本清单、PHASE2–7、GUI.md） |
+| `tests/`、`docs/` | 单测（278 项）与文档（本清单、PHASE2–7、GUI.md） |
 
 ### 1.3 首次推送前的 4 件仓库缺口及现状
 
@@ -70,6 +70,7 @@
 | `INSTALLER_KERNEL_URL` | mainline 路线必需（与上项二选一） | arm64 Linux `Image`（plain 或 `.gz`） | `INSTALLER_KERNEL=mainline` 时使用 |
 | `INSTALLER_DTB_URL` | 强烈建议（与 `INSTALLER_VENDOR_BOOT_URL` 二选一） | TB378FC 的 arm64 DTB（用 `--extract-dtb-from-vendor-boot` 从原厂 vendor_boot 提取并归一化 `qcom,msm-id` 后的 `tb378fc.dtb`，见 §2.4） | 装进 **Android boot v2** 的独立 DTB 段；boot v4 会被 TB378FC ABL 忽略 ramdisk 去启动原厂 Android。除非在 Variables 设 `INSTALLER_ALLOW_NO_DTB=1`（仅实验） |
 | `INSTALLER_VENDOR_BOOT_URL` | 可选（替代 `INSTALLER_DTB_URL`） | 原厂 `vendor_boot_b.img`（100 MiB，内含 TB378FC 的 SunP Linux DTB） | `fetch-installer-inputs.sh` 导出 `INSTALLER_VENDOR_BOOT`，未给 `INSTALLER_DTB_URL` 时自动提取归一化 DTB 到 `out/installer-inputs/tb378fc.dtb` 并导出 `INSTALLER_DTB`；`build_installer.py --vendor-boot` 也可直接吃该镜像；**永不公开** |
+| `VENDOR_MODULES_URL` | **必需**（给 `installer.img` 提供 GKI USB/UDC 驱动链） | 本地用 `ci/extract-vendor-modules.py` 生成的 `out/tb378fc-vendor-modules.tar.zst`（53 个 vendor `.ko` + `modules.load` + `MODULES.json` + `SHA256SUMS`）的私有 Release 直链 | `fetch-installer-inputs.sh` 拉取→校验外层 `VENDOR_MODULES_SHA256`→`zstd -dc \| tar` 解到 `out/installer-inputs/vendor-modules`→校验内层 `SHA256SUMS`→导出 `INSTALLER_MODULES_DIR`；`build-installer.sh` 传给 `--modules`，`build.json` 记录 `rootfs.modules`/`rootfs.modules_load`。**永不提交、不进公开 artifact**（`.gitignore` 已加 `*.ko`），CI `out/dist` 仍过 `compliance_check.py`。可选改为本地 `INSTALLER_MODULES_DIR` 直接提供目录 |
 | `PRIVATE_ASSET_TOKEN` | 可选（URL 指向**私有** Release/API 资产时必需） | 有私有仓库 `Contents: read` 权限的 token（fine-grained PAT 或 classic PAT） | 由 `ci/private_download.sh` 使用：私有 Release 链接走 `gh release download`，`api.github.com` 链接走 `curl` + Bearer；**绝不打印/回显**（脚本内会临时 `set +x`）；在 `devkit-extract`、`devkit-extract-linux`、`build-prebuilt`、`build-installer` 作业中透传 |
 
 > **私有输入的推荐托管方式：GitHub Private 仓库的 Release 附件**（不再依赖会过期的签名直链）。
@@ -84,8 +85,9 @@
 > | `KDK_URL`（仅 `run_macos_jobs=true`） | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/KDK_26.5.2.dmg` |
 > | `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` | 同上格式 |
 > | `INSTALLER_VENDOR_BOOT_URL`（可选） | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/vendor_boot_b.img` |
+> | `VENDOR_MODULES_URL` | `https://github.com/<owner>/<private-repo>/releases/download/private-inputs-2027-01/tb378fc-vendor-modules.tar.zst` |
 >
-> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`、`INSTALLER_VENDOR_BOOT_URL`）、`ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）以及 `build-prebuilt` 的 Mac bundle / build extras 恢复步骤（`MAC_BUNDLE_URL`、`BUILD_EXTRAS_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
+> `ci/fetch-installer-inputs.sh`（`STOCK_BOOT_A_URL`、`INSTALLER_KERNEL_URL`、`INSTALLER_DTB_URL`、`INSTALLER_VENDOR_BOOT_URL`、`VENDOR_MODULES_URL`）、`ci/devkit/extract-devkit.sh`（`KDK_URL`、`DEVKIT_ARCHIVE_URL`）以及 `build-prebuilt` 的 Mac bundle / build extras 恢复步骤（`MAC_BUNDLE_URL`、`BUILD_EXTRAS_URL`）共用 `ci/private_download.sh`，按以下规则分发（**设置 `PRIVATE_ASSET_TOKEN` 时生效**）：
 >
 > 1. URL 匹配 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` → `GH_TOKEN="$PRIVATE_ASSET_TOKEN" gh release download "$tag" -R "$owner/$repo" -p "$asset" -O "<dest>.part" --clobber`（`curl` 直连私有 Release 链接会 404）；
 > 2. URL 为 `https://api.github.com/...` → `curl -H "Authorization: Bearer $PRIVATE_ASSET_TOKEN" -H "Accept: application/octet-stream"`；
@@ -103,6 +105,7 @@
 | `INSTALLER_KERNEL_SHA256` | `…` | 同上 |
 | `INSTALLER_DTB_SHA256` | `…` | 同上 |
 | `INSTALLER_VENDOR_BOOT_SHA256` | `…` | 可选：`INSTALLER_VENDOR_BOOT_URL` 的 SHA-256 校验 |
+| `VENDOR_MODULES_SHA256` | `…` | `VENDOR_MODULES_URL`（`tb378fc-vendor-modules.tar.zst`）的 SHA-256；本机当前归档为 `08e8d925bcb7953a557dde7ebb4838f8927a0aef8c31751ea7f2d1373e196cb7` |
 | `INSTALLER_ALLOW_NO_DTB` | `1` 或留空 | 仅实验；正常发布不要设（boot v2 真机必须有 DTB） |
 
 ### 2.3 方案 1：本地 Mac 编包 + ubuntu 主流水线（默认路径，完全不依赖免费 macOS runner）
@@ -167,7 +170,28 @@ bash ci/pack-build-extras.sh
   ```
   逻辑：解析 vendor_boot v4 的 dtb 段（15 棵串联 FDT），按根 `qcom,msm-id` 选中 TB378FC 的 SunP 树（`[639,65536]`、`compatible=["qcom,sunp"]`、`model="Qualcomm Technologies, Inc. SunP SoC"`），并把根 `qcom,msm-id` 归一化为四组 TB378FC SoC `[[639,65536],[639,131072],[16777855,65536],[16777855,131072]]`（同上游 `boot-hook.py::list_socs`，ABL 在任意 SoC 修订上都接受）。
 - 然后把它作为私有 Release 附件上传（**只传 `tb378fc.dtb`，不要提交进仓库**），设置 `INSTALLER_DTB_URL`（和 `INSTALLER_DTB_SHA256` = 上面的 sha256）；或上传 `vendor_boot_b.img` 设置 `INSTALLER_VENDOR_BOOT_URL`。本地直接构建也可 `INSTALLER_DTB=out/installer-inputs/tb378fc.dtb` 或 `INSTALLER_VENDOR_BOOT=原厂备份/vendor_boot_b.img`。
-- **GKI 内核 / init 核对（原厂 `.278` boot_a 内嵌 IKCONFIG）**：`CONFIG_USB_CONFIGFS=y`、`USB_CONFIGFS_ACM=y`、`USB_F_ACM=y`、`USB_LIBCOMPOSITE=y`（CDC-ACM gadget 内核自带）；`CONFIG_DEVTMPFS=n`、`CONFIG_VT=n`（无 devtmpfs/tty0，`init` 已改为 tmpfs `/dev` + `mknod`，并从 `/sys/class/tty/ttyGS0/dev` 建 `/dev/ttyGS0`）；默认 cmdline 带 `rdinit=/init foxshuo.installer=1 console=ttynull console=tty0 loglevel=7 ...`（`rdinit=/init` 被 GKI 的 `CONFIG_CMDLINE_EXTEND` 追加生效）。**注意**：原厂 DTB 的 USB 节点是 `compatible="qcom,dwc-usb3-msm"`，内核内建 `CONFIG_USB_DWC3_QCOM` 只匹配 `qcom,dwc3`，该 UDC 驱动来自 vendor_boot 的 `dwc3-msm.ko`（依赖 gcc-sun/clk-rpmh/rpmh-regulator/phy-msm-*-eusb2 等模块）；boot v2 不加载 vendor_boot 时若 `/sys/class/udc` 为空，需要把对应 `.ko` 用 `--modules DIR` 打进 initramfs（`init` 会多轮 `insmod`）——此项只能真机确认。
+- **GKI 内核 / init 核对（原厂 `.278` boot_a 内嵌 IKCONFIG）**：`CONFIG_USB_CONFIGFS=y`、`USB_CONFIGFS_ACM=y`、`USB_F_ACM=y`、`USB_LIBCOMPOSITE=y`（CDC-ACM gadget 内核自带）；`CONFIG_DEVTMPFS=n`、`CONFIG_VT=n`（无 devtmpfs/tty0，`init` 已改为 tmpfs `/dev` + `mknod`，并从 `/sys/class/tty/ttyGS0/dev` 建 `/dev/ttyGS0`）；默认 cmdline 带 `rdinit=/init foxshuo.installer=1 console=ttynull console=tty0 loglevel=7 ...`（`rdinit=/init` 被 GKI 的 `CONFIG_CMDLINE_EXTEND` 追加生效）。**注意**：原厂 DTB 的 USB 节点是 `compatible="qcom,dwc-usb3-msm"`，内核内建 `CONFIG_USB_DWC3_QCOM` 只匹配 `qcom,dwc3`，该 UDC 驱动来自 vendor_boot 的 `dwc3-msm.ko`（依赖 gcc-sun/clk-rpmh/rpmh-regulator/phy-msm-*-eusb2 等模块）；boot v2 不加载 vendor_boot 时若 `/sys/class/udc` 为空，需要把对应 `.ko` 用 `--modules DIR` 打进 initramfs——已由 §2.5 的 `ci/extract-vendor-modules.py` 最小集合（53 个，`modules.load` 依赖优先序）实现。
+
+### 2.5 GKI vendor 模块（点亮 `/dev/ttyGS0`，真机第二次实测后新增）
+
+- **背景**：真机 `fastboot boot installer.img`（boot v2 + `tb378fc.dtb`）已不再回退原厂 Android，但停在 Lenovo Logo 且 45 s 无 `/dev/cu.usbmodem*`。核对原厂 `.278` GKI 的 IKCONFIG：`CONFIG_USB_CONFIGFS_ACM=y` 等 gadget 功能在内核里，但 **`CONFIG_USB_DWC3_QCOM` 只匹配 `qcom,dwc3`**，而原厂 DTB 的 USB 节点是 `qcom,dwc-usb3-msm`——UDC 驱动 `dwc3-msm.ko` 在 `vendor_boot_b.img` 的 vendor ramdisk 里（322 个模块），boot v2 不会加载 vendor_boot。
+- **模块相容性**：`vendor_boot_b.img` 的模块 vermagic 为 `6.6.82-android15-8-maybe-dirty-4k`，内核是 `6.6.82-android15-8-g076ac12bde16-ab13715361-4k`；内核 `CONFIG_MODVERSIONS=y` 时 `same_magic()` 跳过版本号仅比 `SMP preempt mod_unload modversions aarch64`，且 `MODULE_SIG_FORCE=n`。静态核对：`module_layout` CRC `0x4e276f37` 与内核一致；选定集合的 `__versions` 符号 CRC 全部由内核或集合内模块提供（0 未解析）。`boot_b.img` 内核与 `boot_a_278.img` 逐字节相同，无需换内核。
+- **最小集合 53 个**（`ci/extract-vendor-modules.py`，DTB USB provider 图 + stock `modules.dep` 闭包）：`dwc3-msm`、`phy-msm-m31-eusb2`、`phy-msm-ssusb-qmp`、`eud`、`gcc-sun`、`clk-rpmh`、`tcsrcc-sun`、`qcom-pdc`、`qnoc-sun`、`icc-rpmh`、`rpmh-regulator`、`qcom_rpmh`、`cmd-db`、`qcom_aoss`、`arm_smmu`、`gdsc-regulator`、`pinctrl-sun`/`pinctrl-msm`、`qcom-scm`、`smem` 及其 `modules.dep` 闭包（共 4,425,528 B 原始 / gzip 约 0.99 MB；注：早先粗算的 55 个含仅调试用的 `debugcc-sun` 与 `clk-dummy`，已剔除）。
+- **本机生成与上传**（在 `foxshuoInstaller_v2/` 下）：
+  ```bash
+  python3 ci/extract-vendor-modules.py \
+    --vendor-boot "/Users/fox/吉米项目/小新GT13刷macOS/原厂备份/vendor_boot_b.img"
+  # 产物：
+  #   out/vendor-modules/                     53 个 .ko + modules.load（依赖优先序）+ MODULES.json + SHA256SUMS
+  #   out/tb378fc-vendor-modules.tar.zst      720,673 B
+  #   out/tb378fc-vendor-modules.tar.zst.sha256
+  #     sha256 08e8d925bcb7953a557dde7ebb4838f8927a0aef8c31751ea7f2d1373e196cb7
+  # 兜底：加 --all 打包 vendor ramdisk 里全部 322 个模块（30.5 MB 原始 / 7.3 MB gzip）
+  gh release upload private-inputs-2027-01 out/tb378fc-vendor-modules.tar.zst \
+    --repo <owner>/<private-repo> --clobber
+  ```
+  然后设置 Secret `VENDOR_MODULES_URL`（该附件直链）与 Variable `VENDOR_MODULES_SHA256`。本地直接构建可 `INSTALLER_MODULES_DIR=out/vendor-modules bash ci/build-installer.sh`（`build-installer.sh` 也会自动采用 `out/vendor-modules`）。`init` 优先按 `modules.load` 顺序 `insmod`、每条结果写 `/dev/kmsg`、失败不退出，并打印 `udc: ...`；无 `modules.load` 时退回最多 24 轮 insmod。提取出的 `.ko` 属原厂二进制，只能放在 `out/`（已 gitignore `*.ko`），脚本也会拒绝写入仓库 `out/` 以外的位置。
+
 ---
 
 ## 三、触发顺序（首次试跑）
@@ -207,6 +231,7 @@ bash ci/pack-build-extras.sh
 2. **私有输入与 Mac 包**：`STOCK_BOOT_A_URL` / `INSTALLER_KERNEL_URL` / `INSTALLER_DTB_URL` 缺失或链接过期 → `fetch-installer-inputs.sh` 会给出明确 `ERROR: ...`；若日志出现 `private GitHub Release assets need PRIVATE_ASSET_TOKEN`，说明 URL 指向私有 Release 但 token 未配或权限不足（需要私有资产仓库的 `Contents: read`）。默认路径下：
    - `DEVKIT_ARCHIVE_URL` 未配/归档缺少 SDK 或 `kdk/` 目录 → `devkit-extract-linux` 报 `DEVKIT_ARCHIVE_URL` 相关错误（不会自动跑去开 Mac runner）；归档内 `SDKSettings.json` 与 `pins/devkit.lock.toml` 不一致会直接 pin mismatch。
    - 未勾 `run_macos_jobs` 且未配 `MAC_BUNDLE_URL` → `build-prebuilt` 明确报 `macOS jobs were skipped and secrets.MAC_BUNDLE_URL is not set`；`MAC_BUNDLE_URL` 的 `SHA256SUMS` 校验失败/缺 `host-tools/darwin-*` 也会在 `out/mac-bundle` 步骤直接失败。
+   - 未配 `VENDOR_MODULES_URL` 且无 `INSTALLER_MODULES_DIR` → `fetch-installer-inputs.sh` 警告且 `installer.img` 会带 0 个模块（`build.json` `rootfs.modules=0`），真机不会出现 `/dev/ttyGS0`；外层 `VENDOR_MODULES_SHA256` 不匹配或内层 `SHA256SUMS` 不匹配会直接失败。
    - 未配 `BUILD_EXTRAS_URL` → `build-prebuilt` 明确报 `secrets.BUILD_EXTRAS_URL is not set`；归档缺 `apple/26C91/kernelcache.release.mac17j` / `vendor-fw/` / `SecParti.cfg` 或 `SHA256SUMS` 校验失败会在 `Build Kernel` 之前的 extras 步骤直接失败；若绕过步骤，`ci/build-prebuilt.sh` 也会在调 `tools/build prebuilt` 前按 `pins/kernel-build.lock.toml` 预检并给出同样可操作的报错。
    - `PRIVATE_ASSET_TOKEN`/`MAC_BUNDLE_URL`/`BUILD_EXTRAS_URL`/`DEVKIT_ARCHIVE_URL` 的 owner/repo/tag/asset 拼写错误同样会体现在下载失败日志中。`*_SHA256` 不匹配会立刻失败并删除文件。
 3. **`build-prebuilt` 与上游接口（已对齐）**：`ci/build-prebuilt.sh` 只调用真实存在的子命令 `FOXSHUO_ZHIYU_SOURCES_ONLY=1 python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"`（`--output`/`--dist` 在仓库外，默认 `${RUNNER_TEMP:-/tmp}/foxshuo-build/...`），不再调用不存在的 `drivers`，也不调用会触发 `collection()`（需要 Apple 13 GiB desktop kernelcache）的 `boot`/`wifi`/`rotate`。staging 路径逐字对应 `tools/build-support/prebuilt.py pack()`：`$BUILD/builder/out/k27/kernel.macho`、`$BUILD/{native-kexts,persistent-kexts}`、`$BUILD/graphics/{TurnipMetal.bundle,adreno-firmware,erhai-metal-probe}`、`$BUILD/{utilities,wifi,rotate,krunkit}/install`。
@@ -222,12 +247,13 @@ bash ci/pack-build-extras.sh
 
 ```bash
 cd stage4/foxshuoInstaller_v2
-python3 -m unittest discover -s tests -p "test_*.py"       # 265 tests：本机 264 pass / 0 fail / 1 skip（无 PyYAML）
+python3 -m unittest discover -s tests -p "test_*.py"       # 278 tests：本机 277 pass / 0 fail / 1 skip（无 PyYAML）
 python3 ci/compliance_check.py src resources ci pins installer-build
 bash -n ci/build-prebuilt.sh ci/build-installer.sh ci/stage-release.sh \
         ci/fetch-python-embed.sh ci/fetch-installer-sysroot.sh ci/fetch-installer-inputs.sh \
         ci/private_download.sh ci/devkit/extract-devkit.sh
 bash -n ci/build-host-tools.sh ci/build-mac-bundle.sh ci/pack-build-extras.sh ci/assemble-publish-repo.sh
+python3 ci/extract-vendor-modules.py --vendor-boot 原厂备份/vendor_boot_b.img   # 本机实跑：53 modules + tar.zst
 bash -n ci/devkit/extract-devkit.sh ci/devkit/verify-cache.sh
 python3 tests/check_install_cmd.py src/scripts/install.cmd
 python3 -m unittest tests.test_ci_tools -v                  # 含 mac bundle / devkit 归档 / 平台选择校验

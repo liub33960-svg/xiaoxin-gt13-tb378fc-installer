@@ -478,10 +478,12 @@ jobs:
           INSTALLER_KERNEL_URL: ${{ secrets.INSTALLER_KERNEL_URL }}
           INSTALLER_DTB_URL: ${{ secrets.INSTALLER_DTB_URL }}
           INSTALLER_VENDOR_BOOT_URL: ${{ secrets.INSTALLER_VENDOR_BOOT_URL }}
+          VENDOR_MODULES_URL: ${{ secrets.VENDOR_MODULES_URL }}
           STOCK_BOOT_A_URL: ${{ secrets.STOCK_BOOT_A_URL }}
           INSTALLER_KERNEL_SHA256: ${{ vars.INSTALLER_KERNEL_SHA256 }}
           INSTALLER_DTB_SHA256: ${{ vars.INSTALLER_DTB_SHA256 }}
           INSTALLER_VENDOR_BOOT_SHA256: ${{ vars.INSTALLER_VENDOR_BOOT_SHA256 }}
+          VENDOR_MODULES_SHA256: ${{ vars.VENDOR_MODULES_SHA256 }}
           STOCK_BOOT_A_SHA256: ${{ vars.STOCK_BOOT_A_SHA256 }}
           PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}
         run: bash ci/fetch-installer-inputs.sh

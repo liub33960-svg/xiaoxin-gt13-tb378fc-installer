@@ -13,7 +13,11 @@
 #
 # Environment: REPO_ROOT, DIST, INSTALLER_OUT, INSTALLER_KERNEL (hybrid|mainline),
 #              INSTALLER_SYSROOT, INSTALLER_KERNEL_IMAGE, INSTALLER_DTB, INSTALLER_VENDOR_BOOT,
-#              STOCK_BOOT_A, INSTALLER_ALLOW_NO_DTB, VERSION
+#              STOCK_BOOT_A, INSTALLER_ALLOW_NO_DTB, INSTALLER_MODULES_DIR, VERSION
+#              INSTALLER_MODULES_DIR  directory with the 53 vendor .ko (+ modules.load) built by
+#                                     ci/extract-vendor-modules.py; default out/vendor-modules when
+#                                     present (without modules the GKI kernel has no UDC driver and
+#                                     /dev/ttyGS0 never appears)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,6 +67,23 @@ else
 fi
 [ -n "${INSTALLER_ALLOW_NO_DTB:-}" ] && ARGS+=(--allow-no-dtb)
 
+# Vendor kernel modules (GKI kernel has CONFIG_USB_CONFIGFS_ACM=y but no built-in UDC driver:
+# dwc3-msm.ko + its clock/PHY/regulator/interconnect/IOMMU chain must ride in the initramfs).
+MODULES_DIR="${INSTALLER_MODULES_DIR:-}"
+if [ -z "$MODULES_DIR" ] && [ -d "$REPO_ROOT/out/vendor-modules" ]; then
+  MODULES_DIR="$REPO_ROOT/out/vendor-modules"
+fi
+if [ -n "$MODULES_DIR" ]; then
+  [ -d "$MODULES_DIR" ] || fail "INSTALLER_MODULES_DIR is not a directory: $MODULES_DIR"
+  ko_count="$(find "$MODULES_DIR" -maxdepth 1 -type f -name '*.ko' | wc -l | tr -d ' ')"
+  [ "$ko_count" -gt 0 ] || fail "no *.ko in INSTALLER_MODULES_DIR=$MODULES_DIR (run ci/extract-vendor-modules.py)"
+  [ -f "$MODULES_DIR/modules.load" ] || printf 'warning: %s has no modules.load; init will use multi-pass insmod\n' "$MODULES_DIR" >&2
+  ARGS+=(--modules "$MODULES_DIR")
+  log "ship $ko_count vendor kernel modules from $MODULES_DIR"
+else
+  printf 'warning: no vendor modules (INSTALLER_MODULES_DIR / out/vendor-modules missing): the GKI kernel has no UDC driver, /dev/ttyGS0 will NOT come up (run ci/extract-vendor-modules.py)\n' >&2
+fi
+
 log "build installer.img with installer-build/ (kernel mode: $INSTALLER_KERNEL)"
 python3 installer-build/build_installer.py "${ARGS[@]}"
 
@@ -73,7 +94,7 @@ log "installer.img size: $size bytes ($(awk -v s="$size" 'BEGIN{printf "%.2f", s
 [ "$size" -le "$MAX_BYTES" ] || fail "installer.img exceeds the 96 MiB budget ($size > $MAX_BYTES)"
 
 # The embedded SUMS recorded in build.json must be exactly the dist SUMS (minus installer.img).
-python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" <<'PY'
+python3 - "$INSTALLER_OUT/build.json" "$INSTALLER_OUT/prebuilt.sha256" "${MODULES_DIR:-}" <<'PY'
 import hashlib, json, sys
 meta = json.load(open(sys.argv[1]))
 if meta.get("boot_header") != "android-v2":
@@ -85,8 +106,13 @@ want = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest()
 got = meta.get("embedded_sums_sha256")
 if got != want:
     raise SystemExit(f"embedded SUMS mismatch: image has {got}, expected {want}")
+rootfs = meta.get("rootfs", {})
+modules = rootfs.get("modules", 0)
+if sys.argv[3] and modules <= 0:
+    raise SystemExit(f"--modules directory {sys.argv[3]!r} was given but build.json reports 0 modules")
 print(f"embedded SUMS verified (sha256={got[:16]}...), boot_header=android-v2, "
-      f"dtb_section={meta.get('dtb_section_bytes')} B")
+      f"dtb_section={meta.get('dtb_section_bytes')} B, rootfs.modules={modules}, "
+      f"rootfs.modules_load={rootfs.get('modules_load', 0)}")
 PY
 
 cp "$IMG" "$DIST/installer.img"

@@ -1,7 +1,7 @@
 # Phase 7 进展与说明（上线收口：installer-build + Windows python-embed + 设备探测 + CI 对齐）
 
 > 更新：2027-01-01 深夜　目录：`stage4/foxshuoInstaller_v2/`（未改动 `stage4/foxshuoInstaller/`、`voiddel_26c91/`、`原厂备份/`；未连接真机，无任何 fastboot 操作）
-> 验证：`python3 -m unittest discover -s tests -p "test_*.py"` → **265 tests OK（1 skipped：本机无 PyYAML），约 109 s**；`python3 ci/compliance_check.py src resources ci pins installer-build` 在存在 `__pycache__` 时 PASS。
+> 验证：`python3 -m unittest discover -s tests -p "test_*.py"` → **278 tests OK（1 skipped：本机无 PyYAML），约 107 s**；`python3 ci/compliance_check.py src resources ci pins installer-build` 在存在 `__pycache__` 时 PASS。
 > 首次 CI 试跑请直接看 [`docs/GITHUB_CI_FIRST_RUN.md`](GITHUB_CI_FIRST_RUN.md)。
 
 ## 1. 两个拍板决策的落地
@@ -34,6 +34,14 @@
 - `parse_vendor_boot(data)`：纯 Python 解析 `vendor_boot` v3/v4（`VNDRBOOT`，page 4096，header 2112/2128，提取 cmdline/vendor_ramdisk/dtb 段偏移）。
 - `extract_dtb_from_vendor_boot(data, socs=TB378FC_SOCS)`：遍历 dtb 段内串联的 FDT（本机 `vendor_boot_b.img` 有 15 棵：Kera/Sun/SunP/Tuna），按根节点 `qcom,msm-id` 选出 TB378FC 的 **SunP** 树（`[639,65536]`，`compatible=["qcom,sunp"]`），再用 `list_socs()` 把根 `qcom,msm-id` 改写为上游 `boards/zhiyu/board.toml [boot] socs` 的四组 `[[639,65536],[639,131072],[16777855,65536],[16777855,131072]]`（同 `boot-hook.py::list_socs`，ABL 才能在任意 TB378FC SoC 修订上接受这棵树）。本机实测：选中 index 7 `Qualcomm Technologies, Inc. SunP SoC`，归一化后 509,324 B。
 
+
+### 2.1c GKI vendor 模块（2027-01-02 真机第二次实测后新增，点亮 `/dev/ttyGS0`）
+
+- 真机 `fastboot boot installer.img`（boot v2 + `tb378fc.dtb`）不再回退原厂 Android，但停在 Lenovo Logo 且无 `/dev/cu.usbmodem*`。根因：`.278` GKI 内核内建 `USB_CONFIGFS_ACM`，但 UDC 驱动 `dwc3-msm.ko`（及 clock/PHY/regulator/interconnect/IOMMU 依赖）只在 `vendor_boot_b.img` 的 vendor ramdisk（322 个模块，`lib/modules`）。
+- 新增 `ci/extract-vendor-modules.py`：解析 `VNDRBOOT` → legacy LZ4 解 vendor ramdisk（优先 `lz4` CLI，内置纯 Python legacy 解码器兜底）→ newc cpio → 从 `vendor_boot_b.img` 的 SunP DTB 走 USB provider 图（`clocks/resets/power-domains/phys/usb-phy/extcon/interconnects/interrupts-extended/pinctrl-*/*-supply` + 祖先 provider + SoC base：`qcom,aoss-qmp`/`qcom,cmd-db`/`qcom,smem`/`qcom,sun-tlmm`），用模块 `of:` alias（+ `qcom,gdsc`→`gdsc-regulator`、`qcom,rpmh-{vrm,arc}-regulator`→`rpmh-regulator` 覆盖）匹配，再按 stock `modules.dep` 求闭包 → **53 个 `.ko`**（4,425,528 B；gzip ≈ 0.99 MB），拓扑序写入 `modules.load`，另写 `MODULES.json` + `SHA256SUMS` 与确定性 `tb378fc-vendor-modules.tar.zst`（720,673 B，sha256 `08e8d925…`）。`--all` 可改为全部 322 个模块（30.5 MB 原始）作兜底。脚本拒绝把 `.ko` 写到仓库 `out/` 之外。
+- `installer-build/build_installer.py`：`--modules DIR` 要求至少 1 个 `.ko`，校验并搬运 `modules.load` 到 `/lib/modules/`，`build.json` 记录 `rootfs.modules` 与 `rootfs.modules_load`。`installer-build/init`：优先按 `modules.load` 逐条 `insmod`（每条结果写 `/dev/kmsg`、失败不退出），否则 24 轮 multi-pass；加载后打印 `/sys/class/udc` 到 kmsg。`ci/build-installer.sh` 传 `--modules`（默认采用 `out/vendor-modules`）；`ci/fetch-installer-inputs.sh` 支持 `VENDOR_MODULES_URL`/`VENDOR_MODULES_SHA256`（解包 + 内层 `SHA256SUMS` 校验 → `INSTALLER_MODULES_DIR`）或本地 `INSTALLER_MODULES_DIR`；`prebuilt.yml` 的 `build-installer` 透传这两个变量。
+- 关键数据事实：`boot_b.img` 的内核与 `boot_a_278.img` 逐字节相同（36,456,960 B，`2238e47a…`）；`vendor_boot_b.img` 322 个模块 vermagic 均为 `6.6.82-android15-8-maybe-dirty-4k`，但 `CONFIG_MODVERSIONS=y` 下 `same_magic()` 跳过版本串，`module_layout` CRC `0x4e276f37` 与内核一致、选定集合符号 CRC 全部可由内核/集合内模块解析（0 未解析）→ 可直接 insmod。`vendor_b.img`（ext2，ZUXOS .169）不含任何 `.ko`；`init_boot_b.img` 仅有通用 init/snapuserd。
+
 ### 2.1b `installer-build/boot_v4.py` — Android boot v4（仅保留用于解析原厂 `boot_a_278.img`）
 
 - `build_prefix(kernel, ramdisk, cmdline=…, os_version=0, page_size=4096, signature_size=0)`：header 页（1584 B 头，`header_version=4`，`cmdline` 1536 B）+ kernel 页对齐 + ramdisk 页对齐。
@@ -54,12 +62,12 @@
 - **镜像合成与签名**：`boot_v2.build_boot_v2(...)` 生成 v2 payload（v2 没有 4 页 boot signature）→ `boot_pack.avb_add_hash_footer(payload, partition_size=boot_bytes, partition_name="boot", ...)`（纯 Python RSA-4096 / `SHA256_RSA4096`）→ 重新 `verify_installer()` 自检（AVB 校验、`parse_boot_v2(verify_id=True)`、header_version=2/header_size=1660、kernel 为 arm64 Image 且**不含追加 DTB**、dtb 段以 `d00dfeed` 开头、ramdisk 为 gzip、**解压 initramfs 查找嵌入的 PREBUILT-SHA256SUMS**、`<= 96 MiB` 硬上限）。超预算时报错会列出 header/kernel/ramdisk/dtb 段各项字节数与预算对比。
 - 预算与产物：`installer.img` 恰为 `boot_bytes`（默认 100,663,296 B = 96.00 MiB），同时写出 `build.json`（`boot_header="android-v2"`、`boot_header_size=1660`、各段 sha256/字节数、kernel/dtb 来源、`dtb_section_bytes`/`dtb_offset`、load addresses、cmdline、payload 字节数、嵌入 SUMS 的 sha256；**不写构建机绝对路径**，避免触发合规 BUILD-PATH）。同输入二次构建逐字节一致（有测试）。
 - **原厂 `.278` GKI 内核实测核对（从 `boot_a_278.img` 内嵌 IKCONFIG 解出）**：`CONFIG_BLK_DEV_INITRD=y`/`CONFIG_RD_GZIP=y`（`rdinit=/init` 可拉起 gzip initramfs）；`CONFIG_USB_CONFIGFS=y` + `CONFIG_USB_CONFIGFS_ACM=y` + `CONFIG_USB_F_ACM=y` + `CONFIG_USB_LIBCOMPOSITE=y`（configfs CDC-ACM gadget 编进内核）；**`CONFIG_DEVTMPFS=n`、`CONFIG_VT=n`、`CONFIG_FB=n`**（无 devtmpfs/无 tty0，`/dev` 需自己建、console 用 `ttynull`）；`CONFIG_USB_DWC3_QCOM=y` 只匹配 `qcom,dwc3`，而原厂 DTB 里 USB 节点 compatible 是 `qcom,dwc-usb3-msm`（驱动是 vendor_boot 的 `dwc3-msm.ko` 模块，且依赖 gcc-sun/clk-rpmh/rpmh-regulator/phy-msm-*-eusb2 等 vendor 模块）→ boot v2 启动后若未带入这些模块 `/sys/class/udc` 可能为空，需真机确认；`--modules DIR` 已可随 initramfs 带入 `.ko`，init 会多轮 `insmod` 解决顺序依赖。
-- 本机实测（合成 sysroot + 合成 arm64 kernel + 合成 DTB + 夹具 SUMS）：hybrid 路线 `--stock-boot-a` 可取 kernel；`installer.img` = 96.00 MiB、AVB 校验通过、boot v2 解析/`id` 校验通过、initramfs 内 foxshuo 模块齐全；`--vendor-boot` / `--extract-dtb-from-vendor-boot` 在真实 `原厂备份/vendor_boot_b.img` 上实测选出 SunP DTB（509,324 B，sha256 `0a02660e…`）；单测 29 项。
+- 本机实测（合成 sysroot + 合成 arm64 kernel + 合成 DTB + 夹具 SUMS）：hybrid 路线 `--stock-boot-a` 可取 kernel；`installer.img` = 96.00 MiB、AVB 校验通过、boot v2 解析/`id` 校验通过、initramfs 内 foxshuo 模块齐全；`--vendor-boot` / `--extract-dtb-from-vendor-boot` 在真实 `原厂备份/vendor_boot_b.img` 上实测选出 SunP DTB（509,324 B，sha256 `0a02660e…`）；单测 39 项（含 GKI vendor 模块打包 `--modules`/`modules.load` 与 `ci/extract-vendor-modules.py` 的 10 项）。
 
 ### 2.3 `installer-build/init`（busybox ash，PID 1）
 
 - 挂载 proc/sys；`devtmpfs` 挂载失败（原厂 GKI `CONFIG_DEVTMPFS=n`）时退回 `tmpfs /dev` 并 `mknod` 建 console/null/zero/full/random/urandom/kmsg/tty/ptmx；`/sys/class/tty/ttyGS0/dev` 出现后用 `mknod` 建 `/dev/ttyGS0`。启动时把 `/proc/cmdline` 打到 kmsg。
-- 如有 `/lib/modules/*.ko`：最多 6 轮 `insmod`（每轮加载上一轮失败的模块，解决无 `modules.dep` 时的依赖顺序），失败模块名打到 kmsg。
+- 如有 `/lib/modules/modules.load`（`ci/extract-vendor-modules.py` 生成的依赖优先序）：按顺序逐条 `insmod`，每条结果（ok/failed/missing）写入 `/dev/kmsg`，失败不退出；无 `modules.load` 时退回最多 24 轮 multi-pass `insmod`。加载后把 `/sys/class/udc` 列表打到 kmsg。
 - **USB CDC-ACM gadget**：configfs 建 `usb_gadget/foxshuo`（`idVendor=0x18d1`、`idProduct=0x4ee7` 可被环境变量覆盖，serial `TB378FC0000`）、`functions/acm.usb0` 绑到配置；先等 UDC 出现（最长 ~10 s，优先选名字含 `a600000` 的 `a600000.dwc3`，与 vendor_boot bootconfig 一致，否则取第一个）再写 `/sys/class/udc/.../UDC` → 等 `/dev/ttyGS0`（最长约 10 s，含 mknod 兜底）。
 - **设备探测**：`python3 -m foxshuo device-probe --env-file /run/board.env`，失败时把问题逐行打到 `/dev/kmsg`，但不中断（只要 DISK/BOOT_A 齐全就继续）；两者缺失则 `die` 打印缺失项并等待/落入救援 shell。
 - **拉事务代理**：`exec python3 -m foxshuo agent-serve --disk $DISK --boot-a $BOOT_A [--boot-b …] [--userdata-node …] [--serial …] --product TB378FC`；stdin/stdout 绑同一个 `/dev/ttyGS0` fd（`exec 3<>`），**stderr 只去 `/dev/kmsg`，绝不与 FSW1 线缆混流**。

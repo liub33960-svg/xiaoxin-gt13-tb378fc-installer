@@ -408,6 +408,10 @@ class BuildPrebuiltInterfaceTests(unittest.TestCase):
         code = "\n".join(self._code_lines())
         self.assertIn('python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"',
                       code)
+        # zhiyu builds run the upstream target in FOXSHUO_ZHIYU_SOURCES_ONLY=1 mode (commit 6fb2e69):
+        # it skips the OnePlus-only firmware/DTB/krunkit/upstream installer-build steps
+        self.assertIn('FOXSHUO_ZHIYU_SOURCES_ONLY=1 python3 tools/build prebuilt --inputs "$INPUTS" '
+                      '--output "$BUILD" --dist "$UPSTREAM_DIST"', code)
         # every other tools/build target must be absent (drivers does not exist; boot/wifi/rotate/
         # desktop/collection require Apple's 13 GiB desktop kernelcache)
         import re
@@ -420,6 +424,42 @@ class BuildPrebuiltInterfaceTests(unittest.TestCase):
             upstream = (self.UPSTREAM / "tools" / "build").read_text(encoding="utf-8")
             self.assertIn("'prebuilt'", upstream)
             self.assertIn("if args.target == 'prebuilt':", upstream)
+
+    def test_sources_only_mode_limits_archives_and_stages_optional_krunkit(self):
+        """FOXSHUO_ZHIYU_SOURCES_ONLY=1 emits only manifest + staged dirs; krunkit/probes are optional/dropped."""
+        code = "\n".join(self._code_lines())
+        # log reflects the reduced zhiyu source set (no krunkit/boot parts from upstream in this mode)
+        self.assertIn("tools/build prebuilt (zhiyu sources: kernel + KEXT objects + graphics/utilities/wifi/rotate)",
+                      code)
+        # full erhai-prebuilt-* archives are only required when reusing an existing build
+        self.assertIn(
+            'if [ "${PREBUILT_SKIP_BUILD:-0}" = "1" ]; then\n'
+            "  for archive in erhai-prebuilt-kernel.tar.zst erhai-prebuilt-userland.tar.zst \\\n"
+            "                 erhai-prebuilt-boot.tar.zst erhai-prebuilt-host-tools.tar.zst; do\n"
+            '    require "$UPSTREAM_DIST/$archive"\n'
+            "  done\n"
+            "fi",
+            code,
+        )
+        # requirement order: manifest always, archives only in PREBUILT_SKIP_BUILD=1 mode
+        manifest_at = code.index('require "$UPSTREAM_DIST/prebuilt-manifest.json"')
+        guard_at = code.index('if [ "${PREBUILT_SKIP_BUILD:-0}" = "1" ]; then\n  for archive')
+        archive_at = code.index('require "$UPSTREAM_DIST/$archive"')
+        self.assertLess(manifest_at, guard_at)
+        self.assertLess(guard_at, archive_at)
+        # krunkit/install from upstream is optional (may be absent); never `require`d
+        self.assertNotIn('require "$BUILD/krunkit/install"', code)
+        self.assertIn('if [ -d "$BUILD/krunkit/install" ]; then\n'
+                      '  mkdir -p "$STAGE/userland/krunkit/install"\n'
+                      '  cp -R "$BUILD/krunkit/install"/. "$STAGE/userland/krunkit/install/"\n'
+                      "fi", code)
+        # debug probes are dropped from the staged utilities (erhai-metal-probe is a separate product)
+        self.assertIn('rm -f "$STAGE/userland/utilities/install/usr/local/bin/erhai-bt-probe"', code)
+        self.assertIn('"$STAGE/userland/utilities/install/usr/local/bin/erhai-abi-probe"', code)
+        self.assertIn('require "$BUILD/graphics/erhai-metal-probe"', code)
+        # busybox-style stage dirs must not pre-create krunkit before the optional copy
+        self.assertNotIn('"$STAGE/userland/wifi/install" "$STAGE/userland/rotate/install" '
+                         '"$STAGE/userland/krunkit/install"', code)
 
     def test_staged_paths_match_prebuilt_py_pack_verbatim(self):
         code = "\n".join(self._code_lines())
@@ -521,7 +561,7 @@ class BuildPrebuiltInterfaceTests(unittest.TestCase):
         if not bash:
             self.skipTest("bash not available")
         for script in ("build-prebuilt.sh", "assemble-publish-repo.sh", "pack-build-extras.sh",
-                       "package_prebuilt.py"):
+                       "package_prebuilt.py", "extract-vendor-modules.py"):
             if script.endswith(".py"):
                 proc = subprocess.run([sys.executable, "-m", "py_compile", str(CI / script)],
                                       capture_output=True, text=True)
@@ -1300,6 +1340,35 @@ def _write(path: Path, text: str = "x\n", mode: int = 0o644) -> None:
     path.chmod(mode)
 
 
+def _fake_prebuilt_py() -> str:
+    """Minimal tools/build-support/prebuilt.py carrying the exact anchors the overlay patches."""
+    return (
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import runpy\n"
+        "\n"
+        "MANIFEST_NAME = 'prebuilt-manifest.json'\n"
+        "REPO = Path(__file__).resolve().parents[2]\n"
+        "\n"
+        "\n"
+        "def _ensure_source_products(output, inputs, build):\n"
+        "    versions = build['driver_versions']()\n"
+        "    build['ensure_driver_groups'](output, inputs, versions, versions, persistent=True)\n"
+        "    build['firmware'](output, inputs, esp=True)\n"
+        "    return versions\n"
+        "\n"
+        "\n"
+        "def pack(output, inputs, dist, build, *, build_missing=True):\n"
+        "    if build_missing:\n"
+        "        _ensure_source_products(output, inputs, build)\n"
+        "    dist.mkdir(parents=True, exist_ok=True)\n"
+        "    components = expected_components(build)\n"
+        "    return components\n"
+    )
+
+
 def _make_fake_source(root: Path) -> Path:
     src = root / "voiddel_26c91"
     files = {
@@ -1314,6 +1383,7 @@ def _make_fake_source(root: Path) -> Path:
             "    kdk_items = [('kdk', sources / 'out/x12377/kdk')]\n"
             "    kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None\n"
         ),
+        "tools/build-support/prebuilt.py": _fake_prebuilt_py(),
         "tools/installer-build": "#!/usr/bin/env python3\n# upstream installer builder kept for tools/build prebuilt\n",
         "boot/adt/board.dtb": "dtb\n",
         "drivers/board/zhiyu/StockFirmware.h": "// clean header\n",
@@ -1326,16 +1396,26 @@ def _make_fake_source(root: Path) -> Path:
         "LICENSES/MIT.txt": "MIT\n",
         "LICENSE": "license\n",
         "NOTICE": "notice\n",
+        # upstream .gitignore without a trailing newline: assembly must still add out/ on its own line
+        ".gitignore": "cache/\n__pycache__/",
         "kernel/config/desktop-kc-keep.txt": "symbol\n",
         "kernel/patches/xnu-12377.121.6/series": "sm8750\nplatform\n",
         "kernel/patches/xnu-12377.121.6/platform/armdt-options.patch": "--- a/x\n+++ b/x\n",
         "kernel/patches/xnu-12377.121.6/droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch":
             "--- a/gunyah-linux.mk\n+++ b/gunyah-linux.mk\n",
         "VERSION": "1.2.0\n",
+        # open-source UEFI firmware sources/patches (commit 06bb65f): must be copied
+        "firmware/boot-manager/ErhaiBootBridge.c": "// boot manager\n",
+        "firmware/boot-manager/unixnu-boot-manager.patch": "--- a/x\n+++ b/x\n",
+        "firmware/erhai/DiagnosticMemory.c.inc": "// diagnostic memory\n",
+        "firmware/erhai/uefi-erhai.patch": "--- a/x\n+++ b/x\n",
+        "firmware/diagnostic/Checkpoint.h": "// checkpoint\n",
+        "firmware/ufs-loader/EspVolume.c": "// ufs volume\n",
         "firmware/vendor/zhiyu/README.md": "# vendor firmware placeholder\n",
         # vendor firmware binaries that must NEVER be copied into the publish repo:
         "firmware/vendor/zhiyu/Adreno830/gen80000_zap.mbn": "BINARY",
         "firmware/vendor/zhiyu/WCN7860/regdb.bin": "BINARY",
+        "firmware/vendor/erhai/SecParti.cfg": "VENDOR-BYTE",
     }
     for rel, text in files.items():
         _write(src / rel, text)
@@ -1428,8 +1508,16 @@ class AssemblePublishRepoTests(unittest.TestCase):
                     "kernel/patches/xnu-12377.121.6/series",
                     "kernel/patches/xnu-12377.121.6/platform/armdt-options.patch",
                     "kernel/patches/xnu-12377.121.6/droidvm/0002-merge-our-port-diff-on-top-of-their-21-patches.patch",
-                    "firmware/vendor/zhiyu/README.md"):
+                    "firmware/vendor/zhiyu/README.md",
+                    # open-source UEFI firmware sources/patches (commit 06bb65f)
+                    "firmware/boot-manager/ErhaiBootBridge.c",
+                    "firmware/boot-manager/unixnu-boot-manager.patch",
+                    "firmware/erhai/DiagnosticMemory.c.inc",
+                    "firmware/erhai/uefi-erhai.patch",
+                    "firmware/diagnostic/Checkpoint.h",
+                    "firmware/ufs-loader/EspVolume.c"):
             self.assertTrue((out / rel).is_file(), rel)
+        self.assertIn("firmware/{boot-manager,erhai,diagnostic,ufs-loader} copied", proc.stdout)
         # upstream tools/installer-build is kept: tools/build prebuilt calls it
         self.assertIn("upstream installer builder kept",
                       (out / "tools" / "installer-build").read_text(encoding="utf-8"))
@@ -1440,11 +1528,56 @@ class AssemblePublishRepoTests(unittest.TestCase):
                       patched_build)
         self.assertNotIn("inputs / 'kdk'", (src / "tools" / "build").read_text(encoding="utf-8"))
         self.assertIn("tools/build patched in --out to reuse INPUTS/kdk/ headers", proc.stdout)
-        # vendor firmware binaries must never be copied
+        # the copied tools/build-support/prebuilt.py gains the FOXSHUO_ZHIYU_SOURCES_ONLY=1 branch
+        # (commit 6fb2e69) in both _ensure_source_products() and pack(); the source stays untouched
+        patched_prebuilt = (out / "tools" / "build-support" / "prebuilt.py").read_text(encoding="utf-8")
+        self.assertIn("if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':\n"
+                      "        build['graphics'](output, inputs)\n"
+                      "        runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))"
+                      "['artifacts'](output, inputs, build, development=False)\n"
+                      "        runpy.run_path(str(REPO / 'tools/build-support/wifi.py'))"
+                      "['artifacts'](output, inputs, build)\n"
+                      "        runpy.run_path(str(REPO / 'tools/build-support/rotate.py'))"
+                      "['artifacts'](output, inputs, build)\n"
+                      "        return\n"
+                      "    build['firmware'](output, inputs, esp=True)", patched_prebuilt)
+        self.assertIn("if os.environ.get('FOXSHUO_ZHIYU_SOURCES_ONLY') == '1':\n"
+                      "        dist.mkdir(parents=True, exist_ok=True)\n"
+                      "        (dist / MANIFEST_NAME).write_text("
+                      "json.dumps({'mode': 'zhiyu-sources-only'}, indent=2) + '\\n')\n"
+                      "        return\n"
+                      "    dist.mkdir(parents=True, exist_ok=True)", patched_prebuilt)
+        import ast
+        ast.parse(patched_prebuilt)  # patched file must remain valid Python
+        self.assertNotIn("FOXSHUO_ZHIYU_SOURCES_ONLY",
+                         (src / "tools/build-support/prebuilt.py").read_text(encoding="utf-8"))
+        self.assertIn("tools/build-support/prebuilt.py patched in --out", proc.stdout)
+        # .gitignore: keeps upstream entries, appends out/ (and private input ignores) on their own lines
+        gitignore = (out / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for line in ("cache/", "__pycache__/", "out/", "inputs/",
+                     "firmware/vendor/zhiyu/*", "!firmware/vendor/zhiyu/README.md"):
+            self.assertIn(line, gitignore, line)
+        self.assertEqual(gitignore.count("out/"), 1)
+        self.assertIn(".gitignore written with out/", proc.stdout)
+        # vendor firmware binaries must never be copied, only the open-source UEFI dirs are present
+        self.assertEqual((out / "firmware/vendor/zhiyu/README.md").read_text(encoding="utf-8"),
+                         "# vendor firmware placeholder\n")
+        self.assertEqual(sorted(p.relative_to(out / "firmware/vendor").as_posix()
+                                for p in (out / "firmware/vendor").rglob("*") if p.is_file()),
+                         ["zhiyu/README.md"])
         fw_files = sorted(p.relative_to(out).as_posix() for p in (out / "firmware").rglob("*") if p.is_file())
-        self.assertEqual(fw_files, ["firmware/vendor/zhiyu/README.md"])
+        self.assertEqual(fw_files, [
+            "firmware/boot-manager/ErhaiBootBridge.c",
+            "firmware/boot-manager/unixnu-boot-manager.patch",
+            "firmware/diagnostic/Checkpoint.h",
+            "firmware/erhai/DiagnosticMemory.c.inc",
+            "firmware/erhai/uefi-erhai.patch",
+            "firmware/ufs-loader/EspVolume.c",
+            "firmware/vendor/zhiyu/README.md",
+        ])
         self.assertEqual(list(out.rglob("*.mbn")), [])
         self.assertEqual(list(out.rglob("regdb.bin")), [])
+        self.assertEqual(list(out.rglob("SecParti.cfg")), [])
         # overlay + version + bento + apps
         self.assertTrue((out / "src/scripts/install.sh").is_file())
         self.assertTrue((out / ".github/workflows/prebuilt.yml").is_file())
@@ -1552,6 +1685,190 @@ class AssemblePublishRepoTests(unittest.TestCase):
         self.assertEqual((out / "firmware/vendor/zhiyu/README.md").read_text(encoding="utf-8"),
                          "# vendor firmware placeholder\n")
         self.assertIn("restored from git HEAD", proc.stdout)
+
+    def test_prebuilt_patch_transforms_real_upstream_copy_like_publish_repo(self):
+        """With the real upstream prebuilt.py the injected file must equal publish-installer-v2's."""
+        upstream = V2.parent / "voiddel_26c91" / "tools" / "build-support" / "prebuilt.py"
+        published = V2.parent / "publish-installer-v2" / "tools" / "build-support" / "prebuilt.py"
+        if not upstream.is_file():
+            self.skipTest("real upstream prebuilt.py not present")
+        src = _make_fake_source(self.tmp)
+        _write(src / "tools/build-support/prebuilt.py", upstream.read_text(encoding="utf-8"))
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-realprebuilt"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        patched = (out / "tools" / "build-support" / "prebuilt.py").read_text(encoding="utf-8")
+        self.assertEqual(patched.count("FOXSHUO_ZHIYU_SOURCES_ONLY"), 2)
+        self.assertIn("(dist / MANIFEST_NAME).write_text(json.dumps({'mode': 'zhiyu-sources-only'}, indent=2)",
+                      patched)
+        if published.is_file():
+            self.assertEqual(patched, published.read_text(encoding="utf-8"),
+                             "injected prebuilt.py must match publish-repo commit 6fb2e69 byte-for-byte")
+
+    def test_refuses_prebuilt_py_without_expected_anchor(self):
+        src = _make_fake_source(self.tmp)
+        broken = _fake_prebuilt_py().replace(
+            "    build['firmware'](output, inputs, esp=True)\n", "    build['firmware'](output, inputs)\n")
+        _write(src / "tools/build-support/prebuilt.py", broken)
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-noanchor"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("anchor found 0 times", proc.stderr)
+        self.assertIn("refusing to guess", proc.stderr)
+
+    def test_rejects_binary_firmware_under_firmware_tree(self):
+        src = _make_fake_source(self.tmp)
+        # a vendor-style binary smuggled into an otherwise allowed open-source firmware directory
+        _write(src / "firmware/boot-manager/generated/smuggled.mbn", "BINARY")
+        ov = _make_fake_overlay(self.tmp)
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-fwbin"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("binary firmware payloads", proc.stderr)
+        self.assertIn("smuggled.mbn", proc.stderr)
+
+    def test_overlay_gitignore_takes_precedence(self):
+        src = _make_fake_source(self.tmp)
+        ov = _make_fake_overlay(self.tmp)
+        _write(ov / ".gitignore", "out/\n.build/\n")
+        apps = _make_fake_apps(self.tmp)
+        bento = _make_bento(self.tmp)
+        out = self.tmp / "publish-gitignore"
+        proc = self._run("--source", src, "--out", out, "--overlay", ov,
+                         "--bento-dir", bento, "--apps-dir", apps)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = (out / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn(".build/", lines)
+        self.assertNotIn("cache/", lines, "overlay .gitignore wins over the upstream one")
+        for required in ("out/", "inputs/", "firmware/vendor/zhiyu/*", "!firmware/vendor/zhiyu/README.md"):
+            self.assertIn(required, lines)
+        self.assertEqual(lines.count("out/"), 1)
+
+
+def _make_modules_archive(tmp: Path, files: dict[str, bytes], *, inner_break: bool = False) -> Path:
+    """Create a tb378fc-vendor-modules.tar.zst (flat files + SHA256SUMS) for fetch-installer-inputs tests."""
+    files = dict(files)
+    sums = []
+    for name in sorted(files):
+        digest = hashlib.sha256(files[name]).hexdigest()
+        if inner_break and name.endswith(".ko"):
+            digest = "0" * 64
+        sums.append(f"{digest}  {name}")
+    files["SHA256SUMS"] = ("\n".join(sums) + "\n").encode()
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for name in sorted(files):
+            info = tarfile.TarInfo(name)
+            info.size = len(files[name])
+            info.mtime = 0
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(files[name]))
+    arc = tmp / "tb378fc-vendor-modules.tar.zst"
+    proc = subprocess.run(["zstd", "-q", "-f", "-o", str(arc)], input=raw.getvalue(), capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    return arc
+
+
+class VendorModulesWiringTests(unittest.TestCase):
+    """Vendor kernel modules (USB CDC-ACM chain): fetch script, build-installer.sh and workflow wiring."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_vendor_modules_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_scripts_and_workflow_expose_vendor_modules(self):
+        fetch = (CI / "fetch-installer-inputs.sh").read_text(encoding="utf-8")
+        build = (CI / "build-installer.sh").read_text(encoding="utf-8")
+        wf = (V2 / ".github" / "workflows" / "prebuilt.yml").read_text(encoding="utf-8")
+        inst = wf.split("  build-installer:")[1].split("  stage-release:")[0]
+        for needle in ("VENDOR_MODULES_URL", "VENDOR_MODULES_SHA256", "INSTALLER_MODULES_DIR",
+                       "vendor-modules.tar.zst", 'emit INSTALLER_MODULES_DIR "$MOD_DIR"',
+                       "SHA256SUMS", "zstd -dc", "vendor-modules"):
+            self.assertIn(needle, fetch, needle)
+        for needle in ("INSTALLER_MODULES_DIR", "out/vendor-modules", "--modules", 'ARGS+=(--modules "$MODULES_DIR")',
+                       "rootfs.modules", "modules.load"):
+            self.assertIn(needle, build, needle)
+        self.assertIn("VENDOR_MODULES_URL: ${{ secrets.VENDOR_MODULES_URL }}", inst)
+        self.assertIn("VENDOR_MODULES_SHA256: ${{ vars.VENDOR_MODULES_SHA256 }}", inst)
+        self.assertIn("PRIVATE_ASSET_TOKEN: ${{ secrets.PRIVATE_ASSET_TOKEN }}", inst)
+        self.assertLess(inst.index("VENDOR_MODULES_URL"), inst.index("run: bash ci/fetch-installer-inputs.sh"))
+
+    def test_fetch_extracts_vendor_modules_and_emits_env(self):
+        if not HAVE_ZSTD:
+            self.skipTest("zstd CLI not installed")
+        if not shutil.which("tar"):
+            self.skipTest("tar not installed")
+        arc = _make_modules_archive(self.tmp, {
+            "a.ko": b"\x7fELF module-a",
+            "b.ko": b"\x7fELF module-b",
+            "modules.load": b"# deps first\na.ko\nb.ko\n",
+            "MODULES.json": b'{"mode": "usb-minimal", "module_count": 2}\n',
+        })
+        boot_a = self.tmp / "fake_boot_a.img"
+        boot_a.write_bytes(b"BOOT")
+        out_dir = self.tmp / "inputs"
+        env_file = self.tmp / "github_env"
+        env = dict(os.environ, INSTALLER_INPUT_DIR=str(out_dir), STOCK_BOOT_A_URL=str(boot_a),
+                   VENDOR_MODULES_URL=str(arc),
+                   VENDOR_MODULES_SHA256=hashlib.sha256(arc.read_bytes()).hexdigest(),
+                   GITHUB_ENV=str(env_file), PRIVATE_ASSET_TOKEN="")
+        env.pop("INSTALLER_MODULES_DIR", None)
+        proc = subprocess.run(["bash", str(CI / "fetch-installer-inputs.sh")], env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("vendor modules verified: 2 .ko", proc.stdout)
+        mod_dir = out_dir / "vendor-modules"
+        self.assertEqual((mod_dir / "a.ko").read_bytes(), b"\x7fELF module-a")
+        self.assertEqual((mod_dir / "b.ko").read_bytes(), b"\x7fELF module-b")
+        self.assertEqual((mod_dir / "modules.load").read_bytes(), b"# deps first\na.ko\nb.ko\n")
+        env_text = env_file.read_text(encoding="utf-8")
+        self.assertIn(f"INSTALLER_MODULES_DIR={mod_dir}", env_text)
+
+    def test_fetch_rejects_tampered_inner_checksums_and_outer_sha(self):
+        if not HAVE_ZSTD:
+            self.skipTest("zstd CLI not installed")
+        boot_a = self.tmp / "fake_boot_a.img"
+        boot_a.write_bytes(b"BOOT")
+        # 1. outer VENDOR_MODULES_SHA256 mismatch
+        arc = _make_modules_archive(self.tmp, {
+            "a.ko": b"\x7fELF a", "modules.load": b"a.ko\n", "MODULES.json": b"{}\n",
+        })
+        env = dict(os.environ, INSTALLER_INPUT_DIR=str(self.tmp / "in1"), STOCK_BOOT_A_URL=str(boot_a),
+                   VENDOR_MODULES_URL=str(arc), VENDOR_MODULES_SHA256="0" * 64,
+                   GITHUB_ENV=str(self.tmp / "env1"), PRIVATE_ASSET_TOKEN="")
+        env.pop("INSTALLER_MODULES_DIR", None)
+        proc = subprocess.run(["bash", str(CI / "fetch-installer-inputs.sh")], env=env,
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("SHA-256 mismatch", proc.stderr)
+        # 2. inner SHA256SUMS mismatch
+        bad_tmp = self.tmp / "bad"
+        bad_tmp.mkdir()
+        bad = _make_modules_archive(bad_tmp, {
+            "a.ko": b"\x7fELF a", "modules.load": b"a.ko\n", "MODULES.json": b"{}\n",
+        }, inner_break=True)
+        env = dict(os.environ, INSTALLER_INPUT_DIR=str(self.tmp / "in2"), STOCK_BOOT_A_URL=str(boot_a),
+                   VENDOR_MODULES_URL=str(bad),
+                   VENDOR_MODULES_SHA256=hashlib.sha256(bad.read_bytes()).hexdigest(),
+                   GITHUB_ENV=str(self.tmp / "env2"), PRIVATE_ASSET_TOKEN="")
+        env.pop("INSTALLER_MODULES_DIR", None)
+        proc = subprocess.run(["bash", str(CI / "fetch-installer-inputs.sh")], env=env,
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("vendor module checksum mismatch for a.ko", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -318,14 +318,35 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
         shutil.copytree(ossl, root / "lib/aarch64-linux-gnu/ossl-modules", symlinks=False,
                         ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
 
-    # kernel modules (optional)
+    # kernel modules (optional): *.ko + optional deps-first modules.load (ci/extract-vendor-modules.py)
     module_count = 0
+    modules_load_count = 0
     if modules_dir:
-        if not Path(modules_dir).is_dir():
+        mdir = Path(modules_dir)
+        if not mdir.is_dir():
             raise BuildError(f"--modules directory not found: {modules_dir}")
-        for ko in sorted(Path(modules_dir).glob("*.ko")):
+        kos = sorted(mdir.glob("*.ko"))
+        if not kos:
+            raise BuildError(f"--modules directory has no *.ko files: {modules_dir}")
+        for ko in kos:
             _copy_file(ko, root / "lib/modules" / ko.name, 0o644)
             module_count += 1
+        load_file = mdir / "modules.load"
+        if load_file.is_file():
+            names: list[str] = []
+            for raw_line in load_file.read_text(encoding="utf-8").splitlines():
+                entry = raw_line.split("#", 1)[0].strip()
+                if not entry:
+                    continue
+                if not entry.endswith(".ko"):
+                    raise BuildError(f"modules.load entry is not a .ko file: {entry!r}")
+                if not (mdir / entry).is_file():
+                    raise BuildError(f"modules.load lists missing module: {entry}")
+                names.append(entry)
+            if not names:
+                raise BuildError(f"modules.load is empty: {load_file}")
+            _copy_file(load_file, root / "lib/modules/modules.load", 0o644)
+            modules_load_count = len(names)
 
     # the foxshuo core (pure stdlib) -> /opt/foxshuo/src/foxshuo (PYTHONPATH=/opt/foxshuo/src in init)
     shutil.copytree(foxshuo_src / "foxshuo", root / "opt/foxshuo/src/foxshuo", symlinks=False,
@@ -357,7 +378,7 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
 
     _copy_file(init_file, root / "init", 0o755)
 
-    return dict(libs=lib_count, modules=module_count,
+    return dict(libs=lib_count, modules=module_count, modules_load=modules_load_count,
                 stdlib_files=sum(1 for _ in (root / "usr/lib/python3.12").rglob("*.py")),
                 tools=sorted(t.name for t in tools.values()), sums_sha256=sums_sha)
 
@@ -558,7 +579,8 @@ def build_installer(args) -> dict:
         avb_partition_bytes=args.boot_bytes,
         embedded_sums_sha256=stage["sums_sha256"],
         foxshuo_version=FOXSHUO_VERSION, tools=stage["tools"],
-        rootfs=dict(libs=stage["libs"], modules=stage["modules"], stdlib_files=stage["stdlib_files"]),
+        rootfs=dict(libs=stage["libs"], modules=stage["modules"],
+                    modules_load=stage["modules_load"], stdlib_files=stage["stdlib_files"]),
     )
     (out / "build.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return summary

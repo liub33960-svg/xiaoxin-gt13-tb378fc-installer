@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import shutil
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -721,8 +724,16 @@ class InitScriptTests(unittest.TestCase):
                        # UDC wait + preference for the RSUS/SoC controller named by vendor_boot bootconfig
                        "wait_udc", "find_udc", "a600000", "/sys/class/udc", "/proc/cmdline"):
             self.assertIn(needle, self.text, needle)
-        # multi-pass insmod handles module dependencies without modules.dep ordering
-        self.assertIn('while [ -n "$pending" ] && [ "$pass" -le 6 ]', self.text)
+        # modules.load (deps-first order from ci/extract-vendor-modules.py) is preferred; every
+        # result is logged individually to /dev/kmsg and a failure never aborts; without modules.load
+        # the multi-pass fallback tries up to 24 passes
+        for needle in ('/lib/modules/modules.load', 'while IFS= read -r line',
+                       'insmod "$ko" 2>/dev/null', 'say "insmod $m: ok"', 'say "insmod $m: failed"',
+                       'say "modules.load: $mod_ok loaded, $mod_failed failed"',
+                       'say "insmod ${ko##*/}: failed"', 'while [ -n "$pending" ] && [ "$pass" -le 24 ]',
+                       'say "udc: ${udc_list:-<none>}"', "ls /sys/class/udc"):
+            self.assertIn(needle, self.text, needle)
+        self.assertLess(self.text.index("/lib/modules/modules.load"), self.text.index("start_gadget ||"))
         # busybox applets needed by the init script are linked in the rootfs
         self.assertIn("mknod", bi.APPLETS)
         self.assertIn("modprobe", bi.APPLETS)
@@ -747,6 +758,325 @@ class InitScriptTests(unittest.TestCase):
             proc = subprocess.run([sh, "-n", str(BUILD_DIR / "init")], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((BUILD_DIR / "init").stat().st_mode & 0o111, "init must be executable")
+
+
+class ModulesInImageTests(unittest.TestCase):
+    """--modules stages *.ko + modules.load into /lib/modules and build.json rootfs.modules."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_modules_img_"))
+        cls.sysroot = make_sysroot(cls.tmp / "sysroot")
+        cls.kernel_path = cls.tmp / "Image"
+        cls.kernel_path.write_bytes(make_kernel(20000))
+        cls.dtb_path = cls.tmp / "tb378fc.dtb"
+        cls.dtb_path.write_bytes(make_dtb(1024))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _args(self, modules_dir: Path, out: Path):
+        return bi.make_parser().parse_args([
+            "--sysroot", str(self.sysroot), "--kernel", str(self.kernel_path),
+            "--dtb", str(self.dtb_path), "--modules", str(modules_dir), "--out", str(out),
+            "--boot-bytes", str(16 * 1024 * 1024), "--kernel-source", "mainline",
+        ])
+
+    def test_modules_and_modules_load_are_embedded(self):
+        mdir = self.tmp / "mods_ok"
+        mdir.mkdir()
+        (mdir / "b.ko").write_bytes(b"\x7fELF module-b")
+        (mdir / "a.ko").write_bytes(b"\x7fELF module-a")
+        (mdir / "modules.load").write_text("# deps first\nb.ko\na.ko\n", encoding="utf-8")
+        out = self.tmp / "o_mods"
+        summary = bi.build_installer(self._args(mdir, out))
+        self.assertEqual(summary["rootfs"]["modules"], 2)
+        self.assertEqual(summary["rootfs"]["modules_load"], 2)
+        meta = json.loads((out / "build.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["rootfs"]["modules"], 2)
+        self.assertEqual(meta["rootfs"]["modules_load"], 2)
+        parsed = boot_v2.parse_boot_v2((out / "installer.img").read_bytes())
+        names = {e["name"]: e["data"] for e in parse_newc(gzip.decompress(parsed["ramdisk"]))}
+        self.assertEqual(names["lib/modules/a.ko"], b"\x7fELF module-a")
+        self.assertEqual(names["lib/modules/b.ko"], b"\x7fELF module-b")
+        self.assertIn(b"b.ko\na.ko", names["lib/modules/modules.load"])
+
+    def test_modules_dir_validation(self):
+        empty = self.tmp / "mods_empty"
+        empty.mkdir()
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.build_installer(self._args(empty, self.tmp / "o_empty"))
+        self.assertIn("no *.ko", str(ctx.exception))
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.build_installer(self._args(self.tmp / "does-not-exist", self.tmp / "o_missing_dir"))
+        self.assertIn("--modules directory not found", str(ctx.exception))
+        missing = self.tmp / "mods_missing"
+        missing.mkdir()
+        (missing / "a.ko").write_bytes(b"\x7fELF")
+        (missing / "modules.load").write_text("a.ko\ngone.ko\n", encoding="utf-8")
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.build_installer(self._args(missing, self.tmp / "o_missing_mod"))
+        self.assertIn("modules.load lists missing module: gone.ko", str(ctx.exception))
+        bad = self.tmp / "mods_badentry"
+        bad.mkdir()
+        (bad / "a.ko").write_bytes(b"\x7fELF")
+        (bad / "modules.load").write_text("a.ko\nnot-a-module.txt\n", encoding="utf-8")
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.build_installer(self._args(bad, self.tmp / "o_bad_entry"))
+        self.assertIn("modules.load entry is not a .ko file", str(ctx.exception))
+
+
+def _load_extractor():
+    path = V2 / "ci" / "extract-vendor-modules.py"
+    spec = importlib.util.spec_from_file_location("extract_vendor_modules", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _newc(files: dict[str, bytes]) -> bytes:
+    out = bytearray()
+
+    def add(name: str, data: bytes, mode: int) -> None:
+        nb = name.encode("utf-8") + b"\x00"
+        fields = [0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0]
+        out.extend(b"070701" + b"".join(f"{n:08x}".encode("ascii") for n in fields))
+        out.extend(nb)
+        out.extend(b"\x00" * ((-len(out)) % 4))
+        out.extend(data)
+        out.extend(b"\x00" * ((-len(out)) % 4))
+
+    for name in sorted(files):
+        add(name, files[name], 0o100644)
+    add("TRAILER!!!", b"", 0)
+    return bytes(out)
+
+
+def _tree_fdt(nodes: list[dict]) -> bytes:
+    """Build an FDT from a flat depth-first list of {name, props, children}.
+    Each entry: {"name": str, "props": {name: bytes}, "children": [...]} (nested)."""
+    sb = bytearray()
+    strings = bytearray()
+
+    def emit(node: dict) -> None:
+        sb.extend(struct.pack(">I", 1))
+        sb.extend(node["name"].encode() + b"\x00")
+        while len(sb) % 4:
+            sb.append(0)
+        for key, value in node.get("props", {}).items():
+            off = len(strings)
+            strings.extend(key.encode() + b"\x00")
+            sb.extend(struct.pack(">III", 3, len(value), off))
+            sb.extend(value)
+            while len(sb) % 4:
+                sb.append(0)
+        for child in node.get("children", []):
+            emit(child)
+        sb.extend(struct.pack(">I", 2))
+
+    emit({"name": "", "props": nodes[0].get("props", {}), "children": nodes[0].get("children", [])})
+    sb.extend(struct.pack(">I", 9))
+    rsv = b"\x00" * 16
+    off_struct = 40 + len(rsv)
+    off_strings = off_struct + len(sb)
+    total = off_strings + len(strings)
+    hdr = struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, 40, 17, 16, 0,
+                      len(strings), len(sb))
+    return hdr + rsv + bytes(sb) + bytes(strings)
+
+
+class VendorModulesExtractorTests(unittest.TestCase):
+    """ci/extract-vendor-modules.py: legacy LZ4 + cpio + DTB graph + modules.dep closure."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.x = _load_extractor()
+        cls.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_extract_mods_"))
+        usb = cls.tmp / "usb"
+        usb.mkdir()
+        # fake .ko files carrying just the modinfo strings the extractor reads
+        files = {
+            "lib/modules/usbmod.ko": b"\x7fELFusb alias=of:N*T*Cqcom,dwc-usb3-msm\x00",
+            "lib/modules/phy-msm-m31-eusb2.ko": b"\x7fELFphy alias=of:N*T*Cqcom,usb-m31-eusb2-phy\x00",
+            "lib/modules/gdsc-regulator.ko": b"\x7fELFgdsc no-of-alias\x00",
+            "lib/modules/dep1.ko": b"\x7fELFdep\x00",
+            "lib/modules/extra.ko": b"\x7fELFextra\x00",
+            "lib/modules/modules.dep": (
+                "/lib/modules/usbmod.ko: /lib/modules/dep1.ko\n"
+                "/lib/modules/phy-msm-m31-eusb2.ko:\n"
+                "/lib/modules/gdsc-regulator.ko: /lib/modules/dep1.ko\n"
+                "/lib/modules/dep1.ko:\n"
+                "/lib/modules/extra.ko:\n").encode(),
+            "lib/modules/modules.load": b"usbmod.ko\n",
+        }
+        cls.files = files
+        fdt = _tree_fdt([{
+            "props": {
+                "compatible": b"qcom,test\x00",
+                "model": b"Synthetic SoC\x00",
+                "qcom,msm-id": struct.pack(">II", 639, 65536),
+            },
+            "children": [{
+                "name": "soc",
+                "props": {},
+                "children": [
+                    {"name": "usb@a600000", "props": {
+                        "compatible": b"qcom,dwc-usb3-msm\x00",
+                        "phandle": struct.pack(">I", 1),
+                        "usb-phy": struct.pack(">I", 5),
+                        "USB3_GDSC-supply": struct.pack(">I", 7),
+                    }},
+                    {"name": "phy@88e3000", "props": {
+                        "compatible": b"qcom,usb-m31-eusb2-phy\x00",
+                        "phandle": struct.pack(">I", 5),
+                    }},
+                    {"name": "gdsc@139004", "props": {
+                        "compatible": b"qcom,gdsc\x00",
+                        "phandle": struct.pack(">I", 7),
+                    }},
+                ],
+            }],
+        }])
+        ramdisk = cls.x.lz4_compress_legacy_literals(_newc(files))
+        cls.vb = usb / "vendor_boot.img"
+        cls.vb.write_bytes(make_vendor_boot([fdt], vendor_ramdisk=ramdisk))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _run(self, *args):
+        return subprocess.run([sys.executable, str(V2 / "ci" / "extract-vendor-modules.py"), *args],
+                              capture_output=True, text=True)
+
+    def test_lz4_legacy_decoder(self):
+        payload = (b"070701" + bytes(range(256))) * 80
+        frame = self.x.lz4_compress_legacy_literals(payload, block_size=4096)
+        self.assertEqual(self.x.lz4_decompress_legacy(frame), payload)
+        # block with a back-reference: "abc" + match(offset=3, len=6) -> "abcabcabc"
+        block = bytes([0x32]) + b"abc" + bytes([3, 0])
+        self.assertEqual(self.x.lz4_block_decompress(block), b"abcabcabc")
+        with self.assertRaises(self.x.ExtractError):
+            self.x.lz4_block_decompress(bytes([0x12]) + b"a" + bytes([9, 0]))
+        with self.assertRaises(self.x.ExtractError):
+            self.x.lz4_decompress_legacy(b"notlz4")
+
+    def test_cpio_parser(self):
+        raw = _newc({"lib/modules/a.ko": b"AAA", "lib/modules/b.ko": b"BBBB"})
+        entries = self.x.parse_cpio_newc(raw)
+        self.assertEqual(entries["lib/modules/a.ko"], b"AAA")
+        self.assertEqual(entries["lib/modules/b.ko"], b"BBBB")
+        self.assertNotIn("TRAILER!!!", entries)
+
+    def test_minimal_extraction_from_synthetic_vendor_boot(self):
+        out = self.tmp / "out_min"
+        proc = self._run("--vendor-boot", str(self.vb), "--out", str(out), "--no-archive")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(sorted(p.name for p in out.glob("*.ko")),
+                         ["dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko"])
+        self.assertFalse((out / "extra.ko").exists())
+        load = [ln.strip() for ln in (out / "modules.load").read_text().splitlines()
+                if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(sorted(load), ["dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko"])
+        self.assertLess(load.index("dep1.ko"), load.index("usbmod.ko"))
+        self.assertLess(load.index("dep1.ko"), load.index("gdsc-regulator.ko"))
+        meta = json.loads((out / "MODULES.json").read_text())
+        self.assertEqual(meta["mode"], "usb-minimal")
+        self.assertEqual(meta["module_count"], 4)
+        self.assertEqual(meta["source"], "vendor_boot.img")
+        self.assertIn("qcom,dwc-usb3-msm", meta["provider_compatibles"])
+        self.assertIn("qcom,gdsc", meta["provider_compatibles"])
+        self.assertIn("qcom,usb-m31-eusb2-phy", meta["provider_compatibles"])
+        self.assertNotIn("/Users/", (out / "MODULES.json").read_text())
+        # SHA256SUMS covers every output file and verifies
+        sums = {}
+        for line in (out / "SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ", 1)
+            sums[name] = digest
+        self.assertEqual(set(sums), {"dep1.ko", "gdsc-regulator.ko", "phy-msm-m31-eusb2.ko", "usbmod.ko",
+                                     "modules.load", "MODULES.json"})
+        for name, digest in sums.items():
+            self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest, name)
+
+    def test_all_flag_ships_every_module(self):
+        out = self.tmp / "out_all"
+        proc = self._run("--vendor-boot", str(self.vb), "--out", str(out), "--all", "--no-archive")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(list(out.glob("*.ko"))), 5)
+        self.assertTrue((out / "extra.ko").is_file())
+        meta = json.loads((out / "MODULES.json").read_text())
+        self.assertEqual(meta["mode"], "all")
+        self.assertEqual(meta["module_count"], 5)
+        load = [ln.strip() for ln in (out / "modules.load").read_text().splitlines()
+                if ln.strip() and not ln.startswith("#")]
+        self.assertLess(load.index("dep1.ko"), load.index("usbmod.ko"))
+
+    def test_archive_is_deterministic_and_verified(self):
+        if not shutil.which("zstd"):
+            self.skipTest("zstd CLI not installed")
+        out = self.tmp / "out_arc"
+        arc = self.tmp / "arc" / "tb378fc-vendor-modules.tar.zst"
+        proc = self._run("--vendor-boot", str(self.vb), "--out", str(out), "--archive", str(arc))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(arc.is_file())
+        side = (arc.parent / (arc.name + ".sha256")).read_text().strip()
+        self.assertEqual(side.split()[0], hashlib.sha256(arc.read_bytes()).hexdigest())
+        proc2 = subprocess.run(["zstd", "-dc", str(arc)], capture_output=True)
+        self.assertEqual(proc2.returncode, 0)
+        with tarfile.open(fileobj=io.BytesIO(proc2.stdout)) as tf:
+            names = tf.getnames()
+        self.assertEqual(sorted(names), sorted(p.name for p in out.iterdir()))
+        # second run produces the same archive bytes (mtime 0, uid/gid 0, sorted members)
+        arc2 = self.tmp / "arc2" / "tb378fc-vendor-modules.tar.zst"
+        out2 = self.tmp / "out_arc2"
+        proc3 = self._run("--vendor-boot", str(self.vb), "--out", str(out2), "--archive", str(arc2))
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        self.assertEqual(arc.read_bytes(), arc2.read_bytes())
+
+    def test_refuses_out_inside_repo_outside_out_dir(self):
+        bad = V2 / "ci" / "forbidden-vendor-out"
+        proc = self._run("--vendor-boot", str(self.vb), "--out", str(bad), "--no-archive")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("never be committed", proc.stderr)
+        self.assertFalse(bad.exists())
+
+    def test_no_ko_files_are_committed_in_repo(self):
+        offenders = [str(p.relative_to(V2)) for p in V2.rglob("*.ko")
+                     if "out" not in p.relative_to(V2).parts]
+        self.assertEqual(offenders, [])
+
+    def test_real_vendor_boot_b_extracts_usb_chain(self):
+        real = V2.parents[1] / "原厂备份" / "vendor_boot_b.img"
+        if not real.is_file():
+            self.skipTest("local 原厂备份/vendor_boot_b.img not present")
+        out = self.tmp / "out_real"
+        proc = self._run("--vendor-boot", str(real), "--out", str(out), "--no-archive")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        meta = json.loads((out / "MODULES.json").read_text())
+        self.assertEqual(meta["mode"], "usb-minimal")
+        self.assertGreaterEqual(meta["module_count"], 50)
+        load = [ln.strip()[:-3] for ln in (out / "modules.load").read_text().splitlines()
+                if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(len(load), meta["module_count"])
+        for name in ("dwc3-msm", "phy-msm-m31-eusb2", "phy-msm-ssusb-qmp", "eud", "gcc-sun", "clk-rpmh",
+                     "qcom-pdc", "rpmh-regulator", "qcom_rpmh", "cmd-db", "pinctrl-sun", "pinctrl-msm",
+                     "tcsrcc-sun", "qnoc-sun", "icc-rpmh", "arm_smmu", "gdsc-regulator", "qcom-scm"):
+            self.assertIn(name, load)
+        for dropped in ("debugcc-sun", "clk-dummy", "camcc-sun", "dispcc-sun", "msm_drm"):
+            self.assertNotIn(dropped, load)
+        # dependencies from the real modules.dep always appear before their dependents
+        raw = self.x.decompress_vendor_ramdisk(boot_v2.parse_vendor_boot(real.read_bytes())["vendor_ramdisk"])
+        entries = self.x.parse_cpio_newc(raw)
+        deps = self.x.parse_modules_dep(entries["lib/modules/modules.dep"])
+        pos = {name: i for i, name in enumerate(load)}
+        for name in load:
+            for dep in deps.get(name, []):
+                if dep in pos:
+                    self.assertLess(pos[dep], pos[name], f"{dep} must load before {name}")
+        for line in (out / "SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ", 1)
+            self.assertEqual(hashlib.sha256((out / name).read_bytes()).hexdigest(), digest, name)
 
 
 if __name__ == "__main__":
