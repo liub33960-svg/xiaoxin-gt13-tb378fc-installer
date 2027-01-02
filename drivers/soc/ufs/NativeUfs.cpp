@@ -18,6 +18,7 @@
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include <sys/errno.h>
 
 #include "../../common/block-io/DiskIdentity.h"
@@ -41,6 +42,8 @@
 #include "Erhai.h"
 #include "../../../boot/guard/boot_guard.h"
 #include "UfsSleepClocks.h"
+#include "BootAPartition.h"
+#include "BootAInterface.h"
 #include "RootUnmap.h"
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
@@ -1024,6 +1027,44 @@ namespace {
 
 }
 
+// Pad local update: validate LUN 4's primary GPT and publish its single 96 MiB "boot_a" partition as writable. Anything else
+// (boot_b, a mis-sized boot_a, a duplicate, a broken GPT) leaves gAllowedBootA zero and every LUN 4 write refused.
+static bool findBootAPartition ()
+{
+  gAllowedBootA = {};
+  if (!gHost.ready) return false;
+  constexpr size_t kBootABufBytes = 65536;
+  uint8_t *buf = static_cast<uint8_t *> (IOMalloc (kBootABufBytes));
+  if (!buf) return false;
+  bool ok = false;
+  if (hostRead4k (kBootALun, 1, 1, buf) == kIOReturnSuccess && !memcmp (buf, "EFI PART", 8) &&
+      le32 (buf + 8) == 0x00010000U && le32 (buf + 20) == 0) {
+    const uint32_t headerBytes = le32 (buf + 12);
+    const uint64_t usableFirst = le64 (buf + 40), usableLast = le64 (buf + 48);
+    const uint64_t entriesLba = le64 (buf + 72);
+    const uint32_t count = le32 (buf + 80), entrySize = le32 (buf + 84);
+    const uint32_t entriesCrc = le32 (buf + 88);
+    const uint64_t entryBlocks = (uint64_t (count) * entrySize + 4095) / 4096;
+    if (headerBytes < 92 || headerBytes > 4096 || count == 0 || count > 128 || entrySize < 128 || entrySize > 512 ||
+        entriesLba < 2 || entriesLba > 64 || entryBlocks == 0 || entryBlocks * 4096 > kBootABufBytes ||
+        rootCrc32 (buf, headerBytes, true) != le32 (buf + 16) ||
+        usableFirst < entriesLba + entryBlocks || usableLast < usableFirst) {
+      // GPT rejected: no boot_a whitelist
+    } else if (hostRead4k (kBootALun, entriesLba, static_cast<uint32_t> (entryBlocks), buf) == kIOReturnSuccess &&
+               rootCrc32 (buf, size_t (count) * entrySize) == entriesCrc) {
+      BootAPartitionRange range = { 0, 0 };
+      if (bootAParseGptEntries (buf, count, entrySize, usableFirst, usableLast, &range)) {
+        gAllowedBootA = { range.first, range.last };
+        ok = true;
+        IOLog ("NativeUfs: LUN %u boot_a whitelist LBA %llu..%llu (%u blocks, %llu bytes)\n", kBootALun,
+               range.first, range.last, kBootABlocks, unsigned long long (kBootABytes));
+      }
+    }
+  }
+  IOFree (buf, kBootABufBytes);
+  return ok;
+}
+
 // Persistent Data uses the dedicated GPT partition.
 namespace {
 struct StoreGeometry {
@@ -1334,6 +1375,129 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
   return 1;
 }
 
+// Pad local update: the controlled LUN 4 "boot_a" accessors. Every call re-checks the published whitelist, so a failed GPT
+// validation or a zero gAllowedBootA refuses everything. Writes always use FUA and finish with SYNCHRONIZE CACHE on LUN 4.
+extern "C" int native_ufs_boot_a_info (uint32_t *lun, uint64_t *first, uint32_t *blocks)
+{
+  if (!gHost.ready || !bootAWriteAllowed ()) return 0;
+  if (lun) *lun = kBootALun;
+  if (first) *first = gAllowedBootA.first;
+  if (blocks) *blocks = kBootABlocks;
+  return 1;
+}
+
+extern "C" int native_ufs_boot_a_read (uint64_t relBlock, uint32_t blocks, void *dst)
+{
+  if (!gHost.ready || !dst || !bootAWriteAllowed () || !blocks || relBlock >= kBootABlocks ||
+      blocks > kBootABlocks - relBlock) return 0;
+  uint8_t *out = static_cast<uint8_t *> (dst);
+  while (blocks) {
+    const uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostRead4k (kBootALun, gAllowedBootA.first + relBlock, chunk, out) != kIOReturnSuccess) return 0;
+    out += size_t (chunk) * 4096;
+    relBlock += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_boot_a_write (uint64_t relBlock, uint32_t blocks, const void *src)
+{
+  if (!gHost.ready || !src || !bootAWriteAllowed () || !blocks || relBlock >= kBootABlocks ||
+      blocks > kBootABlocks - relBlock) return 0;
+  const uint8_t *in = static_cast<const uint8_t *> (src);
+  while (blocks) {
+    const uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostWrite4k (kBootALun, gAllowedBootA.first + relBlock, chunk, in, true) != kIOReturnSuccess) return 0;
+    in += size_t (chunk) * 4096;
+    relBlock += chunk;
+    blocks -= chunk;
+  }
+  return hostSyncCacheLun (kBootALun) == kIOReturnSuccess ? 1 : 0;
+}
+
+// machdep.foxshuo_boot_a (root only): one sysctl call carries a request in newptr and receives a response in oldptr. The
+// interface header (BootAInterface.h) is shared with userland foxshuo-boot-flash. Reads and writes are chunked by the caller
+// and each call is bounded to FOXSHUO_BOOT_A_MAX_XFER; WRITE requires FOXSHUO_BOOT_A_FLAG_FUA.
+static int sysctlFoxshuoBootA (struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (!req->newptr) return EINVAL;
+  if (!kauth_cred_issuser (kauth_cred_get ())) return EPERM;
+  struct foxshuo_boot_a_req request = {};
+  int err = SYSCTL_IN (req, &request, sizeof request);
+  if (err) return err;
+  if (request.magic != FOXSHUO_BOOT_A_MAGIC || request.version != FOXSHUO_BOOT_A_VERSION || request.reserved != 0) return EINVAL;
+  struct foxshuo_boot_a_req response = request;
+  response.status = 0;
+  response.total_bytes = FOXSHUO_BOOT_A_BYTES;
+  response.total_blocks = FOXSHUO_BOOT_A_BLOCKS;
+  response.block_size = FOXSHUO_BOOT_A_BLOCK_SIZE;
+  response.lun = FOXSHUO_BOOT_A_LUN;
+  uint32_t lun = FOXSHUO_BOOT_A_LUN;
+  uint64_t firstLba = 0;
+  uint32_t blocks = 0;
+  const bool present = native_ufs_boot_a_info (&lun, &firstLba, &blocks) != 0;
+  if (request.op == FOXSHUO_BOOT_A_OP_INFO) {
+    if (!present) response.status = ENODEV;
+    if (!req->oldptr) return SYSCTL_OUT (req, nullptr, sizeof response);
+    if (req->oldlen - req->oldidx < sizeof response) return ENOMEM;
+    return SYSCTL_OUT (req, &response, sizeof response);
+  }
+  if (request.op != FOXSHUO_BOOT_A_OP_READ && request.op != FOXSHUO_BOOT_A_OP_WRITE) return EINVAL;
+  if (!present) return ENODEV;
+  if (!request.length || (request.offset % FOXSHUO_BOOT_A_BLOCK_SIZE) != 0 ||
+      (request.length % FOXSHUO_BOOT_A_BLOCK_SIZE) != 0 || request.length > FOXSHUO_BOOT_A_MAX_XFER ||
+      request.offset > FOXSHUO_BOOT_A_BYTES - request.length) return EINVAL;
+  const uint32_t startBlock = request.offset / FOXSHUO_BOOT_A_BLOCK_SIZE;
+  const uint32_t countBlocks = request.length / FOXSHUO_BOOT_A_BLOCK_SIZE;
+  if (request.op == FOXSHUO_BOOT_A_OP_READ) {
+    if (request.flags != 0) return EINVAL;
+    const size_t outputBytes = sizeof response + request.length;
+    if (!req->oldptr) return SYSCTL_OUT (req, nullptr, outputBytes);
+    if (req->oldlen - req->oldidx < outputBytes) return ENOMEM;
+    uint8_t *data = static_cast<uint8_t *> (IOMalloc (request.length));
+    if (!data) return ENOMEM;
+    const bool ok = native_ufs_boot_a_read (startBlock, countBlocks, data) != 0;
+    if (!ok) {
+      IOFree (data, request.length);
+      return EIO;
+    }
+    err = SYSCTL_OUT (req, &response, sizeof response);
+    if (!err) err = SYSCTL_OUT (req, data, request.length);
+    IOFree (data, request.length);
+    return err;
+  }
+  if (request.flags != FOXSHUO_BOOT_A_FLAG_FUA) return EINVAL;
+  if (req->newlen < req->newidx || req->newlen - req->newidx < request.length) return EINVAL;
+  uint8_t *data = static_cast<uint8_t *> (IOMalloc (request.length));
+  if (!data) return ENOMEM;
+  err = SYSCTL_IN (req, data, request.length);
+  if (!err && !native_ufs_boot_a_write (startBlock, countBlocks, data)) err = EIO;
+  IOFree (data, request.length);
+  if (err) return err;
+  if (!req->oldptr) return 0;
+  if (req->oldlen - req->oldidx < sizeof response) return ENOMEM;
+  return SYSCTL_OUT (req, &response, sizeof response);
+}
+
+static struct sysctl_oid gFoxshuoBootAOid;
+static bool gFoxshuoBootAOidRegistered;
+static void registerFoxshuoBootASysctl (void)
+{
+  if (gFoxshuoBootAOidRegistered) return;
+  bzero (&gFoxshuoBootAOid, sizeof gFoxshuoBootAOid);
+  gFoxshuoBootAOid.oid_parent = &sysctl__machdep_children;
+  gFoxshuoBootAOid.oid_number = OID_AUTO;
+  gFoxshuoBootAOid.oid_kind = int (CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gFoxshuoBootAOid.oid_name = "foxshuo_boot_a";
+  gFoxshuoBootAOid.oid_handler = sysctlFoxshuoBootA;
+  gFoxshuoBootAOid.oid_fmt = "S,foxshuo_boot_a_req";
+  gFoxshuoBootAOid.oid_descr = "Root-only controlled LUN 4 boot_a read/write (Pad local update)";
+  gFoxshuoBootAOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid (&gFoxshuoBootAOid);
+  gFoxshuoBootAOidRegistered = true;
+}
+
 // The boot guard slots (boot/guard/boot_guard.h) in macos_nvram: 4096-byte LBAs on LUN 0, one per slot. Each returns 1 on success, 0
 // without the partition or on a transport error. A write stores the 64-byte record, then zeros, with forced unit access.
 static bool nvramSlot (uint32_t slot, uint64_t *lba)
@@ -1590,6 +1754,9 @@ bool NativeUfs::startRoot (IOService *provider)
   gAllowedData = layout.macos;
   gAllowedNvram = layout.nvram;
   gStoreGeometry = { layout.gptEntriesLba, layout.gptHeaderCrc, layout.gptEntriesCrc, layout.gptEntryCount };
+  if (!findBootAPartition ())
+    IOLog ("NativeUfs: LUN %u boot_a not published (no exact 96 MiB boot_a partition); Pad boot_a writes disabled\n", kBootALun);
+  registerFoxshuoBootASysctl ();
   if (!IOService::start (provider)) {
     rootFailure ("IOService start failed");
     return false;

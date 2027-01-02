@@ -549,7 +549,11 @@ jobs:
         with:
           name: release-dist
           path: out/dist
-      - name: Stage release bundle (install.sh, install.cmd, installer/foxshuo, python-embed)
+      - name: Stage release bundle (install.sh, install.cmd, installer/foxshuo, python-embed, Pad update assets)
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_SUMMARY: ${{ vars.RELEASE_SUMMARY || '' }}
         run: bash ci/stage-release.sh out/dist out/release
       - name: Upload release bundle
         uses: actions/upload-artifact@v4
@@ -571,13 +575,26 @@ jobs:
         with:
           name: release-bundle
           path: release
-      - name: Package user release archives (zip + tar.gz, preserving executable bits)
+      - name: Package user release archives + Pad update assets
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p out/release-archives
           cp release/PREBUILT-SHA256SUMS out/release-archives/PREBUILT-SHA256SUMS
+          # Mode C on-tablet assembly inputs: the four prebuilt archives + manifest + sums are standalone Release assets.
+          for prebuilt_asset in release/zhiyu-prebuilt-*.tar.zst release/prebuilt-manifest.json; do
+            [ -f "$prebuilt_asset" ] || { echo "ERROR: missing prebuilt asset $prebuilt_asset" >&2; exit 1; }
+            cp "$prebuilt_asset" out/release-archives/
+          done
+          # Lightweight Pad local-update assets are mirrored as standalone Release assets so the Pad can
+          # download + SHA-256 verify them directly (also embedded inside the full installer archives).
+          for pad_asset in pad-update-manifest.json foxshuoControl.app.zip foxshuoCamera.app.zip \
+                           ErhaiTouchKeyboard.tar.gz zhiyu-dsp.tar.gz foxshuo-defaults.tar.gz \
+                           foxshuo-pad-updater.tar.gz; do
+            [ -f "release/$pad_asset" ] || { echo "ERROR: missing Pad update asset release/$pad_asset" >&2; exit 1; }
+            cp "release/$pad_asset" "out/release-archives/$pad_asset"
+          done
           python3 - "$TAG" <<'PY'
           import os, sys, tarfile, zipfile
           from pathlib import Path

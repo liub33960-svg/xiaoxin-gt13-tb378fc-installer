@@ -20,6 +20,7 @@ echo "[1/3] Compiling foxshuoControl.app ($TARGET) ..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   "$SCRIPT_DIR/foxshuoControl.swift" \
   -framework AppKit -framework SwiftUI -framework CoreGraphics -framework IOKit \
+  -framework CryptoKit -framework UniformTypeIdentifiers -framework UserNotifications \
   -o "$APP/Contents/MacOS/foxshuoControl"
 
 if [[ -f "$ICON_SCRIPT" ]] && command -v iconutil >/dev/null 2>&1; then
@@ -47,8 +48,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>foxshuoControl</string>
     <key>CFBundleDisplayName</key><string>foxshuoControl</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.2.3</string>
-    <key>CFBundleVersion</key><string>123</string>
+    <key>CFBundleShortVersionString</key><string>2.0.0</string>
+    <key>CFBundleVersion</key><string>200</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>

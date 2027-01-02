@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# foxshuo-pad-update wrapper: run the bundled pure-Python Pad boot_a assembler with the bundled lz4 CLI.
+set -eu
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${FOXSHUO_PYTHON:-}" ]; then
+    py=$FOXSHUO_PYTHON
+else
+    py=
+    for candidate in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then py=$candidate; break; fi
+    done
+    if [ -z "$py" ]; then
+        echo "foxshuo-pad-update: python3 not found (set FOXSHUO_PYTHON or install Python 3)" >&2
+        exit 127
+    fi
+fi
+PATH="$dir/tools:$PATH"
+PYTHONPATH="$dir${PYTHONPATH:+:$PYTHONPATH}"
+export PATH PYTHONPATH
+exec "$py" -m foxshuo.pad_update "$@"

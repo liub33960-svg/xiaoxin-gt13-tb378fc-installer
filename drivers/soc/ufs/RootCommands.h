@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeUfs/RootCommands.h
+#include "BootAPartition.h"
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
@@ -93,6 +94,20 @@ struct PartitionRange {
 static PartitionRange gAllowedData;
 // The macos_nvram partition (the boot guard counters), found with it; zero without one.
 static PartitionRange gAllowedNvram;
+// The Pad local-update whitelist: the one LUN 4 GPT partition named "boot_a" of exactly 96 MiB (24,576 blocks). Published only
+// after LUN 4's primary GPT has been validated; zero (and every write refused) otherwise. boot_b and all other partitions are
+// never writable.
+static PartitionRange gAllowedBootA;
+static bool bootAWriteAllowed ()
+{
+  const BootAPartitionRange range = { gAllowedBootA.first, gAllowedBootA.last };
+  return bootARangeValid (range);
+}
+static bool bootAWriteContains (uint64_t lba, uint32_t blocks)
+{
+  const BootAPartitionRange range = { gAllowedBootA.first, gAllowedBootA.last };
+  return bootAContains (range, lba, blocks);
+}
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
 static uint64_t gStoreUnmapFloor;
@@ -107,10 +122,10 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   if (direction == 1 || (slot.ucd[0] == 1 && (slot.ucd[16] == 0x2a || slot.ucd[16] == 0x42))) {
 #if NATIVE_UFS_DATA_WRITES
     const uint8_t *cdb = slot.ucd + 16;
-    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || slot.ucd[2] != 0 || direction != 1)
+    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || (slot.ucd[2] != 0 && slot.ucd[2] != kBootALun) || direction != 1)
       return kIOReturnNotWritable;
     if (cdb[0] == 0x42) {
-      if (storeMode () != 2) return kIOReturnNotWritable;
+      if (slot.ucd[2] != 0 || storeMode () != 2) return kIOReturnNotWritable;
       // UNMAP (RootUnmap.h): its blocks are named in the parameter list, which is sent from the slot's data area (never a caller's
       // pages: what is checked here is what the controller sends), and they must lie in the window's page area.
       uint64_t lba = 0;
@@ -123,10 +138,17 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
       const uint64_t lba = (uint32_t (cdb[2]) << 24) | (uint32_t (cdb[3]) << 16) |
                            (uint32_t (cdb[4]) << 8) | cdb[5];
       const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
-      const bool store = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
-                         lba - gStoreRegionFirst < gStoreRegionBlocks &&
-                         blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
-      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || (!store && !gAllowedNvram.contains (lba, blocks)))
+      bool allowed = false;
+      if (slot.ucd[2] == 0) {
+        const bool store = storeMode () == 2 && gAllowedData.contains (lba, blocks) && lba >= gStoreRegionFirst &&
+                           lba - gStoreRegionFirst < gStoreRegionBlocks &&
+                           blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst);
+        allowed = store || gAllowedNvram.contains (lba, blocks);
+      } else {
+        // Pad local update: WRITE(10) on LUN 4 is allowed only for the exact 96 MiB "boot_a" partition, with forced unit access.
+        allowed = cdb[0] == 0x2a && (cdb[1] & 0x08) && bootAWriteAllowed () && bootAWriteContains (lba, blocks);
+      }
+      if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !allowed)
         return kIOReturnNotWritable;
     }
 #else
@@ -614,7 +636,8 @@ static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint6
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
-// WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+// WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0 or LUN 4. LUN 0 writes must lie inside one open window or
+// macos_nvram; LUN 4 writes are confined to the whitelisted 96 MiB "boot_a" partition and always use FUA.
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = true, bool *liveOut = nullptr)
 {
   if (liveOut) *liveOut = false;
@@ -622,10 +645,14 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   (void) lun; (void) lba; (void) blocks; (void) src; (void) fua;
   return kIOReturnNotWritable;
 #else
-  if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
-      (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks))) {
+  const bool bootA = lun == kBootALun;
+  if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 ||
+      (lun != 0 && !bootA) ||
+      (bootA ? (!fua || !bootAWriteContains (lba, blocks)) :
+               (!gAllowedData.contains (lba, blocks) && !gAllowedNvram.contains (lba, blocks)))) {
     return kIOReturnBadArgument;
   }
+  if (bootA) fua = true;
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   UfsPrd *prd = gSlotPrds[slot.index];
@@ -647,7 +674,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, &live);
+    status = hostScsiDir (slot, lun, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
   if (live && prds && liveOut) *liveOut = true;
@@ -656,8 +683,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
 #endif
 }
 
-// SYNCHRONIZE CACHE(10) for LUN 0 on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
-static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs)
+// SYNCHRONIZE CACHE(10) for LUN `lun` on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
+static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs, uint8_t lun = 0)
 {
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
@@ -665,7 +692,7 @@ static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTi
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, 0, cdb, 10, 0, 0, timeoutUs, &scsi, nullptr, 0, &live);
+    status = hostScsiDir (slot, lun, cdb, 10, 0, 0, timeoutUs, &scsi, nullptr, 0, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
   return status;
@@ -677,6 +704,16 @@ static IOReturn hostSyncCache (void)
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
   const IOReturn status = hostSyncOn (slot);
+  hostSlotGive (slot, pooled);
+  return status;
+}
+
+static IOReturn hostSyncCacheLun (uint8_t lun)
+{
+  if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  const IOReturn status = hostSyncOn (slot, kUfsScsiTimeoutUs, lun);
   hostSlotGive (slot, pooled);
   return status;
 }

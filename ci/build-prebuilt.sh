@@ -240,6 +240,16 @@ for p in linux-x86_64 darwin-arm64 darwin-x86_64; do
     log "host-tools optional platform not provided: $p"
   fi
 done
+# Pad local boot_a updater: pure-Python foxshuo modules + minimal upstream tree + darwin-arm64 lz4 CLI.
+# It ships both as userland/pad-updater/ (packaged as the standalone foxshuo-pad-updater Release asset)
+# and inside the installed Project image at /usr/local/libexec/foxshuo-pad-update/.
+PAD_LZ4="$HOST_TOOLS_DIR/darwin-arm64/lz4"
+[ -f "$PAD_LZ4" ] || fail "missing darwin-arm64 lz4 CLI: $PAD_LZ4 (host-tools darwin-arm64 is required for the Pad updater)"
+log "stage: pad-updater (foxshuo-pad-update + lz4)"
+python3 ci/stage_pad_updater.py --repo "$REPO_ROOT" --out "$STAGE/userland/pad-updater" --lz4 "$PAD_LZ4"
+mkdir -p "$STAGE/userland/utilities/install/usr/local/libexec"
+rm -rf "$STAGE/userland/utilities/install/usr/local/libexec/foxshuo-pad-update"
+cp -R "$STAGE/userland/pad-updater" "$STAGE/userland/utilities/install/usr/local/libexec/foxshuo-pad-update"
 # config + board facts the installer needs at link time (plain TOML, no closed-source data)
 mkdir -p "$STAGE/userland/config"
 cp "$REPO_ROOT/resources/boards/tb378fc.toml" "$STAGE/userland/config/board.tb378fc.toml"

@@ -8,6 +8,9 @@
 #     installer/foxshuo/*.py                               (shared pure-stdlib core, all platforms)
 #     python-embed/                                        (pinned official embeddable Python, Windows)
 #     udev/70-foxshuo-tb378fc.rules                        (Linux serial permissions)
+#     pad-update-manifest.json, foxshuoControl.app.zip, foxshuoCamera.app.zip,  (lightweight Pad local-update
+#     ErhaiTouchKeyboard.tar.gz, zhiyu-dsp.tar.gz, foxshuo-defaults.tar.gz,     assets, also standalone Release assets)
+#     foxshuo-pad-updater.tar.gz
 #
 # Usage: bash ci/stage-release.sh [DIST_DIR] [RELEASE_DIR]
 set -euo pipefail
@@ -56,6 +59,30 @@ log "copy Linux udev rule"
 mkdir -p "$RELEASE/udev"
 cp resources/udev/70-foxshuo-tb378fc.rules "$RELEASE/udev/"
 
+log "build Pad local-update packages + manifest"
+pad_version="${RELEASE_VERSION:-}"
+if [ -z "$pad_version" ] && [ -f "$REPO_ROOT/VERSION" ]; then
+  pad_version="$(tr -d '\r\n' < "$REPO_ROOT/VERSION")"
+fi
+pad_tag="${RELEASE_TAG:-${GITHUB_REF_NAME:-}}"
+pad_args=(--dist "$DIST" --release "$RELEASE" --repo "$REPO_ROOT" --version "$pad_version" --tag "$pad_tag")
+pad_commit="${RELEASE_COMMIT:-${GITHUB_SHA:-}}"
+if [ -n "$pad_commit" ]; then
+  pad_args+=(--commit "$pad_commit")
+fi
+if [ -n "${PAD_UPDATE_PUBLISHED_AT:-}" ]; then
+  pad_args+=(--published-at "$PAD_UPDATE_PUBLISHED_AT")
+elif [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+  pad_args+=(--published-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+fi
+if [ -n "${RELEASE_SUMMARY:-}" ]; then
+  pad_args+=(--summary "$RELEASE_SUMMARY")
+fi
+if [ -n "${PAD_UPDATER_LZ4:-}" ]; then
+  pad_args+=(--lz4 "$PAD_UPDATER_LZ4")
+fi
+python3 ci/pad_update.py build "${pad_args[@]}"
+
 log "fetch + verify + unpack bundled python-embed (Windows)"
 bash ci/fetch-python-embed.sh "$RELEASE"
 
@@ -78,6 +105,16 @@ PY
 
 [ ! -e "$RELEASE/foxshuo-backup" ] || fail "release dir contains stray foxshuo-backup"
 [ -z "$(find "$RELEASE" -name '__pycache__' -print -quit)" ] || fail "release dir contains __pycache__"
+for pad_asset in pad-update-manifest.json foxshuoControl.app.zip foxshuoCamera.app.zip \
+                 ErhaiTouchKeyboard.tar.gz zhiyu-dsp.tar.gz foxshuo-defaults.tar.gz \
+                 foxshuo-pad-updater.tar.gz; do
+  [ -f "$RELEASE/$pad_asset" ] || fail "missing Pad update asset: $pad_asset"
+done
+for prebuilt_asset in zhiyu-prebuilt-kernel.tar.zst zhiyu-prebuilt-kexts.tar.zst \
+                      zhiyu-prebuilt-userland.tar.zst zhiyu-prebuilt-boot.tar.zst \
+                      PREBUILT-SHA256SUMS prebuilt-manifest.json; do
+  [ -f "$RELEASE/$prebuilt_asset" ] || fail "missing Mode C / prebuilt release asset: $prebuilt_asset"
+done
 
 log "compliance gate on release bundle"
 python3 ci/compliance_check.py "$RELEASE"

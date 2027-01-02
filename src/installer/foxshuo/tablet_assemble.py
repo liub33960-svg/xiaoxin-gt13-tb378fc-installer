@@ -135,8 +135,9 @@ def verify_and_unpack_prebuilts(prebuilt_dir: Path, unpack_dir: Path, *,
     packages = manifest.get("packages", {})
 
     zstd = shutil.which("zstd")
-    if not zstd:
-        raise AssembleError("zstd CLI is required to unpack prebuilt archives")
+    tar_cli = shutil.which("tar")
+    if not zstd and not tar_cli:
+        raise AssembleError("zstd CLI (or macOS bsdtar with zstd support) is required to unpack prebuilt archives")
 
     dirs: dict[str, Path] = {}
     for role in PREBUILT_ARCHIVE_ROLES:
@@ -153,19 +154,35 @@ def verify_and_unpack_prebuilts(prebuilt_dir: Path, unpack_dir: Path, *,
         dest = unpack_dir / role
         shutil.rmtree(dest, ignore_errors=True)
         dest.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.Popen([zstd, "-dc", str(archive)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
-                _safe_extract_tar_stream(tf, dest)
-        finally:
-            if proc.stdout:
-                proc.stdout.close()
-            stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-            if proc.stderr:
-                proc.stderr.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise AssembleError(f"zstd extract failed for {filename}: {stderr.strip()}")
+        if zstd:
+            proc = subprocess.Popen([zstd, "-dc", str(archive)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
+                    _safe_extract_tar_stream(tf, dest)
+            finally:
+                if proc.stdout:
+                    proc.stdout.close()
+                stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+                if proc.stderr:
+                    proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0:
+                    raise AssembleError(f"zstd extract failed for {filename}: {stderr.strip()}")
+        else:
+            # macOS bsdtar reads zstd-compressed tar streams natively (no zstd CLI needed on the Pad).
+            listing = subprocess.run([tar_cli, "-tf", str(archive)], capture_output=True, text=True)
+            if listing.returncode != 0:
+                raise AssembleError(f"tar list failed for {filename}: {listing.stderr.strip()}")
+            for name in listing.stdout.splitlines():
+                p = PurePosixPath(name)
+                if p.is_absolute() or ".." in p.parts:
+                    raise AssembleError(f"unsafe path in prebuilt archive: {name!r}")
+            extracted = subprocess.run(
+                [tar_cli, "-xf", str(archive), "-C", str(dest), "--no-same-owner", "--no-same-permissions"],
+                capture_output=True, text=True,
+            )
+            if extracted.returncode != 0:
+                raise AssembleError(f"tar extract failed for {filename}: {extracted.stderr.strip()}")
         dirs[role] = dest
     return manifest, dirs
 

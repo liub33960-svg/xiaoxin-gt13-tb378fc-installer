@@ -18,7 +18,8 @@ PROJECT = Path(__file__).resolve().parents[2]
 BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
-            'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
+            'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/bin/foxshuo-boot-flash',
+            'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/erhai-osk', 'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard',
             'usr/local/libexec/erhai-panel-rate', 'usr/local/libexec/erhai-cover', 'usr/local/libexec/erhai-thermald',
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
@@ -61,7 +62,8 @@ def install_entries(directory, development=False):
         rel = p.relative_to(directory).as_posix()
         if not development and rel in DEV_BINARIES:
             continue
-        entries.append((p, 0o755 if rel in executables else 0o644))
+        pad_exec = rel.startswith('usr/local/libexec/foxshuo-pad-update/') and (p.stat().st_mode & 0o111)
+        entries.append((p, 0o755 if (rel in executables or pad_exec) else 0o644))
     return entries
 
 
@@ -117,6 +119,11 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
+        PROJECT / 'drivers/soc/ufs/foxshuo-boot-flash.c',
+        PROJECT / 'drivers/soc/ufs/BootAInterface.h',
+        PROJECT / 'drivers/soc/ufs/BootAPartition.h',
+        PROJECT / 'userland/pad-updater',
+        PROJECT / 'ci/stage_pad_updater.py',
         *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service', 'aop-audio-plugin')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
@@ -202,6 +209,18 @@ def _container_compile():
     abi_bin.chmod(0o755)
     subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    flash_src = PROJECT / 'drivers/soc/ufs/foxshuo-boot-flash.c'
+    flash_obj = work / 'foxshuo-boot-flash.o'
+    flash_bin = root / 'usr/local/bin/foxshuo-boot-flash'
+    flash_bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                    '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
+                    '-I', flash_src.parent, '-c', flash_src, '-o', flash_obj], check=True)
+    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                    '-syslibroot', sdk, '-o', flash_bin, flash_obj, '-lSystem'], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
+                    'org.foxshuo.boot-flash', flash_bin], check=True)
+    flash_bin.chmod(0o755)
 
 
 def artifacts(output, inputs, build, development=False):

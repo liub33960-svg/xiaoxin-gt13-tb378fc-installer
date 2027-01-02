@@ -6,31 +6,96 @@
 # seeds: a job that is loaded but cannot start keeps its clients waiting on its services instead of failing their lookups. The
 # list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again. The
 # preferences of the system in the image's system-settings are kept as well.
+#
+# Components may also be updated locally on the Pad's Data volume (Pad local update, e.g. a new foxshuoControl.app in
+# /Applications, a new ErhaiTouchKeyboard.app in /Library/Input Methods or a new zhiyu-dsp in /usr/local/bin). A real file or
+# directory at a relocated path, a link that no longer points into the project image, or the marker directory
+# /private/var/db/foxshuo-local-overrides all mean the local copy wins: a later boot must never replace it with the read-only
+# /opt/erhai copy, and must never run ln -sfn against a real directory (which would create a nested link inside it).
 set -u
 list=${1:-/opt/erhai/share/relocated}
 root=${2:-}
 jobs=/opt/erhai/share/disabled-jobs
 settings=/opt/erhai/share/system-settings
 applied=/private/var/db/erhai-disabled-jobs
+marker=/private/var/db/foxshuo-local-overrides
+[ -z "$root" ] || marker=$root$marker
+# A Pad local default-config update (foxshuo-defaults.tar.gz) may place the settings list in the override store.
+[ -f "$marker/system-settings" ] && settings=$marker/system-settings
 tab=$(printf '\t')
 # External printf avoids macOS /bin/sh (bash 3.2) buffering failed stdout writes into later > file or $(...).
 say() { /usr/bin/printf 'project-links: %s\n' "$*"; }
+# A per-component marker under $marker/: the component's basename (foxshuoControl.app), its short name (foxshuoControl) or
+# its relocated path (Applications/foxshuoControl.app). The updater writes one when it installs a real local component.
+component_marked() {
+    [ -d "$marker" ] || return 1
+    base=${1##*/}
+    short=${base%.app}
+    for name in "$base" "$short" "$1"; do
+        [ -n "$name" ] || continue
+        if [ -e "$marker/$name" ] || [ -L "$marker/$name" ]; then return 0; fi
+    done
+    return 1
+}
+protected=
+if [ -e "$marker" ] || [ -L "$marker" ]; then
+    if [ ! -d "$marker" ] || [ -z "$(/bin/ls -A "$marker" 2>/dev/null)" ]; then
+        # A marker file/symlink or an empty marker directory: keep every existing entry, only fill in missing links.
+        protected=1
+        say "local overrides marker $marker present; keeping existing installed files and links"
+    else
+        say "local overrides directory $marker present; keeping marked components"
+    fi
+fi
 while IFS="$tab" read -r old new; do
     [ -n "$old" ] && [ -n "$new" ] || continue
-    if [ "$(/usr/bin/readlink "$root/$old" 2>/dev/null)" != "/$new" ]; then
-        /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -sfn "/$new" "$root/$old" &&
+    dest=$root/$old
+    want=/$new
+    if [ -n "$protected" ] && { [ -e "$dest" ] || [ -L "$dest" ]; }; then
+        say "kept local override /$old (marker)"
+        continue
+    fi
+    if component_marked "$old" && { [ -e "$dest" ] || [ -L "$dest" ]; }; then
+        say "kept local override /$old (component marker)"
+        continue
+    fi
+    if [ -L "$dest" ]; then
+        current=$(/usr/bin/readlink "$dest")
+        [ "$current" = "$want" ] && continue
+        case $current in
+        /opt/erhai/* | /System/Library/TextInput/*)
+            # A link into the project image: an image update may map the old path to a new one.
+            /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -sfn "$want" "$dest" &&
+                say "/$old -> /$new"
+            ;;
+        *)
+            # A link to somewhere else (a local update store, /Users/..., ...) is a local override.
+            say "kept local override /$old (link to $current)"
+            ;;
+        esac
+    elif [ -e "$dest" ]; then
+        # A real installed file or application bundle on the Data volume. Never replace it and never call ln -sfn
+        # on it (GNU/BSD ln would create a nested symlink inside a real directory).
+        say "kept local override /$old (installed file or directory)"
+    else
+        /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -sfn "$want" "$dest" &&
             say "/$old -> /$new"
     fi
 done < "$list"
-# A link to a program that a newer image no longer has.
-for entry in "$root"/usr/local/bin/* "$root"/usr/local/lib/* "$root"/usr/local/share/*/* "$root"/Applications/* \
-             "$root/Library/Input Methods"/* "$root"/private/etc/newsyslog.d/*; do
-    [ -L "$entry" ] || continue
-    target=$(/usr/bin/readlink "$entry")
-    case $target in
-    /opt/erhai/* | /System/Library/TextInput/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; say "removed $entry"; } ;;
-    esac
-done
+# A link to a program that a newer image no longer has. With the local-override marker the entries are left alone; a component
+# with its own marker is kept as well.
+if [ -z "$protected" ]; then
+    for entry in "$root"/usr/local/bin/* "$root"/usr/local/lib/* "$root"/usr/local/share/*/* "$root"/Applications/* \
+                 "$root"/Library/Input Methods/* "$root"/private/etc/newsyslog.d/*; do
+        [ -L "$entry" ] || continue
+        rel=${entry#"$root"/}
+        component_marked "$rel" && continue
+        target=$(/usr/bin/readlink "$entry")
+        case $target in
+        /opt/erhai/* | /System/Library/TextInput/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; say "removed $entry"; } ;;
+        esac
+    done
+fi
 [ -z "$root" ] || exit 0
 # Apple's template of the Data volume, which the System volume carries: an installation fills a new Data volume from it
 # (image/data-template.sh), and an update that replaced the System volume brings its own. Once for each system build, the

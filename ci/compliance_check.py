@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 
 # (rule, [glob patterns]) — matched case-insensitively against the *file name* and the full path.
@@ -190,6 +191,35 @@ def scan_tar(path: Path, *, forbidden_text: tuple[bytes, ...] = DEFAULT_FORBIDDE
         return _scan_tar_members(tf, path.name, forbidden_text)
 
 
+def scan_zip(path: Path, *, forbidden_text: tuple[bytes, ...] = DEFAULT_FORBIDDEN_TEXT) -> dict:
+    """Scan members of a .zip archive (file names + uncompressed contents)."""
+    path = Path(path)
+    violations: list[Violation] = []
+    files = 0
+    scanned = 0
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for info in zf.infolist():
+                rel = info.filename
+                if _allowed_name(rel):
+                    continue
+                violations.extend(check_name(rel, is_dir=info.is_dir()))
+                if info.is_dir():
+                    continue
+                files += 1
+                try:
+                    data = zf.read(info)
+                except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                    violations.append(Violation("READ-ERROR", rel, str(exc)))
+                    continue
+                scanned += len(data)
+                violations.extend(check_content(f"{path.name}:{rel}", data, forbidden_text=forbidden_text))
+    except (OSError, zipfile.BadZipFile) as exc:
+        return dict(ok=False, files=0, bytes=0,
+                    violations=[Violation("UNREADABLE", path.name, str(exc))])
+    return dict(ok=not violations, files=files, bytes=scanned, violations=violations)
+
+
 def scan_path(path: Path, *, forbidden_text: tuple[bytes, ...] = DEFAULT_FORBIDDEN_TEXT) -> dict:
     path = Path(path)
     if path.is_dir():
@@ -197,6 +227,8 @@ def scan_path(path: Path, *, forbidden_text: tuple[bytes, ...] = DEFAULT_FORBIDD
     if path.is_file():
         if str(path).endswith((".tar", ".tar.gz", ".tgz", ".tar.zst", ".tar.xz")):
             return scan_tar(path, forbidden_text=forbidden_text)
+        if str(path).lower().endswith(".zip"):
+            return scan_zip(path, forbidden_text=forbidden_text)
         rel = path.name
         violations = check_name(rel)
         data = path.read_bytes()

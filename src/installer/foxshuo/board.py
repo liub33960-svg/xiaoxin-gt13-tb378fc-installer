@@ -16,10 +16,15 @@ _HERE = Path(__file__).resolve()
 _RESOURCE_CANDIDATES = (
     _HERE.parents[3] / "resources",
     _HERE.parents[2] / "resources",
+    _HERE.parents[1] / "resources",
+    # Inside the staged Pad updater (root/foxshuo/, root/upstream/{resources,pins}):
+    _HERE.parents[1] / "upstream" / "resources",
 )
 _PIN_CANDIDATES = (
     _HERE.parents[3] / "pins",
     _HERE.parents[2] / "pins",
+    _HERE.parents[1] / "pins",
+    _HERE.parents[1] / "upstream" / "pins",
 )
 V2_ROOT = _HERE.parents[3]
 RESOURCES = next((p for p in _RESOURCE_CANDIDATES if p.is_dir()), _RESOURCE_CANDIDATES[0])

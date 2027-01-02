@@ -352,6 +352,61 @@ void testPollFallbackPropagatesLiveDma ()
   gHcDb = 0;
 }
 
+
+void testBootAWhitelist ()
+{
+  setupSlots ();
+  const UfsSlot slot = ufsSlot (0);
+  gAllowedData = { 100, 10000 };
+  gAllowedNvram = { 20000, 20010 };
+  gAllowedBootA = { 5000, 5000 + kBootABlocks - 1 };
+
+  auto prepareWrite = [&] (uint8_t lun, uint32_t lba, uint16_t blocks, uint8_t flags, uint8_t opcode = 0x2a) {
+    memset (slot.ucd, 0, 256);
+    slot.ucd[0] = 1;
+    slot.ucd[1] = 0x20;
+    slot.ucd[2] = lun;
+    uint8_t *cdb = slot.ucd + 16;
+    cdb[0] = opcode;
+    cdb[1] = flags;
+    cdb[2] = uint8_t (lba >> 24);
+    cdb[3] = uint8_t (lba >> 16);
+    cdb[4] = uint8_t (lba >> 8);
+    cdb[5] = uint8_t (lba);
+    cdb[7] = uint8_t (blocks >> 8);
+    cdb[8] = uint8_t (blocks);
+  };
+  uint64_t deadline = 0;
+  uint32_t ocs = 15;
+
+  // LUN 4 boot_a: WRITE(10) with FUA inside the exact 96 MiB partition is allowed.
+  prepareWrite (4, 5000, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnSuccess);
+  prepareWrite (4, 5000 + kBootABlocks - 1, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnSuccess);
+  // Without FUA the boot_a write is refused.
+  prepareWrite (4, 5000, 1, 0x00);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+  // boot_b / any LBA outside gAllowedBootA is refused, on LUN 4 or any other LUN.
+  prepareWrite (4, 5000 + kBootABlocks, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+  prepareWrite (4, 4999, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+  prepareWrite (5, 5000, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+  prepareWrite (0, 500, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnSuccess); // LUN 0 store window unchanged
+  // With no validated boot_a (zero whitelist) even the exact LUN 4 range is refused.
+  gAllowedBootA = { 0, 0 };
+  prepareWrite (4, 5000, 1, 0x08);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+  // A boot_a of the wrong length is not a whitelist.
+  gAllowedBootA = { 5000, 5000 + kBootABlocks };
+  assert (!bootAWriteAllowed ());
+  // No write direction reaches LUN 4 with UNMAP.
+  prepareWrite (4, 5000, 1, 0x00, 0x42);
+  assert (hostPrepareTransfer (slot, 1, 4096, 1000, &deadline, &ocs) == kIOReturnNotWritable);
+}
 }  // namespace
 
 int main ()
@@ -360,6 +415,7 @@ int main ()
   testPhysPagesBatchCoherentPath ();
   testCoherentCbarUpgrade ();
   testPollFallbackPropagatesLiveDma ();
+  testBootAWhitelist ();
   std::printf ("ufs-coherent-dma: all tests passed\n");
   return 0;
 }
