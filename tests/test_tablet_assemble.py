@@ -340,10 +340,14 @@ class TabletAssembleUnitTests(unittest.TestCase):
             from foxshuo import disk as disk_mod
             disk_path = tmp / "disk.img"
             part_bytes = 64 * 1024 * 1024 * 1024
-            # Sparse disk large enough for 1 MiB offset + 64 GiB store geometry
-            total_bytes = part_bytes + 8 * 1024 * 1024
+            first_sector = 1024
+            total_bytes = first_sector * 4096 + part_bytes + 8 * 1024 * 1024
             with open(disk_path, "wb") as f:
                 f.truncate(total_bytes)
+            (scratch / "work/vol-tmp").mkdir(parents=True, exist_ok=True)
+            (scratch / "work/vol-tmp/originals.tar").write_bytes(b"STALE")
+            (scratch / "work/proj-work").mkdir(parents=True, exist_ok=True)
+            (scratch / "work/proj-work/project.img").write_bytes(b"STALE")
             disk = disk_mod.FileDisk(disk_path, writable=True)
             try:
                 prebuilt_boot = tmp / "pb_boot"
@@ -365,6 +369,13 @@ class TabletAssembleUnitTests(unittest.TestCase):
                 def fake_detach():
                     calls["detached"] = True
 
+                attach_offsets = []
+
+                def fake_attach(path, *, offset=None, size=None, readonly=False):
+                    if not readonly:
+                        attach_offsets.append(offset)
+                    return "/dev/loop99"
+
                 fake_boot = b"ANDROID!" + b"\x00" * (bp.PARTITION_BYTES - 8)
                 from unittest import mock
                 with mock.patch.object(tablet_assemble, "verify_and_unpack_prebuilts", return_value=({"revision": "abc"}, prebuilt_dirs)), \
@@ -373,7 +384,7 @@ class TabletAssembleUnitTests(unittest.TestCase):
                          "repo_dir": upstream, "build_dir": tmp / "bld", "boot_dir": prebuilt_boot, "foxshuo_slim": True,
                      }), \
                      mock.patch.object(tablet_assemble, "ensure_apfs_module"), \
-                     mock.patch.object(tablet_assemble, "_attach_loop", return_value="/dev/loop99"), \
+                     mock.patch.object(tablet_assemble, "_attach_loop", side_effect=fake_attach), \
                      mock.patch.object(tablet_assemble, "_detach_loop"), \
                      mock.patch.object(tablet_assemble, "scan_inventory_native", return_value={"records": []}), \
                      mock.patch.object(tablet_assemble.apple_fetch, "load_apple_members", return_value=(None, [])), \
@@ -384,16 +395,17 @@ class TabletAssembleUnitTests(unittest.TestCase):
                      mock.patch.object(tablet_assemble.boot_parts, "assemble_boot_a", return_value=fake_boot), \
                      mock.patch.object(tablet_assemble.boot_parts, "verify_boot_a", return_value={"ok": True, "problems": []}), \
                      mock.patch.object(tablet_assemble.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
-                     mock.patch.object(tablet_assemble, "seal_store_inplace", return_value={"present": 1}), \
-                     mock.patch.object(tablet_assemble.store_mod, "verify_store", return_value={"valid": True}):
+                     mock.patch.object(tablet_assemble, "seal_store_inplace", return_value={"present": 1}) as seal_mock, \
+                     mock.patch.object(tablet_assemble.store_mod, "verify_store", return_value={"valid": True}) as vstore_mock:
                     res = tablet_assemble.assemble_on_tablet(
                         disk=disk,
-                        macos_first_sector=1024,
+                        macos_first_sector=first_sector,
                         macos_partition_bytes=part_bytes,
                         workspace_bytes=48 * 1024 * 1024 * 1024,
                         scratch_dir=scratch,
                         firmware_dir=fw_dir,
                         stock_boot_a=b"STOCK",
+                        sector=4096,
                         detach_scratch=fake_detach,
                         boot_out_dir=boot_out,
                         upstream_src=upstream,
@@ -402,10 +414,182 @@ class TabletAssembleUnitTests(unittest.TestCase):
                     )
             finally:
                 disk.close()
+            self.assertEqual(attach_offsets[0], first_sector * 4096 + store_mod.StoreGeometry(part_bytes).first_page_block * 4096)
+            self.assertEqual(seal_mock.call_args.kwargs["sector"], 4096)
+            self.assertEqual(vstore_mock.call_args.kwargs["sector"], 4096)
+            self.assertFalse((scratch / "work/vol-tmp/originals.tar").exists())
+            self.assertNotEqual((scratch / "work/proj-work/project.img").read_bytes(), b"STALE")
             self.assertTrue(res["ok"])
             self.assertTrue(calls["detached"])
             self.assertTrue((scratch / "work/vol-tmp").is_dir())
             self.assertEqual(res["system_uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")
+
+    def test_op_scratch_open_reuses_already_decrypted_apple_dmg(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            from test_session import MemDisk, make_dual_disk
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            from foxshuo.agent import TabletAgent
+            from foxshuo.disk import FileDisk
+            disk = FileDisk(disk_path, writable=True)
+            boot_a = MemDisk(BOOT_BYTES)
+            try:
+                agent = TabletAgent(disk, BOARD, boot_a=boot_a)
+                agent.op_plan({"mode": "B"}, b"")
+                info = agent.op_backup_info({}, b"")
+                agent.op_backup_ack({"entries": {e["name"]: e["sha256"] for e in info["items"]}}, b"")
+                scratch = tmp / "scratch"
+                agent.scratch_dir_override = scratch
+                agent.op_scratch_prepare({"build": "26C91"}, b"")
+                plain_bytes = b"DECRYPTED_OS"
+                plain_sha = hashlib.sha256(plain_bytes).hexdigest()
+                (scratch / "apple").mkdir(parents=True, exist_ok=True)
+                (scratch / "apple/141-78788-090.dmg").write_bytes(plain_bytes)
+                fake_members = [{
+                    "component": "OS",
+                    "file": "141-78788-090.dmg.aea",
+                    "bytes": 11274289152,
+                    "sha256": "a" * 64,
+                    "plain": "141-78788-090.dmg",
+                    "plain_bytes": len(plain_bytes),
+                    "plain_sha256": plain_sha,
+                }]
+                from unittest import mock
+                with mock.patch("foxshuo.apple_fetch.load_apple_members", return_value=("26C91", fake_members)):
+                    res = agent.op_scratch_open({
+                        "name": "apple/141-78788-090.dmg.aea",
+                        "size": 11274289152,
+                        "sha256": "a" * 64,
+                    }, b"")
+                self.assertTrue(res["already_present"])
+            finally:
+                disk.close()
+
+    def test_agent_serve_isolates_wire_from_stdout_prints(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            from test_session import make_dual_disk
+            from foxshuo.wire import Channel
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            boot_a_path = tmp / "boot_a.img"
+            boot_a_path.write_bytes(b"\x00" * BOOT_BYTES)
+            # Run a real agent-serve subprocess and verify stdout noise doesn't corrupt FSW1
+            script = "\n".join([
+                "import subprocess, sys",
+                "sys.path.insert(0, 'src/installer')",
+                "from foxshuo import cli, agent",
+                "orig = agent.TabletAgent.op_hello",
+                "def noisy(self, p, b):",
+                "    print('volume 0 OS role 0x1')",
+                "    subprocess.run([sys.executable, '-c', 'print(\"subproc noise\")'], check=True)",
+                "    return orig(self, p, b)",
+                "agent.TabletAgent.op_hello = noisy",
+                "sys.exit(cli.main(['agent-serve', '--disk', sys.argv[1], '--boot-a', sys.argv[2]]))",
+            ])
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script, str(disk_path), str(boot_a_path)],
+                cwd=str(V2),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                ch = Channel(proc.stdout, proc.stdin, name="test")
+                try:
+                    hello = ch.call("hello")
+                except Exception as exc:
+                    proc.wait(timeout=5)
+                    self.fail(f"{exc}\nSTDERR:\n{proc.stderr.read().decode('utf-8', 'replace')}")
+                self.assertEqual(hello["board"], "zhiyu")
+                proc.stdin.close()
+                rc = proc.wait(timeout=10)
+                stderr_out = proc.stderr.read().decode("utf-8", "replace")
+                self.assertEqual(rc, 0, stderr_out)
+                self.assertIn("volume 0 OS role 0x1", stderr_out)
+                self.assertIn("subproc noise", stderr_out)
+            finally:
+                for st in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_op_scratch_open_cleans_corrupt_aea_and_reuses_decrypted_dmg(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            from test_session import MemDisk, make_dual_disk
+            from foxshuo.agent import AgentError, TabletAgent
+            from foxshuo.disk import FileDisk
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            disk = FileDisk(disk_path, writable=True)
+            try:
+                agent = TabletAgent(disk, BOARD, boot_a=MemDisk(BOOT_BYTES))
+                agent.op_plan({"mode": "B"}, b"")
+                info = agent.op_backup_info({}, b"")
+                agent.op_backup_ack({"entries": {e["name"]: e["sha256"] for e in info["items"]}}, b"")
+                scratch = tmp / "scratch"
+                agent.scratch_dir_override = scratch
+                agent.op_scratch_prepare({"build": "26C91"}, b"")
+                plain_bytes = b"VALID_DMG"
+                (scratch / "apple").mkdir(parents=True, exist_ok=True)
+                (scratch / "apple/141-78788-090.dmg.aea").write_bytes(b"CORRUPT_AEA")
+                (scratch / "apple/141-78788-090.dmg.aea.part").write_bytes(b"OLD_PART")
+                (scratch / "apple/141-78788-090.dmg").write_bytes(plain_bytes)
+                fake_members = [{
+                    "component": "OS", "file": "141-78788-090.dmg.aea",
+                    "bytes": 11274289152, "sha256": "a" * 64,
+                    "plain": "141-78788-090.dmg", "plain_bytes": len(plain_bytes),
+                    "plain_sha256": hashlib.sha256(plain_bytes).hexdigest(),
+                }]
+                from unittest import mock
+                with mock.patch("foxshuo.apple_fetch.load_apple_members", return_value=("26C91", fake_members)):
+                    res = agent.op_scratch_open({
+                        "name": "apple/141-78788-090.dmg.aea",
+                        "size": 11274289152, "sha256": "a" * 64,
+                    }, b"")
+                self.assertTrue(res["already_present"])
+                self.assertFalse((scratch / "apple/141-78788-090.dmg.aea").exists())
+                self.assertFalse((scratch / "apple/141-78788-090.dmg.aea.part").exists())
+
+                # Simulate SystemExit inside assembler -> AgentError (agent survives)
+                agent.assembler = lambda **_k: (_ for _ in ()).throw(SystemExit(2))
+                (tmp / "firmware").mkdir()
+                (tmp / "firmware/FIRMWARE.json").write_text("{}\n", encoding="utf-8")
+                agent.work_root = str(tmp)
+                with self.assertRaises(AgentError) as ctx:
+                    agent.op_assemble_install({}, b"")
+                self.assertEqual(ctx.exception.code, "assemble_failed")
+            finally:
+                disk.close()
+
+    def test_detach_scratch_fails_loudly_when_umount_busy(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            from test_session import MemDisk, make_dual_disk
+            from foxshuo.agent import AgentError, TabletAgent
+            from foxshuo.disk import FileDisk
+            disk_path = tmp / "dual.img"
+            make_dual_disk(disk_path)
+            disk = FileDisk(disk_path, writable=True)
+            try:
+                agent = TabletAgent(disk, BOARD, boot_a=MemDisk(BOOT_BYTES))
+                agent._scratch_root = Path("/run/foxshuo-scratch")
+                from unittest import mock
+                with mock.patch("foxshuo.agent.os.path.ismount", return_value=True), \
+                     mock.patch("foxshuo.agent.os.sync"), \
+                     mock.patch("foxshuo.agent.time.sleep"), \
+                     mock.patch("foxshuo.agent.subprocess.run", return_value=mock.Mock(returncode=32, stderr="target is busy")):
+                    with self.assertRaises(AgentError) as ctx:
+                        agent._detach_scratch()
+                self.assertEqual(ctx.exception.code, "scratch_busy")
+            finally:
+                disk.close()
 
 
 if __name__ == "__main__":

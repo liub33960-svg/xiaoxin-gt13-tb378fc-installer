@@ -886,9 +886,9 @@ class InitScriptTests(unittest.TestCase):
         self.assertIn("modprobe", bi.APPLETS)
         # raw mode fallback runs BEFORE the agent inherits the tty as stdin/stdout
         self.assertLess(self.text.index("stty raw -echo <&3"), self.text.index('"$@" <&3 >&3 2> /run/agent.err'))
-        # agent-serve also enforces raw mode itself when its stdio is a tty
+        # agent-serve also enforces raw mode itself when its stdio is a tty (isolated wire fds)
         cli_text = (V2 / "src" / "installer" / "foxshuo" / "cli.py").read_text(encoding="utf-8")
-        self.assertIn("with raw_tty(0, 1):", cli_text)
+        self.assertIn("with raw_tty(wire_in_fd, wire_out_fd):", cli_text)
         # stderr must never share the wire with stdout
         self.assertIn('"$@" <&3 >&3 2> /run/agent.err', self.text)
         self.assertIn("populate_by_partlabel", self.text)

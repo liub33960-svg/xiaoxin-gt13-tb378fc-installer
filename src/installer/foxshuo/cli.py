@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import os
 import shutil
 import signal
 import sys
@@ -263,12 +264,36 @@ def cmd_agent_serve(args):
                         vendor_extents=vendor_extents, metadata_node=args.metadata_node,
                         persist_node=args.persist_node, probe_problems=probe_problems)
     try:
-        # /dev/ttyGS0 (or any tty stdio) starts with the cooked line discipline: echo, CR/LF
-        # translation, canonical buffering and ISIG would corrupt/kill FSW1 binary frames.
-        # raw_tty is a no-op for pipes and pty masters, so `init`'s tty stdio and tests both work.
-        with raw_tty(0, 1):
-            channel = Channel(sys.stdin.buffer, sys.stdout.buffer, name="stdio")
-            channel.serve(agent.handle)
+        # Isolate the FSW1 binary channel onto duplicated descriptors and point fd 0/1 at /dev/null
+        # and stderr so upstream print() calls or child processes never read from or write to ttyGS0.
+        sys.stdout.flush()
+        wire_in_fd = os.dup(0)
+        wire_out_fd = os.dup(1)
+        saved_stdin_fd = os.dup(0)
+        saved_stdout_fd = os.dup(1)
+        saved_sys_stdout = sys.stdout
+        stderr_fd = 2
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_fd, 0)
+        os.close(devnull_fd)
+        os.dup2(stderr_fd, 1)
+        sys.stdout = sys.stderr
+        try:
+            with os.fdopen(wire_in_fd, "rb", buffering=0) as wire_rx, \
+                 os.fdopen(wire_out_fd, "wb", buffering=0) as wire_tx:
+                with raw_tty(wire_in_fd, wire_out_fd):
+                    channel = Channel(wire_rx, wire_tx, name="stdio")
+                    channel.serve(agent.handle)
+        finally:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            os.dup2(saved_stdin_fd, 0)
+            os.dup2(saved_stdout_fd, 1)
+            os.close(saved_stdin_fd)
+            os.close(saved_stdout_fd)
+            sys.stdout = saved_sys_stdout
     finally:
         for obj in (disk, boot_a, boot_b):
             if obj is not None:
@@ -299,7 +324,7 @@ def cmd_sim(args):
     boot_b = open_disk(args.boot_b, writable=False) if args.boot_b else None  # read-only fallback slot
     resized = []
 
-    def resizer(new_bytes):
+    def resizer(new_bytes, _fs_type=None):
         resized.append(new_bytes)
 
     agent = TabletAgent(disk, board, boot_a=boot_a, boot_b=boot_b, fs_resizer=resizer,
@@ -414,8 +439,13 @@ def cmd_host_run(args):
             return 2
         boot_image = assemble_boot_a(load_parts(args.parts), Path(args.stock).read_bytes(),
                                      debug=args.debug, system_uuid=args.system_uuid)
+    if boot_image is None and args.flash_only and args.work_dir:
+        cand = Path(args.work_dir) / "boot_a-pending.img"
+        if cand.is_file():
+            boot_image = cand.read_bytes()
     if boot_image is None and args.flash_only:
-        print("error: --flash-only needs --boot-image FILE or --parts DIR --stock FILE", file=sys.stderr)
+        print("error: --flash-only needs --boot-image FILE (or boot_a-pending.img in --work-dir)",
+              file=sys.stderr)
         return 2
     if boot_image is None and mode == "C" and not args.dry_run:
         print("error: mode C needs --boot-image FILE or --parts DIR --stock FILE "
@@ -432,15 +462,18 @@ def cmd_host_run(args):
         if args.flash_only:
             status = session.call("status")
             state = status.get("state")
-            if state in ("new", "inspected", "planned"):
-                print(f"error: tablet agent is in state {state!r}; run the prepare phase first", file=sys.stderr)
-                return 2
             check = verify_boot_a(boot_image, debug=args.debug, system_uuid=args.system_uuid)
             if not check["ok"]:
                 print("error: boot_a image rejected: " + "; ".join(check["problems"]), file=sys.stderr)
                 return 3
-            out = session.flash_boot(boot_image)
-            result = dict(mode=status.get("mode"), phase="flash", boot=out["boot"], final=out["final"])
+            if state in ("new", "inspected", "planned"):
+                # Across a tablet reboot (after `fastboot boot` test), re-validate store & backup via mode C.
+                res = session.run("C", boot_image=boot_image, debug=args.debug,
+                                  system_uuid=args.system_uuid, flash_boot=True)
+                result = dict(mode="C", phase="flash", boot=res.get("boot"), final=res.get("final"))
+            else:
+                out = session.flash_boot(boot_image)
+                result = dict(mode=status.get("mode"), phase="flash", boot=out["boot"], final=out["final"])
         else:
             run_kwargs = dict(boot_image=boot_image, macos_gib=args.macos_gib, debug=args.debug,
                               system_uuid=args.system_uuid, dry_run=args.dry_run,

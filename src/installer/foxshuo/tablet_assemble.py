@@ -39,7 +39,6 @@ from .disk import Disk
 PAGE = 4096
 MIB = 1 << 20
 GIB = 1 << 30
-SECTOR = 512
 
 UPSTREAM_DIR = Path("/opt/foxshuo/upstream")
 BIN_DIR = Path("/opt/foxshuo/bin")
@@ -543,7 +542,8 @@ def link_kernel_collection(repo_dir: Path, build_dir: Path, out_lz4: Path, out_r
 
 
 def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Path, *,
-                    product: str = "TB378FC", env_extra: dict[str, str] | None = None) -> Path:
+                    product: str = "TB378FC", debug: bool = False,
+                    env_extra: dict[str, str] | None = None) -> Path:
     """Build `zhiyu-26c91.adt` bound to the generated APFS System volume UUID."""
     repo_dir = Path(repo_dir)
     out_adt = Path(out_adt)
@@ -562,7 +562,7 @@ def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Pat
         if env_extra:
             env.update(env_extra)
         # Provide board identity tail + firmware versions matching tools/build persistent desktop
-        cmd_str = bp.build_cmdline(debug=False)
+        cmd_str = bp.build_cmdline(debug=debug)
         head, tail = boot_kc["split_boot_args"](cmd_str)
         _ = head
         identity_path = work / "board-identity.toml"
@@ -642,13 +642,40 @@ def seal_store_inplace(disk: Disk, macos_first_sector: int, geometry: store_mod.
 
 def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
                        workspace_bytes: int, scratch_dir: Path, firmware_dir: Path,
-                       stock_boot_a: bytes, build: str = "26C91", system_uuid: str | None = None,
-                       debug: bool = False, account: dict | None = None,
-                       detach_scratch=None, boot_out_dir: Path = Path("/run/foxshuo-boot"),
+                       stock_boot_a: bytes, sector: int = 4096, build: str = "26C91",
+                       system_uuid: str | None = None, debug: bool = False,
+                       account: dict | None = None, detach_scratch=None,
+                       boot_out_dir: Path = Path("/run/foxshuo-boot"),
                        upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
                        apfs_ko: Path = APFS_KO, prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
                        progress=None) -> dict:
     """Assemble macOS system disk in-place on the `macos` partition and synthesize 96 MiB `boot_a`."""
+    try:
+        return _assemble_on_tablet_impl(
+            disk=disk, macos_first_sector=macos_first_sector,
+            macos_partition_bytes=macos_partition_bytes, workspace_bytes=workspace_bytes,
+            scratch_dir=scratch_dir, firmware_dir=firmware_dir, stock_boot_a=stock_boot_a,
+            sector=sector, build=build, system_uuid=system_uuid, debug=debug, account=account,
+            detach_scratch=detach_scratch, boot_out_dir=boot_out_dir, upstream_src=upstream_src,
+            bin_dir=bin_dir, apfs_ko=apfs_ko, prebuilt_sums_pin=prebuilt_sums_pin,
+            progress=progress,
+        )
+    except SystemExit as exc:
+        raise AssembleError(f"upstream helper aborted cleanly (SystemExit {exc.code})") from exc
+
+
+def _assemble_on_tablet_impl(*, disk: Disk, macos_first_sector: int, macos_partition_bytes: int,
+                             workspace_bytes: int, scratch_dir: Path, firmware_dir: Path,
+                             stock_boot_a: bytes, sector: int = 4096, build: str = "26C91",
+                             system_uuid: str | None = None, debug: bool = False,
+                             account: dict | None = None, detach_scratch=None,
+                             boot_out_dir: Path = Path("/run/foxshuo-boot"),
+                             upstream_src: Path = UPSTREAM_DIR, bin_dir: Path = BIN_DIR,
+                             apfs_ko: Path = APFS_KO,
+                             prebuilt_sums_pin: Path | None = PREBUILT_SUMS_PIN,
+                             progress=None) -> dict:
+    if sector <= 0 or sector % 512:
+        raise AssembleError(f"invalid sector size: {sector}")
     emit = progress or (lambda *_a, **_k: None)
     scratch_dir = Path(scratch_dir)
     prebuilt_dir = scratch_dir / "prebuilt"
@@ -704,7 +731,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
 
     tools = apfs_vm.Local(work_dir / "apfs-work", apfs_ko, bin_dir)
     geometry = store_mod.StoreGeometry(macos_partition_bytes)
-    part_base = macos_first_sector * SECTOR
+    part_base = macos_first_sector * sector
     first_byte = geometry.first_page_block * PAGE
     logical = geometry.logical_bytes
     # Initial APFS main container size sits cleanly below workspace_bytes so scratch ext4 stays untouched.
@@ -745,6 +772,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
     layout = None
     try:
         vol_tmp = work_dir / "vol-tmp"
+        shutil.rmtree(vol_tmp, ignore_errors=True)
         vol_tmp.mkdir(parents=True, exist_ok=True)
         layout = build_volumes.system(
             tools, window_dev, logical, lambda name: apple_files[name], recipe,
@@ -757,6 +785,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
 
         emit("project", 0.65, "构建只读项目卷并计算 TrustCache 签名")
         proj_work = work_dir / "proj-work"
+        shutil.rmtree(proj_work, ignore_errors=True)
         proj_work.mkdir(parents=True, exist_ok=True)
         proj_img = proj_work / "project.img"
         proj_mib = build_volumes.project_size_mib(recipe)
@@ -771,7 +800,9 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
 
         # TrustCache inventory across OS + Preboot + Data + Project
         (work_dir / "disk.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
-        inv = scan_inventory_native(window_dev, layout, disk_seed, work_dir / "trust-scan",
+        trust_scan = work_dir / "trust-scan"
+        shutil.rmtree(trust_scan, ignore_errors=True)
+        inv = scan_inventory_native(window_dev, layout, disk_seed, trust_scan,
                                     scanner, project_image=proj_packed, apfs_ko=apfs_ko)
         apple_cache_link = work_dir / "apple-links"
         apple_cache_link.mkdir(parents=True, exist_ok=True)
@@ -788,7 +819,7 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
         link_kernel_collection(repo_dir, build_dir, parts_dir / boot_parts.KC_LZ4,
                                parts_dir / boot_parts.KC_RAW_SIZE, env_extra=env_extra)
         build_board_adt(repo_dir, boot_dir / "zhiyu.hw.dtb", chosen_uuid, parts_dir / boot_parts.ADT,
-                        env_extra=env_extra)
+                        debug=debug, env_extra=env_extra)
 
         # Copy all small boot_a parts into RAM tmpfs BEFORE detaching scratch
         for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
@@ -816,8 +847,13 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
         if detach_scratch is not None:
             detach_scratch()
         finish_pages = system_disk.finish(window_dev, mkapfs)
+        os.sync()
+        subprocess.run(["blockdev", "--flushbufs", str(window_dev)], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     finally:
         _detach_loop(str(window_dev))
+    subprocess.run(["blockdev", "--flushbufs", str(disk.path)], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # Read-only apfsck verification across ISC and grown Main container
     for name, (off, sz) in (("isc", (MIB, system_disk.ISC_BYTES)),
@@ -831,8 +867,8 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
             _detach_loop(chk_loop)
 
     seal_info = seal_store_inplace(disk, macos_first_sector, geometry, main_off + container_bytes,
-                                   finish_pages, sector=SECTOR)
-    v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes, sector=SECTOR)
+                                   finish_pages, sector=sector)
+    v_store = store_mod.verify_store(disk, macos_first_sector, macos_partition_bytes, sector=sector)
     if not v_store["valid"]:
         raise AssembleError("SHNGDATA store verification failed: " + "; ".join(v_store["errors"]))
 

@@ -192,7 +192,8 @@ class HostSession:
             total_bytes += sz
         sent_total = 0
         for rel, p, sz, digest in items:
-            opened = self.call("scratch_open", {"name": rel, "size": sz, "sha256": digest})
+            with self._long_rpc_timeout(600.0):
+                opened = self.call("scratch_open", {"name": rel, "size": sz, "sha256": digest})
             if opened.get("already_present"):
                 sent_total += sz
                 if progress is not None:

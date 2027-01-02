@@ -497,6 +497,9 @@ def stage_rootfs(sysroot: Path, root: Path, *, foxshuo_src: Path, init_file: Pat
     (root / "etc/nsswitch.conf").write_text("hosts: files dns\n", encoding="utf-8")
     (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
     (root / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+    mke2fs_conf = sysroot / "etc/mke2fs.conf"
+    if mke2fs_conf.is_file():
+        _copy_file(mke2fs_conf, root / "etc/mke2fs.conf", 0o644)
 
     _copy_file(init_file, root / "init", 0o755)
 

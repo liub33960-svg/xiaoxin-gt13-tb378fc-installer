@@ -650,6 +650,29 @@ class TabletAgent:
         scratch_bytes = pbytes - first_byte - workspace
         return first_byte, workspace, scratch_bytes
 
+    @staticmethod
+    def _cleanup_stale_scratch(mount_dir: Path, disk_path: str, abs_off: int) -> None:
+        """Unmount any leftover scratch mount and detach stale loops from an interrupted prior run."""
+        if os.path.ismount(mount_dir):
+            os.sync()
+            res = subprocess.run(["umount", str(mount_dir)], capture_output=True, text=True)
+            if res.returncode != 0 and os.path.ismount(mount_dir):
+                raise AgentError("scratch_busy", f"cannot unmount leftover {mount_dir}: {res.stderr.strip()}")
+        try:
+            want_dev = str(Path(disk_path).resolve())
+        except OSError:
+            want_dev = disk_path
+        sys_block = Path("/sys/block")
+        if sys_block.is_dir():
+            for lp_dir in sorted(sys_block.glob("loop*")):
+                try:
+                    bf = (lp_dir / "loop/backing_file").read_text(encoding="utf-8", errors="replace").strip()
+                    off = int((lp_dir / "loop/offset").read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    continue
+                if bf in (disk_path, want_dev) and off == abs_off:
+                    subprocess.run(["losetup", "--detach", f"/dev/{lp_dir.name}"], check=False)
+
     def op_scratch_prepare(self, params: dict, blob: bytes) -> dict:
         self._require_not_done()
         self._require_mode("A", "B")
@@ -675,28 +698,36 @@ class TabletAgent:
             mount_dir = Path("/run/foxshuo-scratch")
             mount_dir.mkdir(parents=True, exist_ok=True)
             abs_off = part_base + first_byte + workspace
+            self._cleanup_stale_scratch(mount_dir, self.disk.path, abs_off)
             loop_dev = subprocess.check_output(
                 ["losetup", "--find", "--show", "--offset", str(abs_off), "--sizelimit", str(scratch_bytes),
                  self.disk.path], text=True).strip()
             self._scratch_loop = loop_dev
-            key = {"macos": build, "offset": abs_off, "bytes": scratch_bytes}
-            marker = mount_dir / "scratch.json"
-            state = "new"
-            fsck = subprocess.run(["e2fsck", "-p", loop_dev], capture_output=True)
-            if fsck.returncode in (0, 1) and subprocess.run(
-                    ["mount", "-t", "ext4", loop_dev, str(mount_dir)], capture_output=True).returncode == 0:
+            try:
+                key = {"macos": build, "offset": abs_off, "bytes": scratch_bytes}
+                marker = mount_dir / "scratch.json"
+                state = "new"
+                fsck = subprocess.run(["e2fsck", "-p", loop_dev], capture_output=True)
+                if fsck.returncode in (0, 1) and subprocess.run(
+                        ["mount", "-t", "ext4", loop_dev, str(mount_dir)], capture_output=True).returncode == 0:
+                    try:
+                        if json.loads(marker.read_text(encoding="utf-8")) == key:
+                            state = "reused"
+                    except (OSError, ValueError):
+                        pass
+                    if state != "reused":
+                        subprocess.run(["umount", str(mount_dir)], check=True)
+                if state == "new":
+                    subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E",
+                                    "nodiscard,lazy_itable_init=1", "-m", "0", loop_dev], check=True)
+                    subprocess.run(["mount", "-t", "ext4", loop_dev, str(mount_dir)], check=True)
+                    marker.write_text(json.dumps(key) + "\n", encoding="utf-8")
+            except BaseException:
                 try:
-                    if json.loads(marker.read_text(encoding="utf-8")) == key:
-                        state = "reused"
-                except (OSError, ValueError):
+                    self._detach_scratch()
+                except Exception:
                     pass
-                if state != "reused":
-                    subprocess.run(["umount", str(mount_dir)], check=True)
-            if state == "new":
-                subprocess.run(["mkfs.ext4", "-q", "-F", "-O", "^has_journal", "-E",
-                                "nodiscard,lazy_itable_init=1", "-m", "0", loop_dev], check=True)
-                subprocess.run(["mount", "-t", "ext4", loop_dev, str(mount_dir)], check=True)
-                marker.write_text(json.dumps(key) + "\n", encoding="utf-8")
+                raise
         self._scratch_root = mount_dir
         self._scratch_meta = dict(mount=str(mount_dir), state=state, first_byte=first_byte,
                                   workspace_bytes=workspace, scratch_bytes=scratch_bytes, build=build)
@@ -711,13 +742,44 @@ class TabletAgent:
             raise AgentError("bad_request", "size (>=0) and 64-hex sha256 are required")
         target = self._safe_scratch_path(name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file() and target.stat().st_size == want_size:
-            h = hashlib.sha256()
-            with open(target, "rb") as fh:
-                while blk := fh.read(1 << 20):
-                    h.update(blk)
-            if h.hexdigest() == want_sha:
-                return dict(already_present=True, received=want_size)
+        if target.is_file():
+            if target.stat().st_size == want_size:
+                h = hashlib.sha256()
+                with open(target, "rb") as fh:
+                    while blk := fh.read(1 << 20):
+                        h.update(blk)
+                if h.hexdigest() == want_sha:
+                    return dict(already_present=True, received=want_size)
+            # Remove corrupt/mismatched archive so decrypted cache lookup and fresh upload work cleanly.
+            target.unlink(missing_ok=True)
+        # If an already-decrypted Apple DMG matches pins/apple.lock.toml byte-for-byte
+        # (left on scratch from an earlier run after unlink_encrypted=True), skip re-uploading .aea.
+        if not target.is_file() and name.startswith("apple/") and self._scratch_meta:
+            build = str(self._scratch_meta.get("build") or "26C91")
+            try:
+                from . import apple_fetch
+                _, members = apple_fetch.load_apple_members(build)
+            except Exception:
+                members = []
+            rel_apple = name[len("apple/"):]
+            for m in members:
+                if (m.get("file") == rel_apple and "plain" in m
+                        and int(m.get("bytes", -1)) == want_size
+                        and str(m.get("sha256") or "").lower() == want_sha):
+                    plain_target = self._safe_scratch_path("apple/" + m["plain"])
+                    want_plain = int(m["plain_bytes"])
+                    want_plain_sha = str(m["plain_sha256"]).lower()
+                    if plain_target.is_file():
+                        if plain_target.stat().st_size == want_plain:
+                            ph = hashlib.sha256()
+                            with open(plain_target, "rb") as fh:
+                                while blk := fh.read(1 << 20):
+                                    ph.update(blk)
+                            if ph.hexdigest() == want_plain_sha:
+                                target.with_name(target.name + ".part").unlink(missing_ok=True)
+                                return dict(already_present=True, received=want_size)
+                        # Remove corrupt/truncated leftover decrypted file so disk space isn't wasted.
+                        plain_target.unlink(missing_ok=True)
         part = target.with_name(target.name + ".part")
         received = part.stat().st_size if part.is_file() else 0
         if received > want_size:
@@ -796,10 +858,21 @@ class TabletAgent:
 
     def _detach_scratch(self) -> None:
         if self._scratch_root is not None and self.scratch_dir_override is None:
-            subprocess.run(["umount", str(self._scratch_root)], check=False)
+            os.sync()
+            if os.path.ismount(self._scratch_root):
+                res = subprocess.run(["umount", str(self._scratch_root)], capture_output=True, text=True)
+                if res.returncode != 0 and os.path.ismount(self._scratch_root):
+                    time.sleep(0.2)
+                    res2 = subprocess.run(["umount", str(self._scratch_root)], capture_output=True, text=True)
+                    if res2.returncode != 0 and os.path.ismount(self._scratch_root):
+                        raise AgentError("scratch_busy",
+                                         f"failed to unmount {self._scratch_root}: {res2.stderr.strip()}")
         if self._scratch_loop is not None:
-            subprocess.run(["losetup", "--detach", self._scratch_loop], check=False)
+            lp = self._scratch_loop
             self._scratch_loop = None
+            res = subprocess.run(["losetup", "--detach", lp], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise AgentError("scratch_busy", f"failed to detach loop {lp}: {res.stderr.strip()}")
         self._scratch_root = None
 
     def op_assemble_install(self, params: dict, blob: bytes) -> dict:
@@ -845,6 +918,7 @@ class TabletAgent:
                 scratch_dir=self._scratch_root,
                 firmware_dir=fw_dir,
                 stock_boot_a=stock_boot_a,
+                sector=self.board.sector_bytes,
                 build=build,
                 system_uuid=req_uuid,
                 debug=debug,
@@ -852,7 +926,7 @@ class TabletAgent:
                 detach_scratch=self._detach_scratch,
                 boot_out_dir=boot_out_dir,
             )
-        except tablet_assemble.AssembleError as exc:
+        except (tablet_assemble.AssembleError, SystemExit) as exc:
             raise AgentError("assemble_failed", str(exc))
 
         self.system_uuid = res.get("system_uuid") or self.system_uuid

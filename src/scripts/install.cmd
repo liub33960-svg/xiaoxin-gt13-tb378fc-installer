@@ -384,7 +384,7 @@ function Invoke-Real {
   if ($LASTEXITCODE -ne 0) { Warn $out.Trim(); Die 'fastboot boot 失败（未写入任何分区）' 4 }
   $py = Find-BundledPython
   $pkg = Find-FoxshuoPkg
-  if ($py -and $pkg -and $script:BootImage) {
+  if ($py -and $pkg -and ($script:BootImage -or $script:Mode -ne 'C')) {
     Say "[3/4] 经 USB 串口驱动平板事务代理（host-run，模式 $($script:Mode)）..."
     $rc = Invoke-HostRun $py $pkg
     if ($rc -ne 0) { Warn "host-run 退出码 $rc（详见上方输出）" }

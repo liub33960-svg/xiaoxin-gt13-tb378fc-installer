@@ -501,6 +501,7 @@ class GuiController:
         self._apple_stop = threading.Event()
         self._apple_status_cache: tuple[float, str, dict] | None = None
         self._pending_demo: _DemoRuntime | None = None
+        self._pending_boot_path: Path | None = None
         self._serial_active = False
         self._env_cache: tuple[float, dict] | None = None
         self._fastboot_cache: tuple[float, list[str]] | None = None
@@ -820,6 +821,7 @@ class GuiController:
             if self._job and self._job.get("status") in ("running", "paused"):
                 raise BadRequest("busy", "上一个任务还没有结束", "请等它完成，或先点击“停止”。", 409)
             self._cleanup_pending_demo_locked()
+            self._pending_boot_path = None
             self._job = self._new_job(req)
             self._req = req
             self._stop.clear()
@@ -886,6 +888,8 @@ class GuiController:
             job["logs"].append("已确认免刷验证通过，继续写入引导")
             runtime = self._pending_demo
             self._pending_demo = None
+            pending_boot = self._pending_boot_path
+            self._pending_boot_path = None
             self._stop.clear()
         if req["demo"]:
             if runtime is None:
@@ -893,9 +897,7 @@ class GuiController:
                 return self.job_snapshot()
             self._spawn(self._worker_demo_flash, req, runtime)
         else:
-            req["force_flash"] = True
-            self._req = req
-            self._spawn(self._worker_real_write, req)
+            self._spawn(self._worker_real_flash, req, pending_boot)
         return self.job_snapshot()
 
     def cancel(self) -> dict:
@@ -1123,29 +1125,63 @@ class GuiController:
         job = self._job
         self._real_run(req, write=True)
 
+    def _open_real_session(self, req: dict, job: dict, *, work_mode: str | None = None):
+        from .session import HostSession
+        from .transport import open_channel, preflight_for_port
+        opts = req["options"]
+        port = opts.get("port") or None
+        problems = preflight_for_port(port)
+        if problems:
+            raise PermissionError("\n".join(problems))
+        self._log(job, f"正在连接平板串口：{port or '自动检测'}")
+        channel = open_channel(port, timeout=20.0, wait=0.0)
+        with self._lock:
+            self._serial_active = True
+        workdir = self._real_workdir(opts.get("work_dir") or "", work_mode) if work_mode else None
+        return channel, HostSession(channel, workdir=workdir, chunk=1024 * 1024)
+
+    def _close_real_channel(self, channel) -> None:
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+        with self._lock:
+            self._serial_active = False
+
+    def _worker_real_flash(self, req: dict, pending_boot: Path | None) -> None:
+        job = self._job
+        channel = None
+        try:
+            if pending_boot is None or not Path(pending_boot).is_file():
+                raise BadRequest("pending_boot_missing", "找不到待验证的引导镜像",
+                                 "请重新开始安装或使用 CLI `--flash-only` 指定镜像文件。")
+            boot_bytes = Path(pending_boot).read_bytes()
+            channel, session = self._open_real_session(req, job, work_mode=req["mode"])
+            progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
+            # Run lightweight mode C so flashing works cleanly across tablet reboots (after fastboot boot test)
+            # without re-running 15 GiB APFS assembly or failing plan("A") on already-partitioned disks.
+            result = session.run("C", boot_image=boot_bytes, flash_boot=True, progress=progress)
+            self._finish(job, self._result_summary("C", result),
+                         ["免刷验证确认通过，引导已固化到 boot_a 并回读校验"])
+        except Exception as exc:
+            self._fail(job, exc)
+        finally:
+            self._close_real_channel(channel)
+
     def _real_run(self, req: dict, *, write: bool) -> None:
         job = self._job
         opts = req["options"]
         channel = None
         try:
-            from .session import HostSession
-            from .transport import open_channel, preflight_for_port
-            port = opts.get("port") or None
-            problems = preflight_for_port(port)
-            if problems:
-                raise PermissionError("\n".join(problems))
             boot_image = self._read_boot_image(opts.get("boot_image") or "")
             # Modes A/B synthesise boot_a on the tablet itself, so no local --boot-image is
             # required.  Mode C only updates the boot partition and still needs a verified image.
             if write and req["mode"] == "C" and boot_image is None:
                 raise BadRequest("boot_image_missing", "还缺少引导镜像",
                                  "模式 C 需要上传 96 MiB 引导镜像：请展开“高级选项”，在“引导镜像”里选择 .img 文件。")
-            self._log(job, f"正在连接平板串口：{port or '自动检测'}")
-            channel = open_channel(port, timeout=20.0, wait=0.0)
-            with self._lock:
-                self._serial_active = True
-            workdir = self._real_workdir(opts.get("work_dir") or "", req["mode"]) if write else None
-            session = HostSession(channel, workdir=workdir, chunk=1024 * 1024)
+            channel, session = self._open_real_session(req, job, work_mode=req["mode"] if write else None)
+            workdir = session.workdir
             progress = lambda ph, fr, det="": self._phase_to_job(job, ph, fr, det)
             mirror_opt = (opts.get("apple_mirror") or "").strip()
             chosen_apple_dir = Path(mirror_opt).expanduser() if mirror_opt else self._current_apple_dir()
@@ -1176,6 +1212,7 @@ class GuiController:
                 elif boot_image is None:
                     detail += " 本次引导镜像由平板就地合成，请按平板屏幕提示完成免刷验证。"
                 with self._lock:
+                    self._pending_boot_path = saved
                     job.update(status="paused", pending="confirm_flash", step=4, percent=76,
                                message="已停在写入引导之前（安全）", detail=detail,
                                summary=self._result_summary(req["mode"], result))
@@ -1199,13 +1236,7 @@ class GuiController:
         except Exception as exc:
             self._fail(job, exc)
         finally:
-            if channel is not None:
-                try:
-                    channel.close()
-                except Exception:
-                    pass
-            with self._lock:
-                self._serial_active = False
+            self._close_real_channel(channel)
 
     def shutdown(self) -> None:
         self._stop.set()

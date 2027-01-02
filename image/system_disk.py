@@ -182,6 +182,8 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
                               ('Preboot', tools.ROLES['B'], False, uuids['Preboot']),
                               ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=container or main[1], group_with=0)
     image.map.flush()
+    image.map.close()
+    os.fsync(image.handle.fileno())
     image.handle.close()
     return volumes(disk, mkapfs)
 
@@ -214,6 +216,8 @@ def finish(disk, mkapfs):
     image = tools.Image(disk, main[0], main[1])
     tools.grow.grow_container(image, main[1] // PAGE)
     image.map.flush()
+    image.map.close()
+    os.fsync(image.handle.fileno())
     image.handle.close()
     written = {main[0] // PAGE + block for block in image.changed}
     pages = gpt_pages(logical, main[0] + main[1])

@@ -346,17 +346,14 @@ run_real() {
   local py pkg
   py="$(command -v python3 2>/dev/null || true)"
   pkg="$(find_python_pkg 2>/dev/null || true)"
-  if [ -n "$py" ] && [ -n "$pkg" ] && [ -n "$BOOT_IMAGE" ]; then
+  if [ -n "$py" ] && [ -n "$pkg" ] && { [ -n "$BOOT_IMAGE" ] || [ "$MODE" != "C" ]; }; then
     say "[3/4] 连接平板串口代理并执行模式 $MODE（host-run）..."
-    if [ -n "$PORT" ]; then
-      PYTHONPATH="$pkg" "$py" -m foxshuo host-run --mode "$MODE" --work-dir "$session" \
-        --port "$PORT" --boot-image "$BOOT_IMAGE" $([ "$DEBUG_BUILD" = 1 ] && printf '%s' "--debug") \
-        || warn "host-run 未能完成（详见上方输出）；平板端若仍在运行，请按其屏幕提示处理"
-    else
-      PYTHONPATH="$pkg" "$py" -m foxshuo host-run --mode "$MODE" --work-dir "$session" \
-        --boot-image "$BOOT_IMAGE" $([ "$DEBUG_BUILD" = 1 ] && printf '%s' "--debug") \
-        || warn "host-run 未能完成（详见上方输出）；平板端若仍在运行，请按其屏幕提示处理"
-    fi
+    local hr_args=(--mode "$MODE" --work-dir "$session")
+    [ -z "$PORT" ] || hr_args+=(--port "$PORT")
+    [ -z "$BOOT_IMAGE" ] || hr_args+=(--boot-image "$BOOT_IMAGE")
+    [ "$DEBUG_BUILD" != 1 ] || hr_args+=(--debug)
+    PYTHONPATH="$pkg" "$py" -m foxshuo host-run "${hr_args[@]}" \
+      || warn "host-run 未能完成（详见上方输出）；平板端若仍在运行，请按其屏幕提示处理"
     say "[4/4] 备份与日志位于: $session"
     deskflow_guidance
     return 0
