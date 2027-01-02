@@ -13,7 +13,8 @@
 2. **明确告知数据风险**：
    - TB378FC 原厂 Android 16（如 ZUXOS `2.0.10.252` / `.278` / `.320`）默认启用硬件元数据加密（`wrappedkey_v0`），外部安装器**无法无损读取 F2FS 已用空间并缩小**。
    - **模式 A（全新双系统）** 在加密原厂安卓上需要 `--erase-userdata` / 勾选清空安卓数据，**会彻底擦除安卓应用与资料**（重启后 `.320` Android 会自动重建 F2FS 并恢复开机）。引导用户前**必须**提醒先备份重要资料！
-   - **模式 B（升级 macOS）** 和 **模式 C（仅更新引导）** **完全不碰 GPT 分区表与安卓 `userdata`**，可安全保留安卓。
+   - **模式 B（升级 macOS）**：仅在苹果 macOS 底层大版本变化或 `SHNGDATA` 损坏需要重装时使用，**完全不碰 GPT 分区表与安卓 `userdata`**（但会重写 macOS 系统盘）。
+   - **模式 C（仅更新引导 · 保资料增量升级，日常默认首选）**：已有双系统且不换 macOS 底层大版本时使用。**对分区表、安卓 `userdata` 与 macOS `Data` 个人资料 100% 零写入**；省略 `--boot-image` 时仅向平板内存 `tmpfs` 传输约 45 MiB 组件并只读重建新 `boot_a`（含全部最新内核、kext、TurnipMetal 与自研 App），约 1 分钟升级完毕。
 
 ---
 
@@ -59,8 +60,9 @@
 # macOS / Linux（发布包根目录内）
 ./install.sh --dry-run --mode A              # 1. 只校验本地包与打印计划
 ./install.sh --mode A --macos-gib 128 --erase-userdata  # 2. 全新双系统（首次加密安卓）
-./install.sh --mode B                        # 3. 已有双系统无损升级 macOS 与全部驱动
-./install.sh --mode C --boot-image path/to/boot_a.img   # 4. 仅更新 96 MiB boot_a 引导
+./install.sh --mode B                        # 3. 已有双系统重装/大版本升级 macOS（保留安卓）
+./install.sh --mode C                        # 4. 日常保资料增量升级驱动/内核/App（不传 13 GB、不留痕、留空 .img 即自动就地重编）
+./install.sh --mode C --boot-image path/to/boot_a.img   # 5. 可选：直接刷入已有 96 MiB boot_a 镜像
 ```
 
 如果脚本启动 `fastboot boot installer.img` 后串口枚举较慢，支持直接复用现成串口补跑，无需重进：
