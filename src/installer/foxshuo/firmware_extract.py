@@ -49,6 +49,16 @@ VENDOR_MAP = {
 
 SENSOR_SOC_ATTRS = ("hw_platform", "platform_subtype", "platform_subtype_id", "platform_version",
                     "soc_id", "revision")
+# Fallback Qualcomm soc0 attributes for Lenovo TB378FC (SM8750P) when running under a mainline
+# Linux ramdisk kernel whose /sys/devices/soc0 lacks Android downstream sysfs nodes.
+TB378FC_SOC0_DEFAULTS: dict[str, bytes] = {
+    "hw_platform": b"QRD\n",
+    "platform_subtype": b"Unknown\n",
+    "platform_subtype_id": b"0\n",
+    "platform_version": b"131072\n",
+    "soc_id": b"639\n",
+    "revision": b"2.0\n",
+}
 SENSOR_PACK_MAGIC = b"SSCPACK1"
 MAX_PACK = 4 << 20
 MAX_ENTRIES = 8192
@@ -609,10 +619,23 @@ def _add_tree(files: dict, root: Path, prefix: str) -> int:
     return count
 
 
-def build_sensor_pack(rom_config_dir, persist_dir, soc0_dir) -> bytes:
+def _read_soc0_attr(soc0: Path, name: str, defaults: dict[str, bytes] | None) -> tuple[bytes, bool]:
+    path = soc0 / name
+    if not path.is_symlink() and path.is_file():
+        data = path.read_bytes()
+        if data:
+            return data, False
+    if defaults is not None and name in defaults:
+        return defaults[name], True
+    raise FirmwareExtractError(f"expected a regular file: {path} (soc0 attribute)")
+
+
+def build_sensor_pack(rom_config_dir, persist_dir, soc0_dir, *,
+                      allow_missing_persist: bool = False,
+                      soc0_defaults: dict[str, bytes] | None = None) -> bytes:
     """Build sm8750-sensors.pack (SSCPACK1) from the vendor sensor config, persist and soc0 trees."""
     rom = Path(rom_config_dir)
-    persist = Path(persist_dir)
+    persist = Path(persist_dir) if persist_dir is not None else None
     soc0 = Path(soc0_dir)
     files: dict[str, bytes] = {
         "/vendor/etc/sensors/sns_reg_config": _regular(rom / "sns_reg_config", "sensor config"),
@@ -620,21 +643,72 @@ def build_sensor_pack(rom_config_dir, persist_dir, soc0_dir) -> bytes:
     _add_tree(files, rom / "config", "/vendor/etc/sensors/config")
     if "/vendor/etc/sensors/config/json.lst" not in files:
         raise FirmwareExtractError("missing sensor configuration list json.lst")
-    registry = persist / "sensors" / "registry"
-    if registry.is_symlink() or not registry.is_dir():
+    registry = persist / "sensors" / "registry" if persist is not None else None
+    if registry is not None and not registry.is_symlink() and (registry / "registry").is_dir():
+        prefix = "/mnt/vendor/persist/sensors/registry"
+        _add_tree(files, registry / "registry", prefix + "/registry")
+        for name in ("sns_reg_version", "parsed_file_list.csv", "file1", "file2"):
+            if (registry / name).is_file():
+                files[prefix + "/" + name] = _regular(registry / name)
+    elif not allow_missing_persist:
         raise FirmwareExtractError(f"persist sensor registry not found: {registry}")
-    prefix = "/mnt/vendor/persist/sensors/registry"
-    _add_tree(files, registry / "registry", prefix + "/registry")
-    for name in ("sns_reg_version", "parsed_file_list.csv", "file1", "file2"):
-        if (registry / name).is_file():
-            files[prefix + "/" + name] = _regular(registry / name)
-    media = persist / "media"
-    if media.is_dir():
+    media = persist / "media" if persist is not None else None
+    if media is not None and media.is_dir():
         for path in sorted(media.glob("aw_cali*.bin")):
             files["/mnt/vendor/persist/media/" + path.name] = _regular(path)
     for name in SENSOR_SOC_ATTRS:
-        files["/sys/devices/soc0/" + name] = _regular(soc0 / name, "soc0 attribute")
+        files["/sys/devices/soc0/" + name], _used_default = _read_soc0_attr(soc0, name, soc0_defaults)
     return _pack_sensor_files(files)
+
+
+def _synthesize_tablet_sensor_pack(sensors_dir: Path, out_pack: Path, persist_image=None,
+                                   soc0_dir=None) -> dict:
+    """Synthesize sm8750-sensors.pack using persist when readable and TB378FC soc0 fallbacks."""
+    import tempfile
+    soc0 = Path(soc0_dir or "/sys/devices/soc0")
+    soc0_fallback = [
+        name for name in SENSOR_SOC_ATTRS
+        if (soc0 / name).is_symlink() or not (soc0 / name).is_file() or not (soc0 / name).read_bytes()
+    ]
+    has_persist_registry = False
+    persist_note = "absent"
+    with tempfile.TemporaryDirectory(prefix="foxshuo_persist_") as td:
+        p_dir = Path(td)
+        if persist_image is not None and _is_readable_source(Path(persist_image)):
+            try:
+                with Ext4Reader(persist_image) as pext:
+                    try:
+                        cnt = pext.dump_tree("/sensors/registry", p_dir / "sensors" / "registry")
+                        has_persist_registry = cnt > 0 and (p_dir / "sensors" / "registry" / "registry").is_dir()
+                        persist_note = "ok" if has_persist_registry else "empty_registry"
+                    except FirmwareExtractError:
+                        persist_note = "no_registry"
+                    media_dir = p_dir / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        media_entries = pext._iter_dir(pext._lookup("/media")[0])
+                    except FirmwareExtractError:
+                        media_entries = []
+                    for _ino, name, _ft in media_entries:
+                        if name.startswith("aw_cali") and name.endswith(".bin"):
+                            (media_dir / name).write_bytes(pext.read_file(f"/media/{name}"))
+            except Exception as exc:
+                persist_note = f"read_error:{exc}"
+        pack_bytes = build_sensor_pack(
+            sensors_dir,
+            p_dir,
+            soc0,
+            allow_missing_persist=True,
+            soc0_defaults=TB378FC_SOC0_DEFAULTS,
+        )
+    out_pack.write_bytes(pack_bytes)
+    return dict(
+        ok=True,
+        bytes=len(pack_bytes),
+        has_persist_registry=has_persist_registry,
+        persist_status=persist_note,
+        soc0_fallback=soc0_fallback,
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -699,29 +773,18 @@ def extract_firmware(modem_image, vendor_image, out_dir, *, runner=None, debugfs
             sensor_files = extract_sensors_tree(vendor_image, out_dir / "sensors", runner=runner,
                                                debugfs=debugfs)
 
-    if sensors and persist_image is not None and _is_readable_source(Path(persist_image)):
-        soc0 = Path(soc0_dir or "/sys/devices/soc0")
-        if soc0.is_dir() and all((soc0 / attr).is_file() for attr in SENSOR_SOC_ATTRS):
-            import tempfile
-            try:
-                with tempfile.TemporaryDirectory(prefix="foxshuo_persist_") as td, Ext4Reader(persist_image) as pext:
-                    p_dir = Path(td)
-                    pext.dump_tree("/sensors/registry", p_dir / "sensors" / "registry")
-                    media_dir = p_dir / "media"
-                    media_dir.mkdir(parents=True, exist_ok=True)
-                    try:
-                        media_entries = pext._iter_dir(pext._lookup("/media")[0])
-                    except FirmwareExtractError:
-                        media_entries = []
-                    for _ino, name, _ft in media_entries:
-                        if name.startswith("aw_cali") and name.endswith(".bin"):
-                            (media_dir / name).write_bytes(pext.read_file(f"/media/{name}"))
-                    pack_bytes = build_sensor_pack(out_dir / "sensors", p_dir, soc0)
-                    (out_dir / "sm8750-sensors.pack").write_bytes(pack_bytes)
-            except Exception:
-                pass  # persist/sensor-pack is best-effort alongside extracted config tree
+    sensor_pack_info: dict | None = None
+    if sensors:
+        sensor_pack_info = _synthesize_tablet_sensor_pack(
+            out_dir / "sensors",
+            out_dir / "sm8750-sensors.pack",
+            persist_image=persist_image,
+            soc0_dir=soc0_dir,
+        )
 
     summary = dict(out_dir=str(out_dir), files=written, sensors=sensor_files)
+    if sensor_pack_info is not None:
+        summary["sensor_pack"] = sensor_pack_info
     if verify:
         from . import firmware as fw_mod
         report = fw_mod.verify_dir(out_dir, allow_unlisted=allow_unlisted)

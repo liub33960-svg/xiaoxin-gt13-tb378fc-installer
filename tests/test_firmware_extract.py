@@ -295,6 +295,34 @@ class SensorPackTests(unittest.TestCase):
             with self.assertRaises(fx.FirmwareExtractError):
                 fx.build_sensor_pack(rom2, persist2, soc02)
 
+    def test_pack_mainline_soc0_fallback_and_missing_persist(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rom, persist, soc0 = self._trees(root)
+            # Simulate mainline Linux /sys/devices/soc0 lacking downstream attributes
+            for attr in ("hw_platform", "platform_subtype", "platform_subtype_id", "platform_version"):
+                (soc0 / attr).unlink()
+            (soc0 / "soc_id").write_text("639\n")
+            empty_persist = root / "empty_persist"
+            empty_persist.mkdir()
+            blob = fx.build_sensor_pack(
+                rom,
+                empty_persist,
+                soc0,
+                allow_missing_persist=True,
+                soc0_defaults=fx.TB378FC_SOC0_DEFAULTS,
+            )
+            self.assertTrue(blob.startswith(b"SSCPACK1"))
+            out = root / "sm8750-sensors.pack"
+            out.write_bytes(blob)
+            self.assertTrue(firmware.check_sensor_pack(out)["ok"])
+            self.assertIn(b"/vendor/etc/sensors/sns_reg_config", blob)
+            self.assertIn(b"/vendor/etc/sensors/config/json.lst", blob)
+            self.assertIn(b"/sys/devices/soc0/hw_platform", blob)
+            self.assertIn(b"/sys/devices/soc0/soc_id", blob)
+            self.assertIn(b"QRD\n", blob)
+            self.assertNotIn(b"/mnt/vendor/persist/sensors/registry", blob)
+
 
 class ExtractFirmwareTests(unittest.TestCase):
     def test_extract_13_files_and_sensors_with_fake_debugfs(self):
@@ -328,6 +356,14 @@ class ExtractFirmwareTests(unittest.TestCase):
             report = firmware.verify_dir(out, manifest=manifest)
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["ok_count"], 13)
+            # Even without persist_image or full Android soc0 sysfs, extract_firmware synthesizes sm8750-sensors.pack
+            self.assertTrue(res["sensor_pack"]["ok"])
+            pack_path = out / "sm8750-sensors.pack"
+            self.assertTrue(firmware.check_sensor_pack(pack_path)["ok"])
+            blob = pack_path.read_bytes()
+            self.assertIn(b"/vendor/etc/sensors/sns_reg_config", blob)
+            self.assertIn(b"/vendor/etc/sensors/config/json.lst", blob)
+            self.assertIn(b"/sys/devices/soc0/soc_id", blob)
 
     def test_debugfs_failure_and_missing_inputs(self):
         with tempfile.TemporaryDirectory() as td:
