@@ -425,20 +425,30 @@ def build_initramfs(root: Path, work: Path) -> tuple[bytes, bytes]:
 
 def build_boot_image(kernel: bytes, dtb: bytes | None, *, dtb_mode: str, initramfs: bytes, cmdline: str,
                      key_pem: str | bytes, boot_bytes: int, salt: bytes = b"\x00" * 32,
-                     props=boot_pack.AVB_DEFAULT_PROPS) -> dict:
-    """Assemble an Android boot v2 payload (header + kernel + ramdisk + independent DTB section)
-    and seal it with a pure-Python signed AVB hash footer into the boot partition size."""
+                     props=boot_pack.AVB_DEFAULT_PROPS,
+                     addresses: tuple[int, int, int, int] = boot_v2.DEFAULT_ADDRESSES) -> dict:
+    """Assemble an Android boot v2 payload (header + gzip kernel + ramdisk + independent DTB)
+    and seal it with a pure-Python signed AVB hash footer into the boot partition size.
+
+    The arm64 Linux Image is gzip-compressed deterministically (level 9, mtime 0), exactly like
+    upstream tools/installer-build ("ABL inflates a gzip kernel"): the 36.5 MB stock .278 Image
+    shrinks to ~14.5 MB in the 96 MiB boot_a, and ABL's boot v2 loader handles gzip kernels.
+    Load addresses come from boot_v2.DEFAULT_ADDRESSES (non-overlapping, 64 MiB ramdisk / 96 MiB
+    DTB) and boot_v2.build_boot_v2 refuses any layout whose RAM spans collide.
+    """
     if boot_bytes > HARD_LIMIT:
         raise BuildError(f"boot_bytes {boot_bytes} exceeds the 96 MiB boot_a limit ({HARD_LIMIT})")
     if boot_bytes % 4096:
         raise BuildError("boot_bytes must be a multiple of 4096")
     dtb_section = dtb if (dtb is not None and dtb_mode == "embed") else b""
+    kernel_image = gzip.compress(kernel, 9, mtime=0)
     try:
-        payload = boot_v2.build_boot_v2(kernel, initramfs, dtb_section, cmdline=cmdline)
+        payload = boot_v2.build_boot_v2(kernel_image, initramfs, dtb_section, cmdline=cmdline,
+                                        addresses=addresses)
     except boot_v2.BootV2Error as exc:
         raise BuildError(f"cannot build Android boot v2 image: {exc}") from None
     parsed_header = boot_v2.parse_boot_v2(payload, verify_id=True)
-    if parsed_header["kernel"] != kernel or parsed_header["ramdisk"] != initramfs \
+    if parsed_header["kernel"] != kernel_image or parsed_header["ramdisk"] != initramfs \
             or parsed_header["dtb"] != dtb_section:
         raise BuildError("boot v2 payload self-check failed: section bytes differ from inputs")
     budget = boot_bytes - AVB_RESERVE
@@ -446,7 +456,7 @@ def build_boot_image(kernel: bytes, dtb: bytes | None, *, dtb_mode: str, initram
         raise BuildError(
             "installer.img does not fit into the boot partition:\n"
             f"  header page        4096 B (Android boot v2, header_size {boot_v2.HEADER_V2_SIZE})\n"
-            f"  kernel              {len(kernel)} B (arm64 Image)\n"
+            f"  kernel              {len(kernel_image)} B (gzip arm64 Image; {len(kernel)} B uncompressed)\n"
             f"  ramdisk             {len(initramfs)} B (gzip initramfs)\n"
             f"  dtb section         {len(dtb_section)} B (v2 dtb_size; independent of the kernel)\n"
             f"  total payload       {len(payload)} B vs budget {budget} B "
@@ -457,7 +467,7 @@ def build_boot_image(kernel: bytes, dtb: bytes | None, *, dtb_mode: str, initram
                                                key_pem=key_pem, props=props, salt=salt)
     except boot_pack.BootPackError as exc:
         raise BuildError(f"AVB sealing failed: {exc}") from None
-    return dict(sealed=sealed, payload=payload, dtb_section=dtb_section,
+    return dict(sealed=sealed, payload=payload, dtb_section=dtb_section, kernel_image=kernel_image,
                 dtb_offset=parsed_header["dtb_off"] if dtb_section else None,
                 parsed=parsed_header)
 
@@ -485,8 +495,30 @@ def verify_installer(image: bytes, *, key_pem: str | bytes, expect_sums: bytes |
         problems.append("ramdisk_size is 0 (initramfs missing)")
     if not parsed["ramdisk"].startswith(b"\x1f\x8b"):
         problems.append("ramdisk is not gzip compressed")
-    if not boot_v2.is_arm64_image(parsed["kernel"]):
-        problems.append("kernel section is not an arm64 Linux Image")
+    kernel_blob = parsed["kernel"]
+    kernel_ok = False
+    if kernel_blob.startswith(boot_v2.GZIP_MAGIC):
+        try:
+            kernel_plain = gzip.decompress(kernel_blob)
+        except (OSError, EOFError, ValueError) as exc:
+            problems.append(f"kernel gzip cannot be decompressed: {exc}")
+        else:
+            kernel_ok = boot_v2.is_arm64_image(kernel_plain)
+            if not kernel_ok:
+                problems.append("gzip kernel payload is not an arm64 Linux Image")
+    else:
+        problems.append("kernel is not gzip compressed (boot v2 kernel must be a deterministic gzip Image)")
+        kernel_ok = boot_v2.is_arm64_image(kernel_blob)
+    if kernel_ok:
+        # The inflated kernel (Image header image_size, including BSS) and the ramdisk/DTB must
+        # not overlap at their header load addresses.
+        try:
+            footprint, kernel_note = boot_v2.kernel_payload_info(kernel_blob)
+            boot_v2.check_load_layout(
+                (parsed["kernel_addr"], parsed["ramdisk_addr"], parsed["tags_addr"], parsed["dtb_addr"]),
+                footprint, parsed["ramdisk_size"], parsed["dtb_size"], kernel_note=kernel_note)
+        except boot_v2.BootV2Error as exc:
+            problems.append(f"load layout: {exc}")
     if parsed["dtb_size"]:
         if parsed["dtb"][:4] != b"\xd0\x0d\xfe\xed":
             problems.append("dtb section does not start with the FDT magic d00dfeed")
@@ -568,6 +600,8 @@ def build_installer(args) -> dict:
         boot_bytes=args.boot_bytes, limit_bytes=HARD_LIMIT, payload_bytes=len(parts["payload"]),
         kernel_source=args.kernel_source, kernel_origin=kernel_origin,
         kernel_sha256=hashlib.sha256(kernel).hexdigest(), kernel_bytes=len(kernel),
+        kernel_packed="gzip", kernel_gz_bytes=len(parts["kernel_image"]),
+        kernel_footprint_bytes=boot_v2.kernel_payload_info(parts["kernel_image"])[0],
         kernel_addr=parsed["kernel_addr"], ramdisk_addr=parsed["ramdisk_addr"],
         tags_addr=parsed["tags_addr"], dtb_addr=parsed["dtb_addr"],
         dtb_origin=dtb_origin, dtb_sha256=dtb_sha, dtb_bytes=len(dtb) if dtb is not None else 0,

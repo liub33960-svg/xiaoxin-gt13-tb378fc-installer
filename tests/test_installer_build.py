@@ -31,8 +31,10 @@ TARGET = V2 / "resources" / "keys" / "avb_testkey_rsa4096.pem"
 STOCK_BOOT = V2.parent / "stage0_boot" / "boot_a_278.img"
 
 
-def make_kernel(size: int = 8192, seed: int = 0x11) -> bytes:
+def make_kernel(size: int = 8192, seed: int = 0x11, *, image_size: int | None = None) -> bytes:
     img = bytearray((seed + i * 7) & 0xFF for i in range(size))
+    struct.pack_into("<Q", img, 0x8, 0)                       # arm64 Image text_offset
+    struct.pack_into("<Q", img, 0x10, size if image_size is None else image_size)  # image_size
     img[0x38:0x3C] = boot_v4.ARM64_MAGIC
     return bytes(img)
 
@@ -158,6 +160,98 @@ class BootV2Tests(unittest.TestCase):
         with self.assertRaises(boot_v2.BootV2Error) as ctx:
             boot_v2.parse_boot_v2(bytes(img), verify_id=True)
         self.assertIn("SHA-1", str(ctx.exception))
+
+    def test_load_addresses_do_not_overlap_and_defaults_are_safe(self):
+        ka, ra, tags, da = boot_v2.DEFAULT_ADDRESSES
+        self.assertEqual((ka, ra, tags, da), (0x8000, 0x04000000, 0x100, 0x06000000))
+        # stock .278 Image: 36,456,960 B file with image_size 37,093,376 B (BSS tail reserved)
+        stock = make_kernel(36_456_960, image_size=37_093_376)
+        footprint, note = boot_v2.kernel_payload_info(stock)
+        self.assertEqual(footprint, 37_093_376)
+        self.assertIn("arm64 Image", note)
+        # default layout: 35.4 MiB kernel / 17.14 MiB gzip ramdisk / 0.49 MiB DTB all disjoint
+        boot_v2.check_load_layout(boot_v2.DEFAULT_ADDRESSES, footprint, 17_969_282, 509_324,
+                                  kernel_note=note)
+        self.assertLess(ka + footprint, ra, "kernel must end before ramdisk_addr")
+        self.assertLess(ra + 17_969_282, da, "ramdisk must end before dtb_addr")
+        # the old stock-vendor_boot addresses (0x8000 / 0x1000000 / 0x1F00000) collided with both
+        with self.assertRaises(boot_v2.BootV2Error) as ctx:
+            boot_v2.check_load_layout((0x8000, 0x01000000, 0x100, 0x01F00000),
+                                      footprint, 17_969_282, 509_324, kernel_note=note)
+        msg = str(ctx.exception)
+        self.assertIn("overlap", msg)
+        self.assertIn("kernel", msg)
+        self.assertIn("ramdisk", msg)
+        self.assertIn("dtb", msg)
+        for hexspan in ("0x00008000", "0x02368000", "0x01000000", "0x01f00000"):
+            self.assertIn(hexspan, msg)
+
+    def test_overlapping_addresses_are_rejected_by_builder(self):
+        # a 20 MB kernel at 0x8000 runs through a ramdisk at 0x1000000 (16 MiB)
+        big = make_kernel(20_000_000)
+        with self.assertRaises(boot_v2.BootV2Error) as ctx:
+            boot_v2.build_boot_v2(big, b"R" * 4096, make_dtb(512),
+                                  addresses=(0x8000, 0x01000000, 0x100, 0x06000000))
+        msg = str(ctx.exception)
+        self.assertIn("overlap", msg)
+        self.assertIn("kernel", msg)
+        self.assertIn("ramdisk", msg)
+        # gzip does not hide the collision: the inflated Image (image_size) is what must fit
+        gz = gzip.compress(big, 9, mtime=0)
+        self.assertLess(len(gz), 0x1000000, "gzip blob alone would fit, inflated image must not")
+        with self.assertRaises(boot_v2.BootV2Error) as ctx:
+            boot_v2.build_boot_v2(gz, b"R" * 4096, make_dtb(512),
+                                  addresses=(0x8000, 0x01000000, 0x100, 0x06000000))
+        self.assertIn("overlap", str(ctx.exception))
+        self.assertIn("gzip arm64 Image", str(ctx.exception))
+        # a small kernel but ramdisk_addr == dtb_addr still collides
+        with self.assertRaises(boot_v2.BootV2Error) as ctx:
+            boot_v2.build_boot_v2(make_kernel(4096), b"R" * 4096, make_dtb(512),
+                                  addresses=(0x8000, 0x02000000, 0x100, 0x02000000))
+        msg = str(ctx.exception)
+        self.assertIn("ramdisk", msg)
+        self.assertIn("dtb", msg)
+        # the builder also refuses a corrupt gzip kernel
+        with self.assertRaises(boot_v2.BootV2Error) as ctx:
+            boot_v2.build_boot_v2(b"\x1f\x8b" + b"not-gzip" * 8, b"R" * 64, make_dtb(512))
+        self.assertIn("cannot be decompressed", str(ctx.exception))
+
+    def test_gzip_kernel_roundtrip_and_layout(self):
+        plain = make_kernel(20000)
+        gz = gzip.compress(plain, 9, mtime=0)
+        self.assertEqual(gzip.decompress(gz), plain)
+        img = boot_v2.build_boot_v2(gz, b"R" * 4096, make_dtb(512), cmdline="rdinit=/init")
+        parsed = boot_v2.parse_boot_v2(img, verify_id=True)
+        self.assertEqual(parsed["kernel"], gz)
+        self.assertEqual(gzip.decompress(parsed["kernel"]), plain)
+        self.assertEqual(parsed["kernel_addr"], 0x8000)
+        self.assertEqual(parsed["ramdisk_addr"], 0x04000000)
+        self.assertEqual(parsed["dtb_addr"], 0x06000000)
+        footprint, note = boot_v2.kernel_payload_info(gz)
+        self.assertEqual(footprint, len(plain))
+        self.assertEqual(note, "gzip arm64 Image")
+        self.assertLess(parsed["kernel_addr"] + footprint, parsed["ramdisk_addr"])
+
+    def test_build_boot_image_gzips_kernel_and_checks_overlap(self):
+        key = TARGET.read_text()
+        plain = make_kernel(20000)
+        parts = bi.build_boot_image(plain, make_dtb(512), dtb_mode="embed",
+                                    initramfs=b"\x1f\x8b" + b"R" * 100, cmdline="rdinit=/init",
+                                    key_pem=key, boot_bytes=16 * 1024 * 1024)
+        self.assertEqual(parts["kernel_image"], gzip.compress(plain, 9, mtime=0))
+        self.assertTrue(parts["parsed"]["kernel"].startswith(b"\x1f\x8b"))
+        self.assertEqual(gzip.decompress(parts["parsed"]["kernel"]), plain)
+        self.assertLess(parts["parsed"]["kernel_size"], len(plain))
+        # an explicit old overlapping address tuple is refused end-to-end
+        big = make_kernel(20_000_000)
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.build_boot_image(big, make_dtb(512), dtb_mode="embed",
+                                initramfs=b"\x1f\x8b" + b"R" * 100, cmdline="rdinit=/init",
+                                key_pem=key, boot_bytes=16 * 1024 * 1024,
+                                addresses=(0x8000, 0x01000000, 0x100, 0x01F00000))
+        msg = str(ctx.exception)
+        self.assertIn("overlap", msg)
+        self.assertIn("ramdisk", msg)
 
     def test_list_socs_rewrites_root_msm_id(self):
         base = make_fdt_with_msm([(639, 65536)], model="Qualcomm Technologies, Inc. SunP SoC",
@@ -495,6 +589,7 @@ class EndToEndBuildTests(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp(prefix="foxshuo_build_e2e_"))
         cls.sysroot = make_sysroot(cls.tmp / "sysroot")
         cls.kernel = make_kernel(20000)
+        cls.kernel_gz = gzip.compress(cls.kernel, 9, mtime=0)
         cls.kernel_path = cls.tmp / "Image"
         cls.kernel_path.write_bytes(cls.kernel)
         cls.dtb = make_dtb(1024)
@@ -529,11 +624,20 @@ class EndToEndBuildTests(unittest.TestCase):
         self.assertEqual(parsed["page_size"], 4096)
         self.assertEqual(parsed["cmdline"], bi.DEFAULT_CMDLINE)
         self.assertIn("rdinit=/init", parsed["cmdline"])
-        self.assertEqual(parsed["kernel_size"], len(self.kernel))
-        self.assertEqual(parsed["kernel"], self.kernel, "kernel must not carry an appended DTB")
+        # kernel is deterministic gzip (level 9, mtime 0) and still has no appended DTB
+        self.assertEqual(parsed["kernel"], self.kernel_gz)
+        self.assertEqual(parsed["kernel_size"], len(self.kernel_gz))
+        self.assertTrue(parsed["kernel"].startswith(b"\x1f\x8b"))
+        self.assertEqual(gzip.decompress(parsed["kernel"]), self.kernel)
         self.assertEqual(parsed["dtb_size"], len(self.dtb))
         self.assertEqual(parsed["dtb"], self.dtb)
-        ramdisk_off = 4096 + (len(self.kernel) + 4095) // 4096 * 4096
+        # non-overlapping v2 load addresses: kernel (inflated image_size) before ramdisk before dtb
+        self.assertEqual((parsed["kernel_addr"], parsed["ramdisk_addr"], parsed["tags_addr"],
+                          parsed["dtb_addr"]), boot_v2.DEFAULT_ADDRESSES)
+        self.assertLess(parsed["kernel_addr"] + self.summary["kernel_footprint_bytes"],
+                        parsed["ramdisk_addr"])
+        self.assertLess(parsed["ramdisk_addr"] + parsed["ramdisk_size"], parsed["dtb_addr"])
+        ramdisk_off = 4096 + (len(self.kernel_gz) + 4095) // 4096 * 4096
         self.assertEqual(parsed["ramdisk_off"], ramdisk_off)
         expected_dtb_off = ramdisk_off + (len(parsed["ramdisk"]) + 4095) // 4096 * 4096
         self.assertEqual(parsed["dtb_off"], expected_dtb_off)
@@ -566,6 +670,13 @@ class EndToEndBuildTests(unittest.TestCase):
         self.assertEqual(meta["version"], "9.9.9-e2e")
         self.assertEqual(meta["kernel_source"], "mainline")
         self.assertEqual(meta["kernel_sha256"], hashlib.sha256(self.kernel).hexdigest())
+        self.assertEqual(meta["kernel_bytes"], len(self.kernel))
+        self.assertEqual(meta["kernel_packed"], "gzip")
+        self.assertEqual(meta["kernel_gz_bytes"], len(self.kernel_gz))
+        self.assertEqual(meta["kernel_footprint_bytes"], len(self.kernel))
+        self.assertEqual(meta["kernel_addr"], 0x8000)
+        self.assertEqual(meta["ramdisk_addr"], 0x04000000)
+        self.assertEqual(meta["dtb_addr"], 0x06000000)
         self.assertEqual(meta["dtb_sha256"], hashlib.sha256(self.dtb).hexdigest())
         self.assertEqual(meta["dtb_mode"], "embed")
         self.assertEqual(meta["boot_header"], "android-v2")
@@ -610,7 +721,7 @@ class EndToEndBuildTests(unittest.TestCase):
             "--dtb-mode", "none", "--out", str(out), "--boot-bytes", str(12 * 1024 * 1024)])
         s = bi.build_installer(args)
         parsed = boot_v2.parse_boot_v2((out / "installer.img").read_bytes())
-        self.assertEqual(parsed["kernel_size"], len(self.kernel))
+        self.assertEqual(parsed["kernel"], self.kernel_gz)
         self.assertEqual(parsed["dtb_size"], 0)
         self.assertEqual(s["dtb_mode"], "none")
         self.assertEqual(s["dtb_section_bytes"], 0)
@@ -668,6 +779,27 @@ class EndToEndBuildTests(unittest.TestCase):
         with self.assertRaises(bi.BuildError) as ctx:
             bi.build_installer(args)
         self.assertIn("96 MiB", str(ctx.exception))
+
+    def test_verify_rejects_overlapping_load_addresses(self):
+        # Re-sign a payload whose header puts ramdisk_addr inside the kernel: AVB and the boot v2
+        # id stay valid, but verify_installer must still refuse the RAM overlap.
+        payload = bytearray(self.image[:self.summary["payload_bytes"]])
+        struct.pack_into("<I", payload, 20, 0x00009000)      # ramdisk_addr inside kernel 0x8000..
+        sealed = boot_pack.avb_add_hash_footer(bytes(payload), partition_size=16 * 1024 * 1024,
+                                               partition_name="boot", key_pem=TARGET.read_text(),
+                                               props=boot_pack.AVB_DEFAULT_PROPS, salt=b"\x00" * 32)
+        with self.assertRaises(bi.BuildError) as ctx:
+            bi.verify_installer(sealed, key_pem=TARGET.read_text(), limit=bi.HARD_LIMIT,
+                                expect_sums=self.sums.read_bytes())
+        msg = str(ctx.exception)
+        self.assertIn("load layout", msg)
+        self.assertIn("overlap", msg)
+        parsed = boot_v2.parse_boot_v2(sealed)
+        self.assertEqual(parsed["ramdisk_addr"], 0x00009000)
+        # the real at-rest addresses pass the same layout check with the inflated kernel footprint
+        footprint, note = boot_v2.kernel_payload_info(parsed["kernel"])
+        boot_v2.check_load_layout(boot_v2.DEFAULT_ADDRESSES, footprint, parsed["ramdisk_size"],
+                                  parsed["dtb_size"], kernel_note=note)
 
     def test_verify_detects_tampering(self):
         bad = bytearray(self.image)

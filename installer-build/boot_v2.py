@@ -31,8 +31,10 @@ the same tree on any TB378FC SoC revision.  Stock images/DTBs are NEVER stored i
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import struct
+import zlib
 
 BOOT_MAGIC = b"ANDROID!"
 VENDOR_BOOT_MAGIC = b"VNDRBOOT"
@@ -43,10 +45,23 @@ CMDLINE_SIZE = 512            # BOOT_ARGS_SIZE: 512-byte field (max 511 bytes + 
 MAX_CMDLINE_BYTES = CMDLINE_SIZE - 1
 ARM64_MAGIC = b"ARM\x64"
 ARM64_MAGIC_OFFSET = 0x38
+ARM64_IMAGE_SIZE_OFFSET = 0x10     # arm64 Image header: text_offset[8] @0x8, image_size[8] @0x10
+GZIP_MAGIC = b"\x1f\x8b"
+MAX_KERNEL_FOOTPRINT = 512 * 1024 * 1024  # sanity cap for Image image_size (text + BSS)
 
-# Android boot v2 load addresses (mkbootimg defaults, identical to what stock vendor_boot_b.img
-# carries in its header and to the fallback in upstream tools/boot-hook.py).
-DEFAULT_ADDRESSES = (0x00008000, 0x01000000, 0x00000100, 0x01F00000)  # kernel, ramdisk, tags, dtb
+# Android boot v2 load addresses (kernel_addr, ramdisk_addr, tags_addr, dtb_addr).
+#
+# NEVER reuse stock vendor_boot_b.img's legacy 0x8000 / 0x1000000 / 0x1F00000 again: our plain
+# kernel is 36,456,960 B (header image_size 37,093,376 B = 35.4 MiB), so at 0x8000 it spans
+# 0x00008000..0x02368000 and runs straight through both the ramdisk at 0x01000000 (16 MiB) and
+# the DTB at 0x01F00000 (31 MiB); the bootloader copies all three to their header addresses and
+# the sections overwrite each other before the kernel starts (Lenovo logo hang, zero pstore).
+# Non-overlapping TB378FC layout (64 MiB ramdisk, 96 MiB DTB, tags unchanged far below kernel):
+#   kernel   0x00008000 .. <= 0x04000000  (35.4 MiB footprint; gzip image is ~14.5 MB)
+#   ramdisk  0x04000000 .. <= 0x06000000  (gzip initramfs ~17.1 MiB)
+#   dtb      0x06000000 ..                 (SunP DTB 509,324 B -> 0x0607c58c)
+#   tags     0x00000100 ..                 (ATAGs / boot params, far below 0x8000)
+DEFAULT_ADDRESSES = (0x00008000, 0x04000000, 0x00000100, 0x06000000)  # kernel, ramdisk, tags, dtb
 
 # TB378FC (zhiyu) SoC ids from upstream boards/zhiyu/board.toml [boot] socs (each pair is
 # (qcom,msm-id, variant); list_socs writes all four so ABL matches any SoC revision).
@@ -68,6 +83,82 @@ def _pad(data: bytes, boundary: int = PAGE_SIZE) -> bytes:
 def is_arm64_image(blob: bytes) -> bool:
     """True when BLOB carries the arm64 Linux Image header magic at offset 0x38."""
     return len(blob) >= ARM64_MAGIC_OFFSET + 4 and blob[ARM64_MAGIC_OFFSET:ARM64_MAGIC_OFFSET + 4] == ARM64_MAGIC
+
+
+def kernel_payload_info(kernel: bytes) -> tuple[int, str]:
+    """Return (RAM footprint in bytes, representation note) for a kernel section at kernel_addr.
+
+    Handles a plain arm64 Linux Image and a gzip-compressed arm64 Image (ABL inflates it).  The
+    footprint is max(bytes present in the boot image, Image header image_size, decompressed
+    bytes): stock .278 Image has image_size 37,093,376 > file length 36,456,960 because the
+    header reserves the BSS tail, and a gzip stream is much smaller than the RAM image it
+    inflates to.  Overlap checks must reserve the inflated size, not just the compressed size.
+    """
+    if not kernel:
+        raise BootV2Error("kernel image is empty")
+    raw = kernel
+    present = len(kernel)
+    note = "arm64 Image"
+    if kernel[:2] == GZIP_MAGIC:
+        note = "gzip arm64 Image"
+        try:
+            raw = gzip.decompress(kernel)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise BootV2Error(f"kernel is gzip-compressed but cannot be decompressed: {exc}") from None
+        present = max(present, len(raw))
+    if not is_arm64_image(raw):
+        return present, note
+    if len(raw) < ARM64_IMAGE_SIZE_OFFSET + 8:
+        raise BootV2Error("arm64 kernel Image header is truncated (missing image_size at 0x10)")
+    image_size = struct.unpack_from("<Q", raw, ARM64_IMAGE_SIZE_OFFSET)[0]
+    if image_size < 64 or image_size > MAX_KERNEL_FOOTPRINT:
+        raise BootV2Error(f"arm64 kernel Image has implausible image_size {image_size} "
+                          f"(0x{image_size:x}); expected 64 <= image_size <= {MAX_KERNEL_FOOTPRINT}")
+    return max(present, image_size), note
+
+
+def _regions_overlap(start_a: int, len_a: int, start_b: int, len_b: int) -> bool:
+    return len_a > 0 and len_b > 0 and start_a < start_b + len_b and start_b < start_a + len_a
+
+
+def check_load_layout(addresses: tuple[int, int, int, int], kernel_size: int, ramdisk_size: int,
+                      dtb_size: int, *, kernel_note: str = "") -> None:
+    """Reject boot v2 load regions that overlap in RAM (raises BootV2Error with the ranges).
+
+    The bootloader copies kernel/ramdisk/dtb to kernel_addr/ramdisk_addr/dtb_addr.  A region that
+    overlaps another is overwritten before the kernel starts, which on TB378FC shows up as a
+    silent hang at the Lenovo logo with nothing in pstore.  KERNEL_SIZE must be the inflated
+    footprint from kernel_payload_info(), never only the gzip byte length.
+    """
+    ka, ra, _tags, da = (int(a) for a in addresses)
+    regions = [
+        ("kernel", ka, int(kernel_size), kernel_note),
+        ("ramdisk", ra, int(ramdisk_size), ""),
+        ("dtb", da, int(dtb_size), ""),
+    ]
+    for i in range(len(regions)):
+        name_a, start_a, len_a, _note_a = regions[i]
+        if len_a <= 0:
+            continue
+        for j in range(i + 1, len(regions)):
+            name_b, start_b, len_b, _note_b = regions[j]
+            if not _regions_overlap(start_a, len_a, start_b, len_b):
+                continue
+            lines = []
+            for name, start, length, note in regions:
+                if length <= 0:
+                    continue
+                suffix = f" ({note})" if note else ""
+                lines.append(f"  {name:<7} [0x{start:08x}, 0x{start + length:08x}) "
+                             f"{length:,} B{suffix}")
+            raise BootV2Error(
+                f"boot v2 load regions overlap in RAM: {name_a} and {name_b}\n"
+                + "\n".join(lines)
+                + "\n  the bootloader copies kernel/ramdisk/dtb to kernel_addr/ramdisk_addr/dtb_addr, "
+                  "so overlapping ranges corrupt each other before the kernel starts; use "
+                  f"non-overlapping addresses (defaults kernel=0x{DEFAULT_ADDRESSES[0]:08x} "
+                  f"ramdisk=0x{DEFAULT_ADDRESSES[1]:08x} tags=0x{DEFAULT_ADDRESSES[2]:08x} "
+                  f"dtb=0x{DEFAULT_ADDRESSES[3]:08x})")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -99,6 +190,11 @@ def build_boot_v2(kernel: bytes, ramdisk: bytes, dtb: bytes | None = None, *,
     for label, value in (("kernel_addr", ka), ("ramdisk_addr", ra), ("tags_addr", tags)):
         if not 0 <= value <= 0xFFFFFFFF:
             raise BootV2Error(f"{label} out of range")
+    # Refuse overlapping RAM regions before writing anything: the kernel footprint covers the
+    # decompressed arm64 Image image_size (gzip inflated), ramdisk is the initramfs as-is, dtb
+    # is the independent v2 section.
+    kernel_footprint, kernel_note = kernel_payload_info(kernel)
+    check_load_layout(addresses, kernel_footprint, len(ramdisk), len(dtb), kernel_note=kernel_note)
     header = bytearray(page_size)
     # magic, kernel_size, kernel_addr, ramdisk_size, ramdisk_addr, second_size, second_addr,
     # tags_addr, page_size, header_version, os_version
