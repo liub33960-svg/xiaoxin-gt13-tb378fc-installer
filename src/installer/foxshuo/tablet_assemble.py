@@ -33,7 +33,7 @@ import tempfile
 import tomllib
 from pathlib import Path, PurePosixPath
 
-from . import apple_aea, apple_fetch, boot_pack as bp, boot_parts, store as store_mod
+from . import apple_aea, apple_fetch, boot_pack as bp, boot_parts, store as store_mod, tablet_identity as tid
 from .disk import Disk
 
 PAGE = 4096
@@ -556,11 +556,13 @@ def link_kernel_collection(repo_dir: Path, build_dir: Path, out_lz4: Path, out_r
 
 def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Path, *,
                     product: str = "TB378FC", debug: bool = False,
-                    env_extra: dict[str, str] | None = None) -> Path:
-    """Build `zhiyu-26c91.adt` bound to the generated APFS System volume UUID."""
+                    env_extra: dict[str, str] | None = None,
+                    identity: tid.TabletIdentity | None = None) -> Path:
+    """Build `zhiyu-26c91.adt` bound to the generated APFS System volume UUID and tablet identity."""
     repo_dir = Path(repo_dir)
     out_adt = Path(out_adt)
     out_adt.parent.mkdir(parents=True, exist_ok=True)
+    active_identity = identity or tid.generate_random_identity()
     boot_kc = runpy.run_path(str(repo_dir / "tools/boot-build-kc.py"))
     board_mod = runpy.run_path(str(repo_dir / "tools/board.py"))
     with tempfile.TemporaryDirectory(dir=out_adt.parent) as td:
@@ -587,6 +589,10 @@ def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Pat
         finally:
             os.environ.clear()
             os.environ.update(prev_env)
+        identity_path.write_text(
+            tid.patch_identity_toml(identity_path.read_text(encoding="utf-8"), active_identity),
+            encoding="utf-8",
+        )
         (device / "board.toml").symlink_to(identity_path)
         (device / "configs/k27-gop-display.toml").symlink_to(board_mod["GOP"])
         modules = work / "UniXNU/scripts"
@@ -598,10 +604,11 @@ def build_board_adt(repo_dir: Path, hw_dtb: Path, system_uuid: str, out_adt: Pat
              "--dtb-in", str(hw_dtb),
              "--identity", str(identity_path),
              "--root-volume-uuid", bp.canonical_uuid(system_uuid),
-             "--unique-chip-id", boot_kc["PLACEHOLDER_ECID"],
+             "--unique-chip-id", active_identity.ecid_hex,
              "--data", "--trust"],
             check=True, env=env, stdout=subprocess.DEVNULL,
         )
+        out_adt.write_bytes(tid.patch_adt_nvram(out_adt.read_bytes(), active_identity))
     return out_adt
 
 
@@ -876,7 +883,7 @@ def _build_boot_from_layout(*, ctx: dict, window_dev: Path, layout: dict, logica
     base_trust = apple_trust.apple_bundle(ctx["apple_dir"], apple_members)
     final_trust = trust_gate.make_trust(inv["records"], base_trust)
 
-    emit("kc_adt", 0.8, "链接 KernelCollection 并生成设备树")
+    emit("kc_adt", 0.8, "链接 KernelCollection 并生成设备树与唯一硬件身份")
     boot_out_dir = Path(boot_out_dir)
     parts_dir = boot_out_dir / "parts"
     shutil.rmtree(parts_dir, ignore_errors=True)
@@ -884,8 +891,9 @@ def _build_boot_from_layout(*, ctx: dict, window_dev: Path, layout: dict, logica
         (parts_dir / sub).mkdir(parents=True, exist_ok=True)
     link_kernel_collection(repo_dir, build_dir, parts_dir / boot_parts.KC_LZ4,
                            parts_dir / boot_parts.KC_RAW_SIZE, env_extra=env_extra)
+    identity, _ = tid.resolve_tablet_identity(stock_boot_a)
     build_board_adt(repo_dir, boot_dir / "zhiyu.hw.dtb", chosen_uuid, parts_dir / boot_parts.ADT,
-                    debug=debug, env_extra=env_extra)
+                    debug=debug, env_extra=env_extra, identity=identity)
 
     for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
         fname = Path(rel).name
