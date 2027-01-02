@@ -284,6 +284,129 @@ class TabletAssembleUnitTests(unittest.TestCase):
                 kc_sha,
             )
 
+    def test_assemble_on_tablet_creates_vol_tmp_and_runs_sequence(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            scratch = tmp / "scratch"
+            scratch.mkdir()
+            (scratch / "apple").mkdir()
+            (scratch / "prebuilt").mkdir()
+            fw_dir = tmp / "firmware"
+            fw_dir.mkdir()
+            boot_out = tmp / "boot_out"
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            for tool in ("mkapfs", "apfsck", "macho-inventory"):
+                (bin_dir / tool).write_bytes(b"ELF")
+            apfs_ko = tmp / "apfs.ko"
+            apfs_ko.write_bytes(b"KO")
+            upstream = tmp / "upstream"
+            (upstream / "image").mkdir(parents=True)
+            (upstream / "tools/build-support").mkdir(parents=True)
+            for mod_name, body in (
+                ("image/apfs_vm.py",
+                 "class Local:\n"
+                 "    def __init__(self, w, m, p): self.work = w / 'tools'; self.work.mkdir(parents=True, exist_ok=True)\n"),
+                ("image/apple_trust.py",
+                 "def apple_bundle(cache, members): return b'BASETRUST'\n"),
+                ("image/build_volumes.py",
+                 "import tempfile\n"
+                 "UUID = {'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}\n"
+                 "def system(tools, dev, logical, fn, recipe, in_system=False, tmp=None, grown=None):\n"
+                 "    assert tmp is not None and tmp.is_dir(), f'vol-tmp must exist: {tmp}'\n"
+                 "    with tempfile.TemporaryDirectory(dir=tmp) as d: pass\n"
+                 "    return {'main': {'offset': 0, 'size': grown, 'volumes': [{'role': 0x1, 'index': 0, 'uuid': 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE'}]}}\n"
+                 "def project_size_mib(recipe): return 64\n"
+                 "def empty(p, sz): p.write_bytes(b'\\x00' * 4096)\n"
+                 "def project(tools, img, tmp, recipe): assert tmp.is_dir()\n"),
+                ("image/packed_ramdisk.py",
+                 "def pack(src, dst): dst.write_bytes(b'DBRDISK1')\n"),
+                ("image/system_disk.py",
+                 "ISC_BYTES = 1024 * 1024 * 1024\n"
+                 "def empty_seed(p, logical): p.write_bytes(b'SEED')\n"
+                 "def finish(dev, mkapfs): return set()\n"),
+                ("image/trust_gate.py",
+                 "class _V: pass\n"
+                 "apfs_vm = _V()\n"
+                 "def make_trust(records, base): return b'FINALTRUST'\n"),
+                ("tools/build-support/desktop.py",
+                 "def desktop_recipe(b, r, w, development=False):\n"
+                 "    p = w / 'desktop.toml'\n"
+                 "    p.write_text('[settings]\\nuser = \"fox\"\\n', encoding='utf-8')\n"
+                 "    return p\n"),
+            ):
+                (upstream / mod_name).write_text(body, encoding="utf-8")
+
+            from foxshuo import disk as disk_mod
+            disk_path = tmp / "disk.img"
+            part_bytes = 64 * 1024 * 1024 * 1024
+            # Sparse disk large enough for 1 MiB offset + 64 GiB store geometry
+            total_bytes = part_bytes + 8 * 1024 * 1024
+            with open(disk_path, "wb") as f:
+                f.truncate(total_bytes)
+            disk = disk_mod.FileDisk(disk_path, writable=True)
+            try:
+                prebuilt_boot = tmp / "pb_boot"
+                prebuilt_boot.mkdir()
+                (prebuilt_boot / "zhiyu.hw.dtb").write_bytes(b"DTB")
+                for rel in (boot_parts.STAGE0, boot_parts.FRAME_MACOS, boot_parts.FRAME_ANDROID, boot_parts.SHIM):
+                    (prebuilt_boot / Path(rel).name).write_bytes(b"X")
+                prebuilt_dirs = {
+                    "boot": prebuilt_boot,
+                    "kernel": tmp / "pb_kern",
+                    "kexts": tmp / "pb_kexts",
+                    "userland": tmp / "pb_ul",
+                }
+                for p in prebuilt_dirs.values():
+                    p.mkdir(exist_ok=True)
+
+                calls = {"detached": False}
+
+                def fake_detach():
+                    calls["detached"] = True
+
+                fake_boot = b"ANDROID!" + b"\x00" * (bp.PARTITION_BYTES - 8)
+                from unittest import mock
+                with mock.patch.object(tablet_assemble, "verify_and_unpack_prebuilts", return_value=({"revision": "abc"}, prebuilt_dirs)), \
+                     mock.patch.object(tablet_assemble, "prepare_apple_inputs", return_value={"KernelCache": tmp / "kc"}), \
+                     mock.patch.object(tablet_assemble, "prepare_upstream_workspace", return_value={
+                         "repo_dir": upstream, "build_dir": tmp / "bld", "boot_dir": prebuilt_boot, "foxshuo_slim": True,
+                     }), \
+                     mock.patch.object(tablet_assemble, "ensure_apfs_module"), \
+                     mock.patch.object(tablet_assemble, "_attach_loop", return_value="/dev/loop99"), \
+                     mock.patch.object(tablet_assemble, "_detach_loop"), \
+                     mock.patch.object(tablet_assemble, "scan_inventory_native", return_value={"records": []}), \
+                     mock.patch.object(tablet_assemble.apple_fetch, "load_apple_members", return_value=(None, [])), \
+                     mock.patch.object(tablet_assemble, "link_kernel_collection", side_effect=lambda r, b, kz, ks, **k: (kz.write_bytes(b"KC"), ks.write_text("4"))), \
+                     mock.patch.object(tablet_assemble, "build_board_adt", side_effect=lambda r, d, u, out, **k: out.write_bytes(b"ADT")), \
+                     mock.patch.object(tablet_assemble.boot_parts, "load_parts", return_value={}), \
+                     mock.patch.object(tablet_assemble.boot_parts, "build_payload", return_value=b"PAY"), \
+                     mock.patch.object(tablet_assemble.boot_parts, "assemble_boot_a", return_value=fake_boot), \
+                     mock.patch.object(tablet_assemble.boot_parts, "verify_boot_a", return_value={"ok": True, "problems": []}), \
+                     mock.patch.object(tablet_assemble.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                     mock.patch.object(tablet_assemble, "seal_store_inplace", return_value={"present": 1}), \
+                     mock.patch.object(tablet_assemble.store_mod, "verify_store", return_value={"valid": True}):
+                    res = tablet_assemble.assemble_on_tablet(
+                        disk=disk,
+                        macos_first_sector=1024,
+                        macos_partition_bytes=part_bytes,
+                        workspace_bytes=48 * 1024 * 1024 * 1024,
+                        scratch_dir=scratch,
+                        firmware_dir=fw_dir,
+                        stock_boot_a=b"STOCK",
+                        detach_scratch=fake_detach,
+                        boot_out_dir=boot_out,
+                        upstream_src=upstream,
+                        bin_dir=bin_dir,
+                        apfs_ko=apfs_ko,
+                    )
+            finally:
+                disk.close()
+            self.assertTrue(res["ok"])
+            self.assertTrue(calls["detached"])
+            self.assertTrue((scratch / "work/vol-tmp").is_dir())
+            self.assertEqual(res["system_uuid"], "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -744,9 +744,11 @@ def assemble_on_tablet(*, disk: Disk, macos_first_sector: int, macos_partition_b
     window_dev = Path(_attach_loop(Path(disk.path), offset=part_base + first_byte, size=logical))
     layout = None
     try:
+        vol_tmp = work_dir / "vol-tmp"
+        vol_tmp.mkdir(parents=True, exist_ok=True)
         layout = build_volumes.system(
             tools, window_dev, logical, lambda name: apple_files[name], recipe,
-            in_system=False, tmp=work_dir / "vol-tmp", grown=container_bytes,
+            in_system=False, tmp=vol_tmp, grown=container_bytes,
         )
         sys_vol = next(v for v in layout["main"]["volumes"] if v["role"] == 0x1)
         if system_uuid and bp.canonical_uuid(system_uuid) != sys_vol["uuid"]:
