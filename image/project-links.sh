@@ -161,6 +161,14 @@ done < "$settings"
 # over. This is Apple's own switch for that step; the controller's firmware is the driver's to load.
 skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
 [ -e "$skip" ] || { /bin/mkdir -p "${skip%/*}" && : > "$skip" && say "$skip"; }
+# First-boot s2idle standby power defaults: disable Power Nap / TCP KeepAlive / TTY / proximity wakes
+# (tested ~2% overnight standby drain on TB378FC). Stamped once so user pmset changes stay preserved.
+pmset_stamp=/private/var/db/erhai-pmset-v1
+if [ ! -e "$pmset_stamp" ] && [ -x /usr/bin/pmset ]; then
+    if /usr/bin/pmset -a powernap 0 tcpkeepalive 0 ttyskeepawake 0 proximitywake 0 >/dev/null 2>&1; then
+        /bin/mkdir -p "${pmset_stamp%/*}" && : > "$pmset_stamp" && say "applied s2idle standby pmset defaults"
+    fi
+fi
 # Setup Assistant shows its pages again to a new account and after a change of macOS, and the one for the Apple Account does not
 # let go while the tablet is online. It skips them if this file names them; macOS empties the folder at every start, but for a
 # file with this flag.
