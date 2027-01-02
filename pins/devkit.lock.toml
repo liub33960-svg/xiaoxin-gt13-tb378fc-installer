@@ -4,7 +4,7 @@
 # Never commit the SDK/KDK archives themselves; only these hashes belong in Git.
 
 [image]
-build_container = "ghcr.io/yzddmr6/erhai-macos-build:72bd104aabefd5bd"
+build_container = "ghcr.io/yzddmr6/erhai-macos-build:2161736a06d758f6"
 
 [sdk_ios]
 directory = "iPhoneOS26.5.sdk"

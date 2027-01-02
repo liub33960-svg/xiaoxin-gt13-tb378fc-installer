@@ -117,7 +117,7 @@ else
   log "tools/build prebuilt (zhiyu sources: kernel + KEXT objects + graphics/utilities/wifi/rotate)"
   rm -rf "${BUILD:?}" "${UPSTREAM_DIST:?}"
   mkdir -p "$BUILD" "$UPSTREAM_DIST"
-  FOXSHUO_ZHIYU_SOURCES_ONLY=1 python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"
+  ERHAI_PULL_IMAGE="${ERHAI_PULL_IMAGE:-1}" FOXSHUO_ZHIYU_SOURCES_ONLY=1 python3 tools/build prebuilt --inputs "$INPUTS" --output "$BUILD" --dist "$UPSTREAM_DIST"
 fi
 
 require "$UPSTREAM_DIST/prebuilt-manifest.json"
