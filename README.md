@@ -4,7 +4,7 @@
 
 > ⚠️ 开发中，还不能用，没有成品包，请勿刷入。
 
-要求（将来可用时）：TB378FC 12+256、官方解锁、底包 ZUXOS 2.0.10.252、先全量备份原厂分区。
+机型：TB378FC
 
 相关：[macOS 本体](https://github.com/liub33960-svg/xiaoxin-gt13-tb378fc-macos) · [上游移植](https://github.com/PickaxeHit/zhiyu-macos) · QQ 群 1087327934
 
